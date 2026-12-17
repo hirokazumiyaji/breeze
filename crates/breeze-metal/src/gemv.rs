@@ -135,6 +135,14 @@ impl GemvPipelines {
             compilation_options: Default::default(),
             cache: None,
         });
+        let _norm = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("breeze-dequant-gemv-norm"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("gemv_bf16_norm"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
         if let Some(error) = crate::device::block_on(device.pop_error_scope()) {
             return Err(MetalError::Shader(format!("{error}")));
         }

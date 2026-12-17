@@ -5,6 +5,7 @@ use crate::device::block_on;
 
 pub(crate) struct RoutingPipelines {
     _streams: wgpu::ComputePipeline,
+    _streams_injection: wgpu::ComputePipeline,
     _moe: wgpu::ComputePipeline,
 }
 
@@ -16,6 +17,12 @@ impl RoutingPipelines {
             include_str!("../shaders/streams.wgsl"),
             "streams_mix",
         )?;
+        let streams_injection = pipeline(
+            device,
+            "breeze-streams-injection",
+            include_str!("../shaders/streams.wgsl"),
+            "streams_gated_injection",
+        )?;
         let moe = pipeline(
             device,
             "breeze-moe",
@@ -24,6 +31,7 @@ impl RoutingPipelines {
         )?;
         Ok(Self {
             _streams: streams,
+            _streams_injection: streams_injection,
             _moe: moe,
         })
     }
