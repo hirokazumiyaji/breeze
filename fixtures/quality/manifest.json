@@ -1,0 +1,112 @@
+{
+  "blocked_reason": "Private held-out and tuning prompts or tasks and the full BF16 reference outputs require the pinned Qwen4-35B-A3B checkpoint and a high-memory host. No private prompts, weights or synthetic quality data are committed.",
+  "format": "breeze-quality-corpus-v1",
+  "model": {
+    "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+    "repository": "Qwen/Qwen4-35B-A3B",
+    "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    "tokenizer_assets": {
+      "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+      "generation_config.json": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+      "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+      "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    }
+  },
+  "protocol": {
+    "document": "docs/design/evaluation.md",
+    "sha256": "6cc8583727b4bfda2ad533c17859e8e4ba79fa43363936944f1627e019ce3bf0"
+  },
+  "splits": {
+    "held_out": {
+      "blocked_reason": "Held-out prompt/task files and BF16 reference outputs are not available in this workspace.",
+      "provenance": {
+        "isolation": "disjoint from the tuning split and never used for tuning",
+        "prompt_manifest_sha256": null,
+        "reference_outputs_sha256": null,
+        "source": "private held-out prompts and tasks",
+        "split_id": "held-out-v1"
+      },
+      "status": "blocked",
+      "suites": [
+        {
+          "cases": 128,
+          "description": "32 each for code, ordinary multilingual text, long context and multi-turn chat; up to 256 generated IDs each; exact greedy equivalence",
+          "name": "deterministic_continuations",
+          "reference_status": "blocked",
+          "seed": 17
+        },
+        {
+          "description": "half code and half prose; teacher-forced FP64 summed negative log likelihood over identical next-token positions",
+          "metric": "mean_nll",
+          "name": "likelihood",
+          "predicted_tokens": 100000,
+          "reference_status": "blocked",
+          "seed": 17
+        },
+        {
+          "cases": 100,
+          "description": "pinned deterministic coding tasks with isolated unit-test runners",
+          "metric": "pass@1",
+          "name": "coding_tasks",
+          "reference_status": "blocked"
+        },
+        {
+          "cases": 50,
+          "description": "strict JSON schemas including escapes, nested values, invalid input and cancellation",
+          "name": "structured_output_json",
+          "reference_status": "blocked"
+        },
+        {
+          "cases": 50,
+          "description": "tool-turn cases including leading zeros, literal protocol markers and exact typed arguments",
+          "name": "structured_output_tools",
+          "reference_status": "blocked"
+        }
+      ]
+    },
+    "tuning": {
+      "blocked_reason": "Tuning prompts/tasks and reference outputs are not available in this workspace.",
+      "provenance": {
+        "isolation": "separate development split; must not overlap held-out cases",
+        "prompt_manifest_sha256": null,
+        "reference_outputs_sha256": null,
+        "source": "separate development prompts and tasks frozen before tuning",
+        "split_id": "tuning-v1"
+      },
+      "status": "blocked",
+      "suites": [
+        {
+          "cases": 32,
+          "name": "deterministic_continuations",
+          "reference_status": "blocked",
+          "seed": 29
+        },
+        {
+          "description": "Separate tuning development prompts; same suite shape as held-out but distinct cases and seed",
+          "metric": "mean_nll",
+          "name": "likelihood",
+          "predicted_tokens": 20000,
+          "reference_status": "blocked",
+          "seed": 29
+        },
+        {
+          "cases": 20,
+          "metric": "pass@1",
+          "name": "coding_tasks",
+          "reference_status": "blocked"
+        },
+        {
+          "cases": 10,
+          "name": "structured_output_json",
+          "reference_status": "blocked"
+        },
+        {
+          "cases": 10,
+          "name": "structured_output_tools",
+          "reference_status": "blocked"
+        }
+      ]
+    }
+  },
+  "status": "blocked"
+}

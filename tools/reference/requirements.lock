@@ -1,0 +1,15 @@
+# Locked independent environment for collecting the full BF16 Qwen4 oracle.
+# The tiny fixture exporter and its unit tests use only the Python standard
+# library. Install on the high-memory host with Python >= 3.12:
+#   python3 -m pip install -r tools/reference/requirements.lock
+# The Transformers revision is the one pinned by docs/design/model.md.
+# Direct dependencies are pinned here; transitive dependencies are resolved by
+# pip at install time and their resolved versions must be recorded in the
+# full-oracle manifest.
+torch==2.15.0
+tokenizers==0.23.3
+safetensors==0.8.0
+numpy==2.5.5
+tiktoken==0.14.0
+huggingface-hub==2.7.0
+transformers @ git+https://github.com/huggingface/transformers@28477b081466cdd4ddc1748e1c1c1ab5abc8ef36
