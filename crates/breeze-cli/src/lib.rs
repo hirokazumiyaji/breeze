@@ -2,11 +2,14 @@
 
 //! Host-side library for the Breeze command line tool.
 
+pub mod backend;
 pub mod convert;
+pub mod generate;
 pub mod hardware;
 pub mod json;
 pub mod linear;
 pub mod options;
+pub mod run;
 pub mod shards;
 pub mod tokenizer;
 pub mod windows;

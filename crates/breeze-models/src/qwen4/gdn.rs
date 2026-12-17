@@ -299,6 +299,47 @@ impl GdnState {
         bytes
     }
 
+    pub fn validate_state(&self, bytes: &[u8]) -> Result<usize, GdnError> {
+        let expected = (self.conv_state.len() + self.recurrent_state.len())
+            .checked_mul(4)
+            .and_then(|value| value.checked_add(8))
+            .ok_or(GdnError::InvalidDimensions)?;
+        if bytes.len() != expected {
+            return Err(GdnError::InvalidDimensions);
+        }
+        let mut cursor_bytes = [0_u8; 8];
+        cursor_bytes.copy_from_slice(&bytes[..8]);
+        let cursor = usize::try_from(u64::from_le_bytes(cursor_bytes))
+            .map_err(|_| GdnError::InvalidDimensions)?;
+        for chunk in bytes[8..].chunks_exact(4) {
+            let value =
+                f32::from_bits(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            if !value.is_finite() {
+                return Err(GdnError::NonFinite);
+            }
+        }
+        Ok(cursor)
+    }
+
+    pub fn restore_state(&mut self, bytes: &[u8]) -> Result<(), GdnError> {
+        let cursor = self.validate_state(bytes)?;
+        let mut offset = 8;
+        for value in &mut self.conv_state {
+            let mut chunk = [0_u8; 4];
+            chunk.copy_from_slice(&bytes[offset..offset + 4]);
+            offset += 4;
+            *value = f32::from_bits(u32::from_le_bytes(chunk));
+        }
+        for value in &mut self.recurrent_state {
+            let mut chunk = [0_u8; 4];
+            chunk.copy_from_slice(&bytes[offset..offset + 4]);
+            offset += 4;
+            *value = f32::from_bits(u32::from_le_bytes(chunk));
+        }
+        self.cursor = cursor;
+        Ok(())
+    }
+
     fn process_token(&mut self, row: &[f32]) -> Result<(), GdnError> {
         let shape = &self.shape;
         let key_dim = shape.key_heads * shape.key_head_dim;

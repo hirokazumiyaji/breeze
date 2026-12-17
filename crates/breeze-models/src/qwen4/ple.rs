@@ -524,7 +524,7 @@ impl PleWeights {
 pub struct PleState<'a> {
     layout: PleLayout,
     weights: PleWeights,
-    rows: &'a mut dyn PleRowSource,
+    rows: Option<&'a mut dyn PleRowSource>,
     history: History,
     conv_buffer: Vec<f32>,
     hc_count: usize,
@@ -549,6 +549,59 @@ impl<'a> PleState<'a> {
         layout: PleLayout,
         weights: PleWeights,
         rows: &'a mut dyn PleRowSource,
+        hc_count: usize,
+        hidden: usize,
+        ple_embed_dim: usize,
+        head_dim: usize,
+        conv_kernel: usize,
+        eos: TokenId,
+        epsilon: f32,
+    ) -> Result<Self, PleError> {
+        Self::build(
+            layout,
+            weights,
+            Some(rows),
+            hc_count,
+            hidden,
+            ple_embed_dim,
+            head_dim,
+            conv_kernel,
+            eos,
+            epsilon,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn without_rows(
+        layout: PleLayout,
+        weights: PleWeights,
+        hc_count: usize,
+        hidden: usize,
+        ple_embed_dim: usize,
+        head_dim: usize,
+        conv_kernel: usize,
+        eos: TokenId,
+        epsilon: f32,
+    ) -> Result<Self, PleError> {
+        Self::build(
+            layout,
+            weights,
+            None,
+            hc_count,
+            hidden,
+            ple_embed_dim,
+            head_dim,
+            conv_kernel,
+            eos,
+            epsilon,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        layout: PleLayout,
+        weights: PleWeights,
+        rows: Option<&'a mut dyn PleRowSource>,
         hc_count: usize,
         hidden: usize,
         ple_embed_dim: usize,
@@ -654,6 +707,55 @@ impl<'a> PleState<'a> {
     pub fn head_dim(&self) -> usize {
         self.head_dim
     }
+
+    pub fn reset(&mut self) {
+        let eos = self.history.eos;
+        self.history = History::new(TokenId::new(eos));
+        self.conv_buffer.fill(0.0);
+    }
+
+    pub fn snapshot(&self) -> PleStateSnapshot {
+        let mut conv_buffer = Vec::with_capacity(self.conv_buffer.len());
+        conv_buffer.extend_from_slice(&self.conv_buffer);
+        PleStateSnapshot {
+            eos: self.history.eos,
+            recent: self.history.recent,
+            len: self.history.len,
+            conv_buffer,
+        }
+    }
+
+    pub fn validate_snapshot(&self, snapshot: &PleStateSnapshot) -> Result<(), PleError> {
+        if snapshot.eos != self.history.eos
+            || u64::from(snapshot.eos) >= self.layout.vocab_size
+            || snapshot
+                .recent
+                .iter()
+                .any(|value| u64::from(*value) >= self.layout.vocab_size)
+            || snapshot.len > 2
+            || snapshot.conv_buffer.len() != self.conv_buffer.len()
+            || !finite(&snapshot.conv_buffer)
+        {
+            return Err(PleError::InvalidDimensions);
+        }
+        Ok(())
+    }
+
+    pub fn restore(&mut self, snapshot: &PleStateSnapshot) -> Result<(), PleError> {
+        self.validate_snapshot(snapshot)?;
+        self.history.recent = snapshot.recent;
+        self.history.len = snapshot.len;
+        self.conv_buffer.copy_from_slice(&snapshot.conv_buffer);
+        Ok(())
+    }
+}
+
+/// Persistent PLE history and convolution state without the row reader.
+pub struct PleStateSnapshot {
+    pub(crate) eos: u32,
+    pub(crate) recent: [u32; 2],
+    pub(crate) len: usize,
+    pub(crate) conv_buffer: Vec<f32>,
 }
 
 fn rms_norm_bf16(input: &[f32], weight: &[f32], epsilon: f32, groups: usize, output: &mut [f32]) {
@@ -679,7 +781,15 @@ fn finite(values: &[f32]) -> bool {
     values.iter().all(|value| value.is_finite())
 }
 
-fn inject(streams: &mut Streams, state: &mut PleState<'_>) -> Result<(), PleError> {
+fn inject<'a, 's, 'b>(
+    streams: &mut Streams,
+    state: &'s mut PleState<'a>,
+    external_rows: Option<&'b mut dyn PleRowSource>,
+) -> Result<(), PleError>
+where
+    'a: 'b,
+    's: 'b,
+{
     let PleState {
         layout,
         weights,
@@ -702,6 +812,13 @@ fn inject(streams: &mut Streams, state: &mut PleState<'_>) -> Result<(), PleErro
         row_ids,
         ..
     } = state;
+    let rows: &'b mut dyn PleRowSource = match external_rows {
+        Some(rows) => rows,
+        None => match rows.as_deref_mut() {
+            Some(rows) => rows,
+            None => return Err(PleError::RowSource),
+        },
+    };
     let hc_count = *hc_count;
     let hidden = *hidden;
     let head_dim = *head_dim;
@@ -822,7 +939,17 @@ fn inject(streams: &mut Streams, state: &mut PleState<'_>) -> Result<(), PleErro
 
 /// Inject PLE into four hidden streams for every token in the chunk.
 pub fn inject_ple(streams: &mut Streams, state: &mut PleState<'_>) -> Result<(), PleError> {
-    inject(streams, state)
+    inject(streams, state, None)
+}
+
+/// Inject PLE using an explicit row reader while keeping state weights and
+/// persistent history/convolution state in the state object.
+pub fn inject_ple_with_rows(
+    streams: &mut Streams,
+    state: &mut PleState<'_>,
+    rows: &mut dyn PleRowSource,
+) -> Result<(), PleError> {
+    inject(streams, state, Some(rows))
 }
 
 /// Decode one packed BF16 embedding row.

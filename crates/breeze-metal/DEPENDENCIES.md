@@ -32,11 +32,12 @@
   The B09 integration tests also use the workspace `breeze-models` crate as a
   test-only dev-dependency; it is not a normal or build dependency and adds no
   external packages to the normal build graph.
-- **Binary size**: the `breeze` shell binary remains 455,584 bytes because B07
-  does not link the Metal adapter into the CLI. A minimal release example that
-  opens the device, copies guarded data and reads it back is 5,326,832 bytes
-  (+4,871,248 bytes over the shell baseline); the B09-B13 device open also
-  validates and embeds the GEMV, PLE, GDN, QSA, streams and MoE pipelines.
+- **Binary size**: the B07 shell binary was 455,584 bytes. From B14 the
+  `breeze` CLI links the Metal adapter and model forward path, so the release
+  shell binary is 6,679,504 bytes; a minimal Metal example that opens the
+  device, copies guarded data and reads it back is 5,326,784 bytes. The
+  B09-B14 device open validates and embeds the GEMV, PLE, GDN, QSA, streams and
+  MoE pipelines.
 - **Dispatch cost** (MacBook-class Apple M3 Max, 48 GiB unified memory,
   40 cores, Metal 4; Rust 1.100.1 release): 2,000 sequential 3-element guarded
   copy dispatches using `submit` + `Ticket::wait_buffers` averaged **1,634 us

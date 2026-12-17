@@ -339,4 +339,92 @@ impl Qwen4Config {
     pub fn indexer_compress_ratio(&self) -> u64 {
         self.indexer_compress_ratio
     }
+
+    pub fn hc_count(&self) -> u64 {
+        self.hc_count
+    }
+
+    pub fn hc_lowrank(&self) -> u64 {
+        self.hc_lowrank
+    }
+
+    pub fn num_attention_heads(&self) -> u64 {
+        self.num_attention_heads
+    }
+
+    pub fn num_key_value_heads(&self) -> u64 {
+        self.num_key_value_heads
+    }
+
+    pub fn linear_num_key_heads(&self) -> u64 {
+        self.linear_num_key_heads
+    }
+
+    pub fn linear_num_value_heads(&self) -> u64 {
+        self.linear_num_value_heads
+    }
+
+    pub fn linear_key_head_dim(&self) -> u64 {
+        self.linear_key_head_dim
+    }
+
+    pub fn linear_value_head_dim(&self) -> u64 {
+        self.linear_value_head_dim
+    }
+
+    pub fn linear_conv_kernel_dim(&self) -> u64 {
+        self.linear_conv_kernel_dim
+    }
+
+    pub fn num_experts(&self) -> u64 {
+        self.num_experts
+    }
+
+    pub fn moe_intermediate_size(&self) -> u64 {
+        self.moe_intermediate_size
+    }
+
+    pub fn shared_expert_intermediate_size(&self) -> u64 {
+        self.shared_expert_intermediate_size
+    }
+
+    pub fn indexer_n_heads(&self) -> u64 {
+        self.indexer_n_heads
+    }
+
+    pub fn indexer_kv_heads(&self) -> u64 {
+        self.indexer_kv_heads
+    }
+
+    pub fn indexer_head_dim(&self) -> u64 {
+        self.indexer_head_dim
+    }
+
+    pub fn ple_embed_dim(&self) -> u64 {
+        self.ple_embed_dim
+    }
+
+    pub fn ple_conv_kernel_size(&self) -> u64 {
+        self.ple_conv_kernel_size
+    }
+
+    pub fn ngram_size(&self) -> u64 {
+        self.ngram_size
+    }
+
+    pub fn heads_per_ngram(&self) -> u64 {
+        self.heads_per_ngram
+    }
+
+    pub fn ngram_vocab_size_base(&self) -> u64 {
+        self.ngram_vocab_size_base
+    }
+
+    pub fn make_ngram_vocab_size_divisible_by(&self) -> u64 {
+        self.make_ngram_vocab_size_divisible_by
+    }
+
+    pub fn split_ngram_parts(&self) -> u64 {
+        self.split_ngram_parts
+    }
 }

@@ -10,6 +10,7 @@ const USAGE: &str = "\
 breeze - local inference engine for Apple Silicon
 
 Usage: breeze [--help] [--version]
+       breeze run MODEL [OPTIONS]
 
 Options:
   -h, --help     Show this help and exit
@@ -17,7 +18,11 @@ Options:
 ";
 
 fn main() -> ExitCode {
-    let mut arguments = std::env::args().skip(1);
+    let all_arguments: Vec<String> = std::env::args().skip(1).collect();
+    if all_arguments.first().map(String::as_str) == Some("run") {
+        return breeze_cli::run::run_cli(&all_arguments[1..]);
+    }
+    let mut arguments = all_arguments.into_iter();
     let first = arguments.next();
     let has_extra = arguments.next().is_some();
     match first.as_deref() {
