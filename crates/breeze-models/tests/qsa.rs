@@ -1,5 +1,6 @@
 mod support;
 
+use breeze_core::pages::{KvEncoding, PageId};
 use breeze_core::quant::{bf16_to_f32, f32_to_bf16};
 use breeze_models::qwen4::gdn::Activations;
 use breeze_models::qwen4::qsa::{
@@ -948,4 +949,239 @@ fn fixture_layer3_qsa_trace_matches_frozen_oracle() {
             .collect();
         assert_eq!(state.last_positions(), expected_positions.as_slice());
     }
+}
+
+fn make_paged_state(seed: u64, encoding: KvEncoding) -> QsaState {
+    QsaState::new_paged(weights(seed), shape(), 1e-6, encoding).expect("paged QSA state")
+}
+
+fn chunked_paged(
+    input: &Activations,
+    partitions: &[usize],
+    seed: u64,
+    encoding: KvEncoding,
+) -> (Vec<f32>, QsaState) {
+    let mut state = make_paged_state(seed, encoding);
+    let mut outputs = Vec::new();
+    let mut start = 0_usize;
+    for count in partitions {
+        let mut values = Vec::with_capacity(count * HIDDEN);
+        values.extend_from_slice(&input.values()[start * HIDDEN..(start + count) * HIDDEN]);
+        let chunk = Activations::new(*count, HIDDEN, values).expect("chunk");
+        let out = qsa(&mut state, &chunk).expect("paged chunk QSA");
+        outputs.extend_from_slice(out.values());
+        start += count;
+    }
+    (outputs, state)
+}
+
+fn paged_reads(state: &QsaState, positions: usize) -> Vec<f32> {
+    let mut reads = Vec::new();
+    for position in 0..positions {
+        for kv_head in 0..NUM_KV_HEADS {
+            for dim in 0..HEAD_DIM {
+                reads.push(state.paged_key(position, kv_head, dim).expect("key"));
+                reads.push(state.paged_value(position, kv_head, dim).expect("value"));
+            }
+        }
+    }
+    reads
+}
+
+#[test]
+fn paged_bf16_matches_contiguous_outputs_and_direct_reads_across_pages() {
+    let input = make_input(37, 131);
+    let (contiguous_values, contiguous) = {
+        let mut state = make_state(73);
+        let out = qsa(&mut state, &input).expect("contiguous QSA");
+        (out.values().to_vec(), state)
+    };
+    let (paged_values, mut paged) = chunked_paged(&input, &[7, 10, 20], 73, KvEncoding::Bf16);
+    assert_eq!(paged_values, contiguous_values);
+    assert_eq!(paged.cursor(), 37);
+    assert_eq!(paged.compressed_keys(), contiguous.compressed_keys());
+    assert_eq!(paged.index_tail(), contiguous.index_tail());
+    assert_eq!(paged.last_positions(), contiguous.last_positions());
+    assert_eq!(paged.last_scores(), contiguous.last_scores());
+    assert!(paged.is_paged());
+    assert!(paged.keys().is_empty());
+    for position in 0..37 {
+        for kv_head in 0..NUM_KV_HEADS {
+            for dim in 0..HEAD_DIM {
+                let index = (position * NUM_KV_HEADS + kv_head) * HEAD_DIM + dim;
+                let expected_key = bf16_to_f32(contiguous.keys()[index]);
+                let expected_value = bf16_to_f32(contiguous.values()[index]);
+                assert_eq!(
+                    paged.paged_key(position, kv_head, dim).expect("paged key"),
+                    expected_key
+                );
+                assert_eq!(
+                    paged
+                        .paged_value(position, kv_head, dim)
+                        .expect("paged value"),
+                    expected_value
+                );
+            }
+        }
+    }
+    assert!(paged.paged_key(37, 0, 0).is_err());
+    assert_eq!(paged.paged_pool_metadata_bytes(), Some(20_509));
+    assert_eq!(
+        paged.paged_page_table_bytes(),
+        Some(4 * core::mem::size_of::<Option<PageId>>())
+    );
+    assert_eq!(paged.paged_staging_bytes(), Some(16 + 8 * 4));
+    assert_eq!(paged.paged_page_data_bytes(), Some(4 * 256));
+    assert_eq!(paged.index_state_bytes(), 192);
+
+    let snapshot = paged.state_bytes();
+    let mut restored = make_paged_state(73, KvEncoding::Bf16);
+    restored.restore_state(&snapshot).expect("restore paged");
+    assert_eq!(restored.state_bytes(), snapshot);
+    assert_eq!(restored.cursor(), 37);
+    let suffix = make_input(3, 149);
+    let a = qsa(&mut paged, &suffix).expect("paged suffix");
+    let b = qsa(&mut restored, &suffix).expect("restored suffix");
+    assert_eq!(a.values(), b.values());
+    assert_eq!(paged.state_bytes(), restored.state_bytes());
+
+    let mut bad = restored.state_bytes();
+    bad[0] ^= 0xff;
+    assert!(restored.restore_state(&bad).is_err());
+    let mut short = snapshot;
+    short.pop();
+    assert!(restored.restore_state(&short).is_err());
+
+    paged.reset();
+    assert_eq!(paged.cursor(), 0);
+    let fresh = make_paged_state(73, KvEncoding::Bf16);
+    assert_eq!(paged.state_bytes(), fresh.state_bytes());
+    let first_chunk = qsa(&mut paged, &make_input(1, 149)).expect("after reset");
+    let mut fresh = fresh;
+    let fresh_chunk = qsa(&mut fresh, &make_input(1, 149)).expect("fresh after reset");
+    assert_eq!(first_chunk.values(), fresh_chunk.values());
+}
+
+#[test]
+fn paged_restore_copies_partial_tail_on_divergence() {
+    let full = make_input(28, 211);
+    let first =
+        Activations::new(18, HIDDEN, full.values()[..18 * HIDDEN].to_vec()).expect("prefix");
+    let suffix_a = Activations::new(5, HIDDEN, full.values()[18 * HIDDEN..23 * HIDDEN].to_vec())
+        .expect("suffix a");
+    let suffix_b = Activations::new(5, HIDDEN, full.values()[23 * HIDDEN..28 * HIDDEN].to_vec())
+        .expect("suffix b");
+    let mut base = make_paged_state(41, KvEncoding::Bf16);
+    let prefix_out = qsa(&mut base, &first).expect("prefix");
+    assert_eq!(base.cursor(), 18);
+    let snapshot = base.state_bytes();
+    let mut branch = make_paged_state(41, KvEncoding::Bf16);
+    branch.restore_state(&snapshot).expect("restore snapshot");
+    assert_eq!(branch.state_bytes(), snapshot);
+    assert_eq!(branch.cursor(), 18);
+    let prefix_reads = paged_reads(&base, 18);
+    assert_eq!(paged_reads(&branch, 18), prefix_reads);
+
+    // The snapshot has a partial second page (2 positions); restoring copies it
+    // into fresh private pages. Diverging suffixes write independently.
+    let base_out = qsa(&mut base, &suffix_a).expect("base suffix");
+    assert_eq!(base.cursor(), 23);
+    assert_eq!(paged_reads(&base, 18), prefix_reads);
+    let branch_out = qsa(&mut branch, &suffix_b).expect("branch suffix");
+    assert_eq!(branch.cursor(), 23);
+    assert_eq!(paged_reads(&branch, 18), prefix_reads);
+    assert_ne!(base_out.values(), branch_out.values());
+
+    let mut replay_a = make_paged_state(41, KvEncoding::Bf16);
+    let replay_prefix = qsa(&mut replay_a, &first).expect("replay prefix");
+    assert_eq!(replay_prefix.values(), prefix_out.values());
+    let replay_a_out = qsa(&mut replay_a, &suffix_a).expect("replay suffix a");
+    assert_eq!(replay_a_out.values(), base_out.values());
+    assert_eq!(paged_reads(&replay_a, 23), paged_reads(&base, 23));
+
+    let mut replay_b = make_paged_state(41, KvEncoding::Bf16);
+    qsa(&mut replay_b, &first).expect("replay b prefix");
+    let replay_b_out = qsa(&mut replay_b, &suffix_b).expect("replay suffix b");
+    assert_eq!(replay_b_out.values(), branch_out.values());
+    assert_eq!(paged_reads(&replay_b, 23), paged_reads(&branch, 23));
+}
+
+#[test]
+fn paged_q8_is_explicit_opt_in_and_round_trips() {
+    let input = make_input(21, 307);
+    let (bf16_values, bf16_state) = chunked_paged(&input, &[21], 53, KvEncoding::Bf16);
+    let (q8_values, q8_state) = chunked_paged(&input, &[21], 53, KvEncoding::Q8);
+    assert!(matches!(q8_state.paged_encoding(), Some(KvEncoding::Q8)));
+    assert!(matches!(
+        bf16_state.paged_encoding(),
+        Some(KvEncoding::Bf16)
+    ));
+    assert!(q8_values.iter().all(|value| value.is_finite()));
+    assert_ne!(q8_values, bf16_values);
+    let mut max_difference = 0.0_f32;
+    for position in 0..21 {
+        for kv_head in 0..NUM_KV_HEADS {
+            for dim in 0..HEAD_DIM {
+                let bf16_key = bf16_state
+                    .paged_key(position, kv_head, dim)
+                    .expect("bf16 key");
+                let bf16_value = bf16_state
+                    .paged_value(position, kv_head, dim)
+                    .expect("bf16 value");
+                let q8_key = q8_state.paged_key(position, kv_head, dim).expect("q8 key");
+                let q8_value = q8_state
+                    .paged_value(position, kv_head, dim)
+                    .expect("q8 value");
+                max_difference = max_difference
+                    .max((q8_key - bf16_key).abs())
+                    .max((q8_value - bf16_value).abs());
+            }
+        }
+    }
+    assert!(max_difference < 0.05, "max difference {max_difference}");
+
+    let snapshot = q8_state.state_bytes();
+    let mut restored = make_paged_state(53, KvEncoding::Q8);
+    restored.restore_state(&snapshot).expect("restore q8");
+    assert_eq!(restored.state_bytes(), snapshot);
+    let suffix = make_input(2, 311);
+    let mut original = q8_state;
+    let a = qsa(&mut original, &suffix).expect("q8 suffix");
+    let b = qsa(&mut restored, &suffix).expect("q8 restored suffix");
+    assert_eq!(a.values(), b.values());
+}
+
+#[test]
+fn paged_q8_zero_groups_use_zero_scale_and_zero_codes() {
+    let zero = || {
+        QsaWeights::new(
+            vec![0.0; NUM_HEADS * HEAD_DIM * 2 * HIDDEN],
+            vec![0.0; NUM_KV_HEADS * HEAD_DIM * HIDDEN],
+            vec![0.0; NUM_KV_HEADS * HEAD_DIM * HIDDEN],
+            vec![0.0; HIDDEN * NUM_HEADS * HEAD_DIM],
+            vec![0.0; HEAD_DIM],
+            vec![0.0; HEAD_DIM],
+            vec![0.0; (INDEXER_HEADS + 1) * INDEXER_DIM * HIDDEN],
+            vec![0.0; INDEXER_DIM],
+            vec![0.0; INDEXER_DIM],
+        )
+    };
+    let mut state = QsaState::new_paged(zero(), shape(), 1e-6, KvEncoding::Q8).expect("zero state");
+    let input = make_input(3, 401);
+    let out = qsa(&mut state, &input).expect("zero q8");
+    assert!(out.values().iter().all(|value| *value == 0.0));
+    for position in 0..3 {
+        for dim in 0..HEAD_DIM {
+            assert_eq!(state.paged_key(position, 0, dim).expect("zero key"), 0.0);
+            assert_eq!(
+                state.paged_value(position, 0, dim).expect("zero value"),
+                0.0
+            );
+        }
+    }
+    let snapshot = state.state_bytes();
+    let mut restored =
+        QsaState::new_paged(zero(), shape(), 1e-6, KvEncoding::Q8).expect("restore state");
+    restored.restore_state(&snapshot).expect("restore zero q8");
+    assert_eq!(restored.state_bytes(), snapshot);
 }
