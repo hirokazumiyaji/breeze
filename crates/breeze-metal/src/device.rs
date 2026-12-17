@@ -11,6 +11,8 @@ use std::pin::pin;
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "macos")]
 use std::sync::mpsc;
 #[cfg(target_os = "macos")]
 use std::task::{Context, Poll, Wake, Waker};
@@ -257,6 +259,7 @@ impl Backend for MetalBackend {
 #[cfg(target_os = "macos")]
 pub struct Device {
     queue: Queue<MetalBackend>,
+    buffer_allocations: AtomicU64,
 }
 
 #[cfg(target_os = "macos")]
@@ -265,7 +268,24 @@ impl Device {
     pub fn open() -> Result<Self, MetalError> {
         Ok(Self {
             queue: Queue::new(MetalBackend::open()?),
+            buffer_allocations: AtomicU64::new(0),
         })
+    }
+
+    /// Number of caller-created storage buffers allocated through this device.
+    pub fn buffer_allocations(&self) -> u64 {
+        self.buffer_allocations.load(Ordering::Relaxed)
+    }
+
+    /// Adapter-required offset alignment for storage buffer bindings.
+    pub fn min_storage_buffer_offset_alignment(&self) -> u64 {
+        u64::from(
+            self.queue
+                .backend()
+                .device
+                .limits()
+                .min_storage_buffer_offset_alignment,
+        )
     }
 
     /// Borrow the ordered queue.
@@ -318,7 +338,84 @@ impl Device {
                 backend.queue.write_buffer(&raw, 0, &padded);
             }
         }
+        self.buffer_allocations.fetch_add(1, Ordering::Relaxed);
         Ok(MetalBuffer { raw, size })
+    }
+
+    /// Copy a buffer range to the host with a bounded readback transfer.
+    pub(crate) fn read_buffer_range(
+        &self,
+        buffer: &MetalBuffer,
+        offset: u64,
+        size: u64,
+    ) -> Result<Vec<u8>, MetalError> {
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| MetalError::Readback(String::from("read range overflow")))?;
+        if end > buffer.size {
+            return Err(MetalError::Readback(String::from(
+                "read range exceeds buffer size",
+            )));
+        }
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let aligned_offset = offset - (offset % 4);
+        let prefix = usize::try_from(offset - aligned_offset)
+            .map_err(|_| MetalError::Readback(String::from("alignment does not fit host")))?;
+        let aligned_size = (offset - aligned_offset)
+            .checked_add(size)
+            .and_then(|value| value.checked_add(3))
+            .map(|value| value / 4 * 4)
+            .ok_or_else(|| MetalError::Readback(String::from("read range overflow")))?;
+        if aligned_offset
+            .checked_add(aligned_size)
+            .is_none_or(|value| value > buffer.size)
+        {
+            return Err(MetalError::Readback(String::from(
+                "aligned read range exceeds buffer size",
+            )));
+        }
+        let backend = self.queue.backend();
+        let staging = backend.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("breeze-readback"),
+            size: aligned_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = backend
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("breeze-readback"),
+            });
+        encoder.copy_buffer_to_buffer(&buffer.raw, aligned_offset, &staging, 0, aligned_size);
+        backend.queue.submit(Some(encoder.finish()));
+        let slice = staging.slice(..);
+        let (sender, receiver) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        backend
+            .device
+            .poll(wgpu::PollType::Wait)
+            .map_err(|error| MetalError::Readback(format!("device poll failed: {error:?}")))?;
+        receiver
+            .recv()
+            .map_err(|_| MetalError::Readback(String::from("map callback dropped")))?
+            .map_err(|error| MetalError::Readback(format!("map failed: {error:?}")))?;
+        let view = slice.get_mapped_range();
+        let requested = usize::try_from(size)
+            .map_err(|_| MetalError::Readback(String::from("read size does not fit host")))?;
+        if prefix + requested > view.len() {
+            return Err(MetalError::Readback(String::from(
+                "read slice exceeds aligned backing",
+            )));
+        }
+        let mut output = Vec::with_capacity(requested);
+        output.extend_from_slice(&view[prefix..prefix + requested]);
+        drop(view);
+        staging.unmap();
+        Ok(output)
     }
 
     /// Copy a buffer to the host with a bounded readback transfer.
