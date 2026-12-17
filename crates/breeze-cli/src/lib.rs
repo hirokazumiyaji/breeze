@@ -14,3 +14,4 @@ pub mod run;
 pub mod shards;
 pub mod tokenizer;
 pub mod windows;
+pub mod worker;

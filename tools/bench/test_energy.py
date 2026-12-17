@@ -1,9 +1,11 @@
 import json
 import math
+import os
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import coexist
 import energy
 import events
 
@@ -348,6 +350,18 @@ class EventsTest(unittest.TestCase):
         )
         with self.assertRaises(events.EventError):
             events.validate_record(empty_meter)
+
+
+class CoexistHarnessTest(unittest.TestCase):
+    def test_delta_handles_available_and_missing_samples(self):
+        self.assertEqual(coexist.delta(10.0, 12.5), 2.5)
+        self.assertIsNone(coexist.delta(None, 2.0))
+        self.assertIsNone(coexist.delta(2.0, None))
+
+    def test_process_tree_rss_reports_own_process(self):
+        rss = coexist.process_tree_rss(os.getpid())
+        self.assertIsNotNone(rss)
+        self.assertGreater(rss, 0)
 
 
 if __name__ == "__main__":
