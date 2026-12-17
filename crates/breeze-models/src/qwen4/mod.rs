@@ -6,4 +6,5 @@ pub mod gdn;
 pub mod linear;
 pub mod math;
 pub mod ple;
+pub mod qsa;
 pub mod weights;

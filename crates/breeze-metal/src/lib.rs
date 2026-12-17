@@ -11,6 +11,8 @@ pub(crate) mod gdn;
 pub mod gemv;
 #[cfg(target_os = "macos")]
 pub(crate) mod ple;
+#[cfg(target_os = "macos")]
+pub(crate) mod qsa;
 pub mod queue;
 #[cfg(target_os = "macos")]
 pub mod upload;
