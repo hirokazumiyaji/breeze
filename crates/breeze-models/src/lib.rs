@@ -5,4 +5,4 @@
 
 extern crate alloc;
 
-use breeze_core as _;
+pub mod qwen4;
