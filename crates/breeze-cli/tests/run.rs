@@ -831,28 +831,46 @@ fn binary_help_exit_codes_and_stderr_separation() {
 
     #[cfg(target_os = "macos")]
     {
-        let (root, manifest) = fixture_manifest();
-        let text_source = build_text_source(&root, &manifest, None);
-        let mut one_shot_args = vec![
-            String::from("run"),
-            String::from(text_source.path().to_str().expect("path")),
-            String::from("-p"),
-            String::from("A!"),
-            String::from("--max-tokens"),
-            String::from("1"),
-            String::from("--context"),
-            String::from("64"),
-            String::from("--kv"),
-            String::from("bf16"),
-        ];
-        one_shot_args.extend(budget_cli_args());
-        let one_shot = Command::new(binary)
-            .args(&one_shot_args)
-            .output()
-            .expect("one shot");
-        assert!(one_shot.status.success());
-        assert_eq!(String::from_utf8(one_shot.stdout).expect("utf8"), "A\n");
-        assert!(one_shot.stderr.is_empty());
+        let hardware = breeze_cli::hardware::discover().ok();
+        let can_admit = hardware.as_ref().is_some_and(|hardware| {
+            let known = (hardware.chip == Chip::M2Pro
+                && hardware.physical_ram.as_u64() == Bytes::gib(32).as_u64())
+                || (hardware.chip == Chip::M3Max
+                    && hardware.physical_ram.as_u64() == Bytes::gib(48).as_u64()
+                    && hardware.gpu_cores == Some(40));
+            known
+                || (hardware.physical_ram.as_u64() >= Bytes::gib(13).as_u64()
+                    && hardware.unified_memory
+                    && hardware.metal_device)
+        });
+        if can_admit {
+            let (root, manifest) = fixture_manifest();
+            let text_source = build_text_source(&root, &manifest, None);
+            let mut one_shot_args = vec![
+                String::from("run"),
+                String::from(text_source.path().to_str().expect("path")),
+                String::from("-p"),
+                String::from("A!"),
+                String::from("--max-tokens"),
+                String::from("1"),
+                String::from("--context"),
+                String::from("64"),
+                String::from("--kv"),
+                String::from("bf16"),
+            ];
+            one_shot_args.extend(budget_cli_args());
+            let one_shot = Command::new(binary)
+                .args(&one_shot_args)
+                .output()
+                .expect("one shot");
+            assert!(
+                one_shot.status.success(),
+                "stderr={}",
+                String::from_utf8_lossy(&one_shot.stderr)
+            );
+            assert_eq!(String::from_utf8(one_shot.stdout).expect("utf8"), "A\n");
+            assert!(one_shot.stderr.is_empty());
+        }
     }
 }
 
