@@ -88,6 +88,7 @@ pub struct MetalBackend {
     gemv: crate::gemv::GemvPipelines,
     _ple: crate::ple::PlePipelines,
     _gdn: crate::gdn::GdnPipelines,
+    _qsa: crate::qsa::QsaPipelines,
 }
 
 #[cfg(target_os = "macos")]
@@ -133,6 +134,7 @@ impl MetalBackend {
         let gemv = crate::gemv::GemvPipelines::new(&device)?;
         let ple = crate::ple::PlePipelines::new(&device)?;
         let gdn = crate::gdn::GdnPipelines::new(&device)?;
+        let qsa = crate::qsa::QsaPipelines::new(&device)?;
         let bind_group_layout = pipeline.get_bind_group_layout(0);
         let max_workgroups = device.limits().max_compute_workgroups_per_dimension;
         Ok(Self {
@@ -144,6 +146,7 @@ impl MetalBackend {
             gemv,
             _ple: ple,
             _gdn: gdn,
+            _qsa: qsa,
         })
     }
 }

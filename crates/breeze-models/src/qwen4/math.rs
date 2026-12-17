@@ -155,3 +155,57 @@ pub fn linear_bf16(weight: &[f32], output: &mut [f32], input: &[f32]) {
         *output_value = bf16_round(total);
     }
 }
+
+pub fn pow_f64(base: f64, exponent: f64) -> f64 {
+    exp_f64(exponent * ln_f64(base))
+}
+
+fn sin_cos_reduced(value: f64) -> (f64, f64) {
+    let square = value * value;
+    let mut sine = value;
+    let mut sine_term = value;
+    let mut cosine = 1.0;
+    let mut cosine_term = 1.0;
+    for index in 1..=10 {
+        sine_term *= -square / ((2 * index) as f64 * (2 * index + 1) as f64);
+        sine += sine_term;
+        cosine_term *= -square / ((2 * index - 1) as f64 * (2 * index) as f64);
+        cosine += cosine_term;
+    }
+    (sine, cosine)
+}
+
+fn sin_cos_f64(value: f64) -> (f64, f64) {
+    if !value.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    let half_pi = core::f64::consts::FRAC_PI_2;
+    let two_pi = core::f64::consts::PI * 2.0;
+    let mut reduced = value % two_pi;
+    if reduced > core::f64::consts::PI {
+        reduced -= two_pi;
+    } else if reduced < -core::f64::consts::PI {
+        reduced += two_pi;
+    }
+    let quadrant = if reduced >= 0.0 {
+        (reduced / half_pi + 0.5) as i64
+    } else {
+        (reduced / half_pi - 0.5) as i64
+    };
+    let remainder = reduced - quadrant as f64 * half_pi;
+    let (sine, cosine) = sin_cos_reduced(remainder);
+    match quadrant.rem_euclid(4) {
+        0 => (sine, cosine),
+        1 => (cosine, -sine),
+        2 => (-sine, -cosine),
+        _ => (-cosine, sine),
+    }
+}
+
+pub fn sin_f32(value: f32) -> f32 {
+    sin_cos_f64(f64::from(value)).0 as f32
+}
+
+pub fn cos_f32(value: f32) -> f32 {
+    sin_cos_f64(f64::from(value)).1 as f32
+}
