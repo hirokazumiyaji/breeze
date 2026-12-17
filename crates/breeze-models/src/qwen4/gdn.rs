@@ -29,6 +29,14 @@ impl Activations {
         })
     }
 
+    pub(crate) fn from_validated(tokens: usize, width: usize, values: Vec<f32>) -> Self {
+        Self {
+            tokens,
+            width,
+            values,
+        }
+    }
+
     pub fn tokens(&self) -> usize {
         self.tokens
     }

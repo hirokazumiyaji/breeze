@@ -5,6 +5,8 @@ pub mod convert;
 pub mod gdn;
 pub mod linear;
 pub mod math;
+pub mod moe;
 pub mod ple;
 pub mod qsa;
+pub mod streams;
 pub mod weights;
