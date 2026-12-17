@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use breeze_core::quant::{bf16_to_f32, f32_to_bf16};
 
-use super::math::{bf16_round, sigmoid_f32, silu_f32, sqrt_f32};
+use super::math::{bf16_round, linear_bf16, sigmoid_f32, silu_f32, sqrt_f32};
 
 const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
 const SPLITMIX_M1: u64 = 0xbf58_476d_1ce4_e5b9;
@@ -653,18 +653,6 @@ impl<'a> PleState<'a> {
 
     pub fn head_dim(&self) -> usize {
         self.head_dim
-    }
-}
-
-fn linear_bf16(weight: &[f32], output: &mut [f32], input: &[f32]) {
-    let in_features = input.len();
-    for (out_index, output_value) in output.iter_mut().enumerate() {
-        let mut total = 0.0_f32;
-        let base = out_index * in_features;
-        for (in_index, input_value) in input.iter().enumerate() {
-            total += weight[base + in_index] * input_value;
-        }
-        *output_value = bf16_round(total);
     }
 }
 
