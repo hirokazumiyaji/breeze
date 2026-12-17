@@ -4,6 +4,8 @@
 
 use breeze_core as _;
 
+#[cfg(target_os = "macos")]
+pub mod arena;
 pub mod device;
 #[cfg(target_os = "macos")]
 pub(crate) mod gdn;
@@ -19,6 +21,8 @@ pub(crate) mod routing;
 #[cfg(target_os = "macos")]
 pub mod upload;
 
+#[cfg(target_os = "macos")]
+pub use arena::{Arena, ArenaError, ArenaSlice};
 pub use device::Device;
 #[cfg(target_os = "macos")]
 pub use gemv::{GemvError, GemvExecutor};

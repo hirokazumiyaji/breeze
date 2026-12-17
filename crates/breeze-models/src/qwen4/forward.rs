@@ -5,7 +5,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use breeze_core::budget::MemoryPlan;
+use breeze_core::budget::{Bytes, MemoryPlan};
+use breeze_core::lifetime::{ArenaError, ArenaPlan, Interval, layout};
 use breeze_core::quant::bf16_to_f32;
 
 use super::config::Qwen4Config;
@@ -45,6 +46,153 @@ impl ModelOptions {
             normalize_topk: true,
             ple_seed: 1234,
         }
+    }
+}
+
+/// Scratch intervals used by one top-level forward pass of `tokens` tokens.
+///
+/// The persistent four-stream residual is bound separately and is not part of
+/// this scratch plan. IDs are stable: `2*layer` is that layer's attention output
+/// (first producer through residual-merge consumer), `2*layer + 1` is its
+/// MoE/MLP output, `2*layers` is the final mixer output (through the logits
+/// step), and `2*layers + 1` is the logits row. Output lifetimes are disjoint
+/// across layers, so the arena can alias them while keeping final output and
+/// logits separate.
+pub fn model_scratch_intervals(
+    layers: usize,
+    hidden: usize,
+    vocab: usize,
+    tokens: usize,
+    alignment: Bytes,
+) -> Result<Vec<Interval>, ArenaError> {
+    if layers == 0 || hidden == 0 || vocab == 0 || tokens == 0 {
+        return Err(ArenaError::InvalidInterval);
+    }
+    fn bytes(value: usize, factor: usize) -> Result<u64, ArenaError> {
+        let value = u64::try_from(value).map_err(|_| ArenaError::Overflow)?;
+        let factor = u64::try_from(factor).map_err(|_| ArenaError::Overflow)?;
+        value.checked_mul(factor).ok_or(ArenaError::Overflow)
+    }
+    let hidden_bytes = bytes(hidden, tokens)?
+        .checked_mul(4)
+        .ok_or(ArenaError::Overflow)?;
+    let vocab_bytes = bytes(vocab, 4)?;
+    let mut intervals = Vec::with_capacity(2 * layers + 2);
+    for layer in 0..layers {
+        let layer_use = u64::try_from(layer)
+            .map_err(|_| ArenaError::Overflow)?
+            .checked_mul(4)
+            .ok_or(ArenaError::Overflow)?;
+        let attention_use = layer_use.checked_add(1).ok_or(ArenaError::Overflow)?;
+        let attention_last = layer_use.checked_add(2).ok_or(ArenaError::Overflow)?;
+        let mlp_use = layer_use.checked_add(3).ok_or(ArenaError::Overflow)?;
+        let mlp_last = layer_use.checked_add(4).ok_or(ArenaError::Overflow)?;
+        let attention_id = u64::try_from(2 * layer).map_err(|_| ArenaError::Overflow)?;
+        let mlp_id = u64::try_from(2 * layer + 1).map_err(|_| ArenaError::Overflow)?;
+        intervals.push(Interval::new(
+            attention_id,
+            attention_use,
+            attention_last,
+            Bytes::new(hidden_bytes),
+            Bytes::new(alignment.as_u64()),
+        )?);
+        intervals.push(Interval::new(
+            mlp_id,
+            mlp_use,
+            mlp_last,
+            Bytes::new(hidden_bytes),
+            Bytes::new(alignment.as_u64()),
+        )?);
+    }
+    let final_use = u64::try_from(layers)
+        .map_err(|_| ArenaError::Overflow)?
+        .checked_mul(4)
+        .and_then(|value| value.checked_add(5))
+        .ok_or(ArenaError::Overflow)?;
+    let logits_use = final_use.checked_add(1).ok_or(ArenaError::Overflow)?;
+    let final_id = u64::try_from(2 * layers).map_err(|_| ArenaError::Overflow)?;
+    let logits_id = u64::try_from(2 * layers + 1).map_err(|_| ArenaError::Overflow)?;
+    intervals.push(Interval::new(
+        final_id,
+        final_use,
+        logits_use,
+        Bytes::new(hidden_bytes),
+        Bytes::new(alignment.as_u64()),
+    )?);
+    intervals.push(Interval::new(
+        logits_id,
+        logits_use,
+        logits_use,
+        Bytes::new(vocab_bytes),
+        Bytes::new(alignment.as_u64()),
+    )?);
+    Ok(intervals)
+}
+
+/// Precreated CPU scratch storage bound to one immutable arena plan.
+pub struct ScratchStorage {
+    plan: ArenaPlan,
+    storage: Vec<u8>,
+}
+
+impl ScratchStorage {
+    /// Reserve the complete arena storage once from a layout plan.
+    pub fn new(plan: ArenaPlan) -> Result<Self, ModelError> {
+        let total =
+            usize::try_from(plan.total_bytes().as_u64()).map_err(|_| ModelError::InvalidInput)?;
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(total)
+            .map_err(|_| ModelError::InvalidInput)?;
+        storage.resize(total, 0);
+        Ok(Self { plan, storage })
+    }
+
+    pub const fn plan(&self) -> &ArenaPlan {
+        &self.plan
+    }
+
+    pub fn len(&self) -> usize {
+        self.storage.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.storage.is_empty()
+    }
+
+    fn range(&self, id: u64) -> Option<(usize, usize)> {
+        let (offset, size) = self.plan.range(id)?;
+        let start = usize::try_from(offset.as_u64()).ok()?;
+        let len = usize::try_from(size.as_u64()).ok()?;
+        let end = start.checked_add(len)?;
+        if end <= self.storage.len() {
+            Some((start, end))
+        } else {
+            None
+        }
+    }
+
+    pub fn slice(&self, id: u64) -> Option<&[u8]> {
+        let (start, end) = self.range(id)?;
+        Some(&self.storage[start..end])
+    }
+
+    pub fn slice_mut(&mut self, id: u64) -> Option<&mut [u8]> {
+        let (start, end) = self.range(id)?;
+        Some(&mut self.storage[start..end])
+    }
+
+    pub fn write(&mut self, id: u64, data: &[u8]) -> Result<(), ModelError> {
+        let slice = self.slice_mut(id).ok_or(ModelError::InvalidState)?;
+        if data.len() > slice.len() {
+            return Err(ModelError::InvalidInput);
+        }
+        slice[..data.len()].copy_from_slice(data);
+        Ok(())
+    }
+
+    pub fn read(&self, id: u64) -> Result<&[u8], ModelError> {
+        self.slice(id).ok_or(ModelError::InvalidState)
     }
 }
 
@@ -201,6 +349,14 @@ fn map_moe(error: MoeError) -> ModelError {
         MoeError::NonFinite => ModelError::NonFinite,
         MoeError::InvalidActivations => ModelError::InvalidActivations,
         _ => ModelError::InvalidState,
+    }
+}
+
+fn map_arena(error: ArenaError) -> ModelError {
+    match error {
+        ArenaError::InvalidInterval | ArenaError::InvalidAlignment => ModelError::InvalidInput,
+        ArenaError::DuplicateId | ArenaError::TooManyIntervals => ModelError::Unsupported,
+        ArenaError::CapacityExceeded | ArenaError::Overflow => ModelError::ContextOverflow,
     }
 }
 
@@ -712,6 +868,36 @@ impl Qwen4Model {
 
     pub fn memory_plan(&self) -> Option<&MemoryPlan> {
         self.plan.as_ref()
+    }
+
+    /// Build the top-level scratch arena plan for `tokens` tokens.
+    pub fn scratch_plan(
+        &self,
+        tokens: usize,
+        alignment: Bytes,
+        capacity: Bytes,
+    ) -> Result<ArenaPlan, ArenaError> {
+        let intervals = model_scratch_intervals(
+            self.layers.len(),
+            self.hidden,
+            self.vocab,
+            tokens,
+            alignment,
+        )?;
+        layout(&intervals, capacity)
+    }
+
+    /// Precreate CPU scratch slices bound to an admitted plan.
+    pub fn precreate_scratch(
+        &self,
+        tokens: usize,
+        alignment: Bytes,
+        capacity: Bytes,
+    ) -> Result<ScratchStorage, ModelError> {
+        let plan = self
+            .scratch_plan(tokens, alignment, capacity)
+            .map_err(map_arena)?;
+        ScratchStorage::new(plan)
     }
 
     fn validate_ids(&self, ids: &[u32]) -> Result<(), ModelError> {

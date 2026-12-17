@@ -5,6 +5,7 @@
 
 pub mod budget;
 pub mod index;
+pub mod lifetime;
 pub mod linear;
 pub mod quant;
 pub mod session;
