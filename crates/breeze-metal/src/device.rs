@@ -32,7 +32,7 @@ impl Wake for ThreadWake {
 }
 
 #[cfg(target_os = "macos")]
-fn block_on<F: Future>(future: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     let waker = Waker::from(Arc::new(ThreadWake {
         thread: std::thread::current(),
     }));
@@ -59,6 +59,10 @@ impl MetalBuffer {
     pub fn size(&self) -> u64 {
         self.size
     }
+
+    pub(crate) fn raw(&self) -> &wgpu::Buffer {
+        &self.raw
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -68,12 +72,20 @@ pub struct MetalCompletion {
 }
 
 #[cfg(target_os = "macos")]
+impl MetalCompletion {
+    pub(crate) fn from_receiver(receiver: mpsc::Receiver<()>) -> Self {
+        Self { receiver }
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub struct MetalBackend {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     max_workgroups: u32,
+    gemv: crate::gemv::GemvPipelines,
 }
 
 #[cfg(target_os = "macos")]
@@ -116,6 +128,7 @@ impl MetalBackend {
         if let Some(error) = block_on(device.pop_error_scope()) {
             return Err(MetalError::Shader(format!("{error}")));
         }
+        let gemv = crate::gemv::GemvPipelines::new(&device)?;
         let bind_group_layout = pipeline.get_bind_group_layout(0);
         let max_workgroups = device.limits().max_compute_workgroups_per_dimension;
         Ok(Self {
@@ -124,6 +137,7 @@ impl MetalBackend {
             pipeline,
             bind_group_layout,
             max_workgroups,
+            gemv,
         })
     }
 }
@@ -205,6 +219,26 @@ impl Backend for MetalBackend {
         let _ = self.device.poll(wgpu::PollType::Poll);
         matches!(completion.receiver.try_recv(), Ok(()))
     }
+
+    fn submit_gemv(
+        &self,
+        weights: &Self::Buffer,
+        input: &Self::Buffer,
+        output: &Self::Buffer,
+        params: &Self::Buffer,
+        dispatch: &crate::queue::GemvDispatch,
+    ) -> Result<Self::Completion, MetalError> {
+        self.gemv.submit(&crate::gemv::GemvSubmission {
+            device: &self.device,
+            queue: &self.queue,
+            weights,
+            input,
+            output,
+            params,
+            dispatch,
+            max_workgroups: self.max_workgroups,
+        })
+    }
 }
 
 /// Safe Metal device and its single ordered queue.
@@ -225,6 +259,11 @@ impl Device {
     /// Borrow the ordered queue.
     pub fn queue(&self) -> &Queue<MetalBackend> {
         &self.queue
+    }
+
+    /// Maximum compute workgroups in one dispatch dimension.
+    pub fn max_workgroups(&self) -> u32 {
+        self.queue.backend().max_workgroups
     }
 
     /// Allocate a storage buffer initialized with `initial` and zero padding.
@@ -252,7 +291,8 @@ impl Device {
             size,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::UNIFORM,
             mapped_at_creation: false,
         });
         if !initial.is_empty() {
@@ -306,6 +346,32 @@ impl Device {
         drop(view);
         staging.unmap();
         Ok(output)
+    }
+
+    pub(crate) fn write_buffer(
+        &self,
+        buffer: &MetalBuffer,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), MetalError> {
+        if offset % 4 != 0 || data.len() % 4 != 0 {
+            return Err(MetalError::InvalidBuffer(String::from(
+                "write offset and length must be word aligned",
+            )));
+        }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| MetalError::InvalidBuffer(String::from("write range overflow")))?;
+        if end > buffer.size {
+            return Err(MetalError::InvalidBuffer(String::from(
+                "write exceeds buffer size",
+            )));
+        }
+        self.queue
+            .backend()
+            .queue
+            .write_buffer(&buffer.raw, offset, data);
+        Ok(())
     }
 }
 

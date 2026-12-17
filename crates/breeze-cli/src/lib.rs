@@ -5,6 +5,7 @@
 pub mod convert;
 pub mod hardware;
 pub mod json;
+pub mod linear;
 pub mod options;
 pub mod shards;
 pub mod tokenizer;

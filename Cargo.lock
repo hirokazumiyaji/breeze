@@ -63,6 +63,7 @@ name = "breeze-metal"
 version = "0.1.0"
 dependencies = [
  "breeze-core",
+ "breeze-models",
  "wgpu",
 ]
 
