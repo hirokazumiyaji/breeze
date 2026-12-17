@@ -4,3 +4,4 @@
 
 pub mod json;
 pub mod shards;
+pub mod tokenizer;

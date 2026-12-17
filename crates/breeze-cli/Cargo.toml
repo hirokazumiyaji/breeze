@@ -3,7 +3,7 @@ name = "breeze-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
+rust-version = "1.88"
 publish.workspace = true
 
 [[bin]]
@@ -14,6 +14,14 @@ path = "src/main.rs"
 breeze-core = { workspace = true }
 breeze-metal = { workspace = true }
 breeze-models = { workspace = true }
+
+# Host-only Qwen4 chat tokenizer. The pinned checkpoint uses the Qwen 3.5
+# byte-level BPE vocabulary/pattern plus 33 added tokens, which is embedded in
+# this crate's `vocab-qwen3_5` feature; the alternative is reimplementing the
+# Unicode pre-tokenizer, rank merge loop and 248k-entry vocabulary table.
+tiktoken = { version = "5.9.2", default-features = false, features = [
+    "vocab-qwen3_5",
+] }
 
 [lints]
 workspace = true
