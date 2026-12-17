@@ -34,9 +34,9 @@
   external packages to the normal build graph.
 - **Binary size**: the `breeze` shell binary remains 455,584 bytes because B07
   does not link the Metal adapter into the CLI. A minimal release example that
-  opens the device, copies guarded data and reads it back is 5,293,632 bytes
-  (+4,838,048 bytes over the shell baseline); the B09 device open also validates
-  and embeds the GEMV pipelines.
+  opens the device, copies guarded data and reads it back is 5,292,368 bytes
+  (+4,836,784 bytes over the shell baseline); the B09/B10 device open also
+  validates and embeds the GEMV and PLE pipelines.
 - **Dispatch cost** (MacBook-class Apple M3 Max, 48 GiB unified memory,
   40 cores, Metal 4; Rust 1.100.1 release): 2,000 sequential 3-element guarded
   copy dispatches using `submit` + `Ticket::wait_buffers` averaged **1,634 us

@@ -3,4 +3,6 @@
 pub mod config;
 pub mod convert;
 pub mod linear;
+pub mod math;
+pub mod ple;
 pub mod weights;

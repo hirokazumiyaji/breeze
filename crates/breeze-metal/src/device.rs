@@ -86,6 +86,7 @@ pub struct MetalBackend {
     bind_group_layout: wgpu::BindGroupLayout,
     max_workgroups: u32,
     gemv: crate::gemv::GemvPipelines,
+    _ple: crate::ple::PlePipelines,
 }
 
 #[cfg(target_os = "macos")]
@@ -129,6 +130,7 @@ impl MetalBackend {
             return Err(MetalError::Shader(format!("{error}")));
         }
         let gemv = crate::gemv::GemvPipelines::new(&device)?;
+        let ple = crate::ple::PlePipelines::new(&device)?;
         let bind_group_layout = pipeline.get_bind_group_layout(0);
         let max_workgroups = device.limits().max_compute_workgroups_per_dimension;
         Ok(Self {
@@ -138,6 +140,7 @@ impl MetalBackend {
             bind_group_layout,
             max_workgroups,
             gemv,
+            _ple: ple,
         })
     }
 }
