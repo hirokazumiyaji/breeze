@@ -23,10 +23,13 @@ FORBIDDEN_IDENTIFIERS = ("unsafe", "Clone", "clone", "clone_from", "cloned")
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 RAW_STRING = re.compile(r'(?:br|cr|r)(#*)"')
 CRATE_ROOTS = {
-    "breeze-core": "crates/breeze-core/src/lib.rs",
-    "breeze-models": "crates/breeze-models/src/lib.rs",
-    "breeze-metal": "crates/breeze-metal/src/lib.rs",
-    "breeze-cli": "crates/breeze-cli/src/main.rs",
+    "breeze-core": ["crates/breeze-core/src/lib.rs"],
+    "breeze-models": ["crates/breeze-models/src/lib.rs"],
+    "breeze-metal": ["crates/breeze-metal/src/lib.rs"],
+    "breeze-cli": [
+        "crates/breeze-cli/src/main.rs",
+        "crates/breeze-cli/src/lib.rs",
+    ],
 }
 PORTABLE_CRATES = ("breeze-core", "breeze-models")
 ALLOWED_PORTABLE_DEPENDENCIES = {
@@ -197,22 +200,23 @@ def find_rust_files(base):
 
 def check_crate_roots():
     errors = []
-    for crate, path in CRATE_ROOTS.items():
-        full_path = os.path.join(ROOT, path)
-        try:
-            with open(full_path, encoding="utf-8") as handle:
-                text = handle.read()
-        except OSError as error:
-            errors.append(f"{path}: cannot read crate root: {error}")
-            continue
-        masked = mask_non_code(text)
-        if "#![forbid(unsafe_code)]" not in masked:
-            errors.append(f"{path}: missing #![forbid(unsafe_code)]")
-        if crate in PORTABLE_CRATES:
-            if "#![no_std]" not in masked:
-                errors.append(f"{path}: portable crate must declare #![no_std]")
-            if re.search(r"\bextern\s+crate\s+std\b", masked):
-                errors.append(f"{path}: portable crate must not link std")
+    for crate, paths in CRATE_ROOTS.items():
+        for path in paths:
+            full_path = os.path.join(ROOT, path)
+            try:
+                with open(full_path, encoding="utf-8") as handle:
+                    text = handle.read()
+            except OSError as error:
+                errors.append(f"{path}: cannot read crate root: {error}")
+                continue
+            masked = mask_non_code(text)
+            if "#![forbid(unsafe_code)]" not in masked:
+                errors.append(f"{path}: missing #![forbid(unsafe_code)]")
+            if crate in PORTABLE_CRATES:
+                if "#![no_std]" not in masked:
+                    errors.append(f"{path}: portable crate must declare #![no_std]")
+                if re.search(r"\bextern\s+crate\s+std\b", masked):
+                    errors.append(f"{path}: portable crate must not link std")
     return errors
 
 

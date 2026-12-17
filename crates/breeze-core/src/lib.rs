@@ -3,4 +3,6 @@
 
 //! Pure, allocator-free domain logic for Breeze.
 
+pub mod index;
 pub mod session;
+pub mod tensor;
