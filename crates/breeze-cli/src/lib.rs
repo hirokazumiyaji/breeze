@@ -2,6 +2,7 @@
 
 //! Host-side library for the Breeze command line tool.
 
+pub mod convert;
 pub mod hardware;
 pub mod json;
 pub mod options;
