@@ -20,7 +20,17 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out repository
+        env:
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          auth_header=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\r\n')
+          auth_args=(-c "http.${SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth_header}")
+          git "${auth_args[@]}" clone --no-checkout --depth=1 "$REPOSITORY_URL" .
+          git "${auth_args[@]}" fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
