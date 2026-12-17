@@ -546,6 +546,103 @@ impl QsaState {
         bytes
     }
 
+    pub fn validate_state(&self, bytes: &[u8]) -> Result<usize, QsaError> {
+        if bytes.len() < 16 {
+            return Err(QsaError::InvalidCursor);
+        }
+        let mut cursor_bytes = [0_u8; 8];
+        cursor_bytes.copy_from_slice(&bytes[..8]);
+        let cursor = usize::try_from(u64::from_le_bytes(cursor_bytes))
+            .map_err(|_| QsaError::InvalidCursor)?;
+        let mut tail_bytes = [0_u8; 8];
+        tail_bytes.copy_from_slice(&bytes[8..16]);
+        let tail_count =
+            usize::try_from(u64::from_le_bytes(tail_bytes)).map_err(|_| QsaError::InvalidCursor)?;
+        if cursor > self.shape.max_positions
+            || tail_count >= self.shape.compress_ratio
+            || tail_count != cursor % self.shape.compress_ratio
+        {
+            return Err(QsaError::InvalidCursor);
+        }
+        let key_len = cursor
+            .checked_mul(self.shape.num_kv_heads)
+            .and_then(|value| value.checked_mul(self.shape.head_dim))
+            .ok_or(QsaError::InvalidCursor)?;
+        let compressed_len = (cursor / self.shape.compress_ratio)
+            .checked_mul(self.shape.indexer_dim)
+            .ok_or(QsaError::InvalidCursor)?;
+        let tail_len = tail_count
+            .checked_mul(self.shape.indexer_dim)
+            .ok_or(QsaError::InvalidCursor)?;
+        let expected = key_len
+            .checked_mul(2)
+            .and_then(|value| value.checked_add(compressed_len))
+            .and_then(|value| value.checked_add(tail_len))
+            .and_then(|value| value.checked_mul(2))
+            .and_then(|value| value.checked_add(16))
+            .ok_or(QsaError::InvalidCursor)?;
+        if bytes.len() != expected {
+            return Err(QsaError::InvalidCursor);
+        }
+        for chunk in bytes[16..].chunks_exact(2) {
+            let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if !bf16_to_f32(bits).is_finite() {
+                return Err(QsaError::NonFinite);
+            }
+        }
+        Ok(cursor)
+    }
+
+    pub fn restore_state(&mut self, bytes: &[u8]) -> Result<(), QsaError> {
+        let cursor = self.validate_state(bytes)?;
+        let mut tail_bytes = [0_u8; 8];
+        tail_bytes.copy_from_slice(&bytes[8..16]);
+        let tail_count =
+            usize::try_from(u64::from_le_bytes(tail_bytes)).map_err(|_| QsaError::InvalidCursor)?;
+        let key_len = cursor
+            .checked_mul(self.shape.num_kv_heads)
+            .and_then(|value| value.checked_mul(self.shape.head_dim))
+            .ok_or(QsaError::InvalidCursor)?;
+        let compressed_len = (cursor / self.shape.compress_ratio)
+            .checked_mul(self.shape.indexer_dim)
+            .ok_or(QsaError::InvalidCursor)?;
+        let tail_len = tail_count
+            .checked_mul(self.shape.indexer_dim)
+            .ok_or(QsaError::InvalidCursor)?;
+        let mut offset = 16;
+        let mut next_u16 = || -> u16 {
+            let value = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+            offset += 2;
+            value
+        };
+        self.keys.clear();
+        for _ in 0..key_len {
+            self.keys.push(next_u16());
+        }
+        self.values.clear();
+        for _ in 0..key_len {
+            self.values.push(next_u16());
+        }
+        self.compressed_keys.clear();
+        for _ in 0..compressed_len {
+            self.compressed_keys.push(next_u16());
+        }
+        self.index_tail.fill(0);
+        for slot in self.index_tail.iter_mut().take(tail_len) {
+            *slot = next_u16();
+        }
+        self.tail_count = tail_count;
+        self.cursor = cursor;
+        self.scores.clear();
+        self.order.clear();
+        self.selected_groups.clear();
+        self.positions.clear();
+        self.logits.clear();
+        self.probabilities.clear();
+        self.trace_logits.clear();
+        Ok(())
+    }
+
     fn token_index(&self, position: usize, kv_head: usize, index: usize) -> usize {
         (position * self.shape.num_kv_heads + kv_head) * self.shape.head_dim + index
     }

@@ -1,0 +1,405 @@
+//! `breeze run` command and serial generation loop.
+
+use std::fmt;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+
+use breeze_core::budget::{Hardware, Options};
+use breeze_metal as _;
+use breeze_models::Model;
+use breeze_models::qwen4::forward::Qwen4State;
+
+use crate::backend::{BackendError, load_source_with_budget, load_source_with_hardware};
+use crate::generate::{FinishReason, GenerateError, Worker};
+use crate::options::parse_options;
+use crate::tokenizer::{Message, TokenId, Utf8Decoder, encode_chat, stop_token_ids};
+
+const RUN_USAGE: &str = "\
+Usage: breeze run MODEL [OPTIONS]
+
+Options:
+  -p, --prompt TEXT    One-shot user prompt (otherwise read lines interactively)
+      --max-tokens N   Maximum generated tokens (default: 256)
+      --context N      Maximum context positions (default: 8192)
+      --kv bf16        KV precision (q8 is unavailable in this build)
+      --profile NAME   Explicit EcoStream or BalancedFast admission profile
+      --cap SIZE       Explicit admission cap (alias --max-mem)
+      --max-mem SIZE   Explicit admission cap
+      --measured-empty-process-peak SIZE
+                       Measured empty-process peak for headroom admission
+      --allow-lossy    Allow a lossy converted artifact
+  -h, --help           Show this help and exit
+
+Unavailable in this build: --mtp-depth, --prefix-cache, --offload-ple
+";
+
+/// Argument parsing outcomes.
+pub enum RunParse {
+    Help,
+    Error(String),
+    Run(RunArguments),
+}
+
+/// Parsed `breeze run` arguments.
+pub struct RunArguments {
+    pub model: PathBuf,
+    pub prompt: Option<String>,
+    pub max_tokens: usize,
+    pub context: usize,
+    pub allow_lossy: bool,
+    pub budget: Options,
+}
+
+fn parse_positive(text: &str, option: &str) -> Result<usize, String> {
+    let value = text
+        .parse::<usize>()
+        .map_err(|_| format!("invalid value for {option}: {text}"))?;
+    if value == 0 {
+        return Err(format!("{option} must be positive"));
+    }
+    Ok(value)
+}
+
+/// Parse `breeze run` arguments (not including the `run` word).
+pub fn parse_run_arguments(arguments: &[String]) -> RunParse {
+    let mut model: Option<PathBuf> = None;
+    let mut prompt: Option<String> = None;
+    let mut max_tokens = 256_usize;
+    let mut context = 8192_usize;
+    let mut allow_lossy = false;
+    let mut max_tokens_set = false;
+    let mut context_set = false;
+    let mut kv_set = false;
+    let mut help = false;
+    let mut budget_args: Vec<String> = Vec::new();
+    let mut index = 0_usize;
+    while index < arguments.len() {
+        let argument = &arguments[index];
+        index += 1;
+        match argument.as_str() {
+            "-h" | "--help" => help = true,
+            "-p" | "--prompt" => {
+                if prompt.is_some() {
+                    return RunParse::Error(String::from("duplicate option: prompt"));
+                }
+                let Some(value) = arguments.get(index) else {
+                    return RunParse::Error(String::from("missing value for prompt"));
+                };
+                index += 1;
+                prompt = Some(String::from(value.as_str()));
+            }
+            "--max-tokens" => {
+                if max_tokens_set {
+                    return RunParse::Error(String::from("duplicate option: max-tokens"));
+                }
+                max_tokens_set = true;
+                let Some(value) = arguments.get(index) else {
+                    return RunParse::Error(String::from("missing value for max-tokens"));
+                };
+                index += 1;
+                match parse_positive(value, "max-tokens") {
+                    Ok(parsed) => max_tokens = parsed,
+                    Err(error) => return RunParse::Error(error),
+                }
+            }
+            "--context" => {
+                if context_set {
+                    return RunParse::Error(String::from("duplicate option: context"));
+                }
+                context_set = true;
+                let Some(value) = arguments.get(index) else {
+                    return RunParse::Error(String::from("missing value for context"));
+                };
+                index += 1;
+                match parse_positive(value, "context") {
+                    Ok(parsed) => context = parsed,
+                    Err(error) => return RunParse::Error(error),
+                }
+            }
+            "--profile" | "--cap" | "--max-mem" | "--measured-empty-process-peak" => {
+                let Some(value) = arguments.get(index) else {
+                    return RunParse::Error(format!("missing value for {argument}"));
+                };
+                index += 1;
+                budget_args.push(String::from(argument.as_str()));
+                budget_args.push(String::from(value.as_str()));
+            }
+            "--allow-lossy" => allow_lossy = true,
+            "--kv" => {
+                if kv_set {
+                    return RunParse::Error(String::from("duplicate option: kv"));
+                }
+                kv_set = true;
+                let Some(value) = arguments.get(index) else {
+                    return RunParse::Error(String::from("missing value for kv"));
+                };
+                index += 1;
+                match value.as_str() {
+                    "bf16" => {}
+                    "q8" => {
+                        return RunParse::Error(String::from(
+                            "--kv q8 is unavailable in this build",
+                        ));
+                    }
+                    other => {
+                        return RunParse::Error(format!("invalid value for kv: {other}"));
+                    }
+                }
+            }
+            "--mtp-depth" | "--prefix-cache" | "--offload-ple" => {
+                return RunParse::Error(format!("{argument} is unavailable in this build"));
+            }
+            option if option.starts_with('-') => {
+                return RunParse::Error(format!("unknown option: {option}"));
+            }
+            value => {
+                if model.is_some() {
+                    return RunParse::Error(String::from("more than one model path was given"));
+                }
+                model = Some(PathBuf::from(value));
+            }
+        }
+    }
+    if help {
+        return RunParse::Help;
+    }
+    let budget = match parse_options(&budget_args) {
+        Ok(budget) => budget,
+        Err(error) => return RunParse::Error(error.to_string()),
+    };
+    let Some(model) = model else {
+        return RunParse::Error(String::from("missing model path"));
+    };
+    if prompt.as_deref() == Some("") {
+        return RunParse::Error(String::from("prompt must not be empty"));
+    }
+    RunParse::Run(RunArguments {
+        model,
+        prompt,
+        max_tokens,
+        context,
+        allow_lossy,
+        budget,
+    })
+}
+
+/// Errors from one run request.
+#[derive(Debug)]
+pub enum RunError {
+    InvalidInput(&'static str),
+    Backend(BackendError),
+    Encode(String),
+    Generate(GenerateError),
+    Decode(String),
+    Io(String),
+}
+
+impl fmt::Display for RunError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(detail) => formatter.write_str(detail),
+            Self::Backend(error) => write!(formatter, "{error}"),
+            Self::Encode(error) => write!(formatter, "tokenizer failed: {error}"),
+            Self::Generate(error) => write!(formatter, "{error}"),
+            Self::Decode(error) => write!(formatter, "decoding failed: {error}"),
+            Self::Io(error) => write!(formatter, "I/O failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for RunError {}
+
+impl From<BackendError> for RunError {
+    fn from(error: BackendError) -> Self {
+        Self::Backend(error)
+    }
+}
+
+impl From<GenerateError> for RunError {
+    fn from(error: GenerateError) -> Self {
+        Self::Generate(error)
+    }
+}
+
+fn decode_visible(tokens: &[u32], finish_reason: FinishReason) -> Result<String, RunError> {
+    let mut decoder = Utf8Decoder::new();
+    let mut text = String::new();
+    for token in tokens {
+        decoder
+            .push_token(TokenId::new(*token), &mut text)
+            .map_err(|error| RunError::Decode(error.to_string()))?;
+    }
+    if finish_reason == FinishReason::Stop {
+        decoder
+            .finish()
+            .map_err(|error| RunError::Decode(error.to_string()))?;
+    }
+    Ok(text)
+}
+
+fn encode_user(prompt: &str) -> Result<Vec<u32>, RunError> {
+    let messages = [Message::user(prompt)];
+    let tokens =
+        encode_chat(&messages, &[]).map_err(|error| RunError::Encode(error.to_string()))?;
+    let mut values = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        values.push(token.value());
+    }
+    Ok(values)
+}
+
+fn run_once<M: Model<State = Qwen4State>>(
+    worker: &mut Worker<M>,
+    prompt_ids: &[u32],
+    max_tokens: usize,
+    cancel: &AtomicBool,
+) -> Result<String, RunError> {
+    let stops = stop_token_ids();
+    let mut stop_values = Vec::with_capacity(stops.len());
+    for token in stops {
+        stop_values.push(token.value());
+    }
+    let generated = worker.run(prompt_ids, max_tokens, &stop_values, cancel)?;
+    let crate::generate::Generated {
+        tokens,
+        finish_reason,
+        ..
+    } = generated;
+    decode_visible(&tokens, finish_reason)
+}
+
+fn execute(
+    arguments: &RunArguments,
+    hardware: Option<&Hardware>,
+    stdin: &mut dyn BufRead,
+    stdout: &mut dyn Write,
+) -> Result<(), RunError> {
+    let loaded = match hardware {
+        Some(hardware) => load_source_with_hardware(
+            &arguments.model,
+            arguments.context,
+            arguments.allow_lossy,
+            hardware,
+            &arguments.budget,
+        )?,
+        None => load_source_with_budget(
+            &arguments.model,
+            arguments.context,
+            arguments.allow_lossy,
+            &arguments.budget,
+        )?,
+    };
+    let mut worker = Worker::new(loaded);
+    let cancel = AtomicBool::new(false);
+    if let Some(prompt) = &arguments.prompt {
+        let prompt_ids = encode_user(prompt)?;
+        let text = run_once(&mut worker, &prompt_ids, arguments.max_tokens, &cancel)?;
+        if !text.is_empty() {
+            writeln!(stdout, "{text}").map_err(|error| RunError::Io(error.to_string()))?;
+        }
+        stdout
+            .flush()
+            .map_err(|error| RunError::Io(error.to_string()))?;
+        return Ok(());
+    }
+    let mut messages: Vec<Message> = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = stdin
+            .read_line(&mut line)
+            .map_err(|error| RunError::Io(error.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        let user_text = line.trim_end_matches(['\r', '\n']);
+        if user_text.is_empty() {
+            return Err(RunError::InvalidInput("user input must not be empty"));
+        }
+        messages.push(Message::user(user_text));
+        let tokens =
+            encode_chat(&messages, &[]).map_err(|error| RunError::Encode(error.to_string()))?;
+        let mut prompt_ids = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            prompt_ids.push(token.value());
+        }
+        let response = run_once(&mut worker, &prompt_ids, arguments.max_tokens, &cancel)?;
+        writeln!(stdout, "{response}").map_err(|error| RunError::Io(error.to_string()))?;
+        stdout
+            .flush()
+            .map_err(|error| RunError::Io(error.to_string()))?;
+        messages.push(Message::assistant(response));
+    }
+    Ok(())
+}
+
+fn run_command_inner(
+    arguments: &[String],
+    hardware: Option<&Hardware>,
+    stdin: &mut dyn BufRead,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    match parse_run_arguments(arguments) {
+        RunParse::Help => {
+            let _ = write!(stdout, "{RUN_USAGE}");
+            0
+        }
+        RunParse::Error(error) => {
+            let _ = writeln!(stderr, "breeze: {error}");
+            let _ = write!(stderr, "{RUN_USAGE}");
+            2
+        }
+        RunParse::Run(parsed) => match execute(&parsed, hardware, stdin, stdout) {
+            Ok(()) => 0,
+            Err(error) => {
+                let _ = writeln!(stderr, "breeze: {error}");
+                1
+            }
+        },
+    }
+}
+
+/// Execute the `run` command with explicit streams and return an exit code.
+pub fn run_command(
+    arguments: &[String],
+    stdin: &mut dyn BufRead,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    run_command_inner(arguments, None, stdin, stdout, stderr)
+}
+
+/// Test/embedder entry point with explicit host hardware and offline adapter.
+pub fn run_command_with_hardware(
+    arguments: &[String],
+    hardware: &Hardware,
+    stdin: &mut dyn BufRead,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    run_command_inner(arguments, Some(hardware), stdin, stdout, stderr)
+}
+
+/// Entry point for the binary's `run` subcommand.
+pub fn run_cli(arguments: &[String]) -> ExitCode {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    let mut stdin_lock = stdin.lock();
+    let mut stdout_lock = stdout.lock();
+    let mut stderr_lock = stderr.lock();
+    let code = run_command(
+        arguments,
+        &mut stdin_lock,
+        &mut stdout_lock,
+        &mut stderr_lock,
+    );
+    if code == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(code)
+    }
+}

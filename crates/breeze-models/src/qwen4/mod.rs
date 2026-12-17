@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod convert;
+pub mod forward;
 pub mod gdn;
 pub mod linear;
 pub mod math;
