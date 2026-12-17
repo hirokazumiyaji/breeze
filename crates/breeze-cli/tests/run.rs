@@ -838,10 +838,9 @@ fn binary_help_exit_codes_and_stderr_separation() {
                 || (hardware.chip == Chip::M3Max
                     && hardware.physical_ram.as_u64() == Bytes::gib(48).as_u64()
                     && hardware.gpu_cores == Some(40));
-            known
-                || (hardware.physical_ram.as_u64() >= Bytes::gib(13).as_u64()
-                    && hardware.unified_memory
-                    && hardware.metal_device)
+            hardware.unified_memory
+                && hardware.metal_device
+                && (known || hardware.physical_ram.as_u64() >= Bytes::gib(13).as_u64())
         });
         if can_admit {
             let (root, manifest) = fixture_manifest();
