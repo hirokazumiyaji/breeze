@@ -11,6 +11,7 @@ pub mod device;
 pub(crate) mod gdn;
 #[cfg(target_os = "macos")]
 pub mod gemv;
+pub mod pipeline;
 #[cfg(target_os = "macos")]
 pub(crate) mod ple;
 #[cfg(target_os = "macos")]
@@ -26,6 +27,7 @@ pub use arena::{Arena, ArenaError, ArenaSlice};
 pub use device::Device;
 #[cfg(target_os = "macos")]
 pub use gemv::{GemvError, GemvExecutor};
+pub use pipeline::{DeviceCaps, PipelineError, PipelineId, Policy, Shape, select_pipeline};
 pub use queue::{
     Backend, Batch, GemvBatch, GemvDispatch, GemvEncoding, GemvLeases, GemvTicket, Queue, Ticket,
 };

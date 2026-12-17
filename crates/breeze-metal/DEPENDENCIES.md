@@ -34,7 +34,7 @@
   external packages to the normal build graph.
 - **Binary size**: the B07 shell binary was 455,584 bytes. From B14 the
   `breeze` CLI links the Metal adapter and model forward path, so the release
-  shell binary is 6,750,832 bytes (B15 adds the bench command); a minimal Metal example that opens the
+  shell binary is 6,767,392 bytes (B15 adds the bench command); a minimal Metal example that opens the
   device, copies guarded data and reads it back is 5,326,784 bytes. The
   B09-B14 device open validates and embeds the GEMV, PLE, GDN, QSA, streams and
   MoE pipelines.

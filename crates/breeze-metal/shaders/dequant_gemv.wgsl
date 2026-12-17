@@ -149,3 +149,141 @@ fn gemv_affine(
     }
     reduce_row(row, sum, lane);
 }
+
+struct NormParams {
+    rows: u32,
+    columns: u32,
+    row_stride: u32,
+    epsilon: f32,
+}
+
+@group(1) @binding(0) var<storage, read> norm_weights: array<u32>;
+@group(1) @binding(1) var<storage, read> norm_activations: array<f32>;
+@group(1) @binding(2) var<storage, read> norm_bias: array<f32>;
+@group(1) @binding(3) var<storage, read_write> norm_outputs: array<f32>;
+@group(1) @binding(4) var<uniform> norm_params: NormParams;
+
+fn norm_round_bf16(input: f32) -> f32 {
+    let bits = bitcast<u32>(input);
+    if ((bits & 0x7f800000u) == 0x7f800000u) {
+        if ((bits & 0x007fffffu) != 0u) {
+            return bitcast<f32>((bits & 0x80000000u) | 0x7fc00000u);
+        }
+        return input;
+    }
+    let lsb = (bits >> 16u) & 1u;
+    let rounded = bits + 0x7fffu + lsb;
+    return bitcast<f32>(rounded & 0xffff0000u);
+}
+
+fn norm_weight_word(index: u32) -> u32 {
+    var value = 0u;
+    if (index < arrayLength(&norm_weights)) {
+        value = norm_weights[index];
+    }
+    return value;
+}
+
+fn norm_activation(index: u32) -> f32 {
+    var value = 0.0;
+    if (index < arrayLength(&norm_activations)) {
+        value = norm_activations[index];
+    }
+    return value;
+}
+
+fn norm_bias_value(index: u32) -> f32 {
+    var value = 0.0;
+    if (index < arrayLength(&norm_bias)) {
+        value = norm_bias[index];
+    }
+    return value;
+}
+
+@compute @workgroup_size(64)
+fn gemv_bf16_norm(
+    @builtin(workgroup_id) workgroup: vec3<u32>,
+    @builtin(local_invocation_id) local: vec3<u32>,
+) {
+    let row = workgroup.x;
+    let lane = local.x;
+    if (norm_params.rows == 0u
+        || norm_params.columns == 0u
+        || norm_params.row_stride == 0u
+        || !(norm_params.epsilon > 0.0))
+    {
+        if (row == 0u) {
+            var index = lane;
+            loop {
+                if (index >= arrayLength(&norm_outputs)) {
+                    break;
+                }
+                norm_outputs[index] = 0.0;
+                index = index + 64u;
+            }
+        }
+        return;
+    }
+    if (row >= norm_params.rows) {
+        return;
+    }
+    var squares = 0.0;
+    var column = lane;
+    loop {
+        if (column >= norm_params.columns) {
+            break;
+        }
+        let activation = norm_activation(column);
+        squares = squares + activation * activation;
+        column = column + 64u;
+    }
+    partials[lane] = squares;
+    workgroupBarrier();
+    var stride = 32u;
+    loop {
+        if (lane < stride) {
+            partials[lane] = partials[lane] + partials[lane + stride];
+        }
+        workgroupBarrier();
+        if (stride == 1u) {
+            break;
+        }
+        stride = stride / 2u;
+    }
+    let variance = partials[0] / f32(norm_params.columns);
+    let inverse = inverseSqrt(variance + norm_params.epsilon);
+    var sum = 0.0;
+    column = lane;
+    let row_base = row * norm_params.row_stride;
+    loop {
+        if (column >= norm_params.columns) {
+            break;
+        }
+        let activation = norm_activation(column);
+        let normalized = norm_round_bf16(
+            (activation * inverse) * (1.0 + norm_bias_value(column)),
+        );
+        let byte_offset = row_base + column * 2u;
+        let word = norm_weight_word(byte_offset / 4u);
+        let half = (byte_offset % 4u) * 8u;
+        let weight = norm_round_bf16(f32_from_bf16((word >> half) & 0xffffu));
+        sum = sum + weight * normalized;
+        column = column + 64u;
+    }
+    partials[lane] = sum;
+    workgroupBarrier();
+    stride = 32u;
+    loop {
+        if (lane < stride) {
+            partials[lane] = partials[lane] + partials[lane + stride];
+        }
+        workgroupBarrier();
+        if (stride == 1u) {
+            break;
+        }
+        stride = stride / 2u;
+    }
+    if (lane == 0u) {
+        norm_outputs[row] = partials[0];
+    }
+}

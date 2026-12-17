@@ -170,3 +170,137 @@ fn gdn_state_update(
         column = column + 64u;
     }
 }
+
+struct GdnFusedParams {
+    key_heads: u32,
+    key_head_dim: u32,
+    value_heads: u32,
+    value_head_dim: u32,
+}
+
+@group(1) @binding(0) var<storage, read> fused_queries: array<f32>;
+@group(1) @binding(1) var<storage, read> fused_keys: array<f32>;
+@group(1) @binding(2) var<storage, read> fused_values: array<f32>;
+@group(1) @binding(3) var<storage, read> fused_gates: array<f32>;
+@group(1) @binding(4) var<storage, read_write> fused_state: array<f32>;
+@group(1) @binding(5) var<storage, read_write> fused_output: array<f32>;
+@group(1) @binding(6) var<uniform> fused_params: GdnFusedParams;
+
+var<workgroup> shared_decay: f32;
+var<workgroup> shared_beta: f32;
+
+fn fused_gate(index: u32) -> f32 {
+    if (index < arrayLength(&fused_gates)) {
+        return fused_gates[index];
+    }
+    return 0.0;
+}
+
+fn fused_key(index: u32) -> f32 {
+    if (index < arrayLength(&fused_keys)) {
+        return fused_keys[index];
+    }
+    return 0.0;
+}
+
+fn fused_value(index: u32) -> f32 {
+    if (index < arrayLength(&fused_values)) {
+        return fused_values[index];
+    }
+    return 0.0;
+}
+
+fn fused_query(index: u32) -> f32 {
+    if (index < arrayLength(&fused_queries)) {
+        return fused_queries[index];
+    }
+    return 0.0;
+}
+
+fn fused_state_read(index: u32) -> f32 {
+    if (index < arrayLength(&fused_state)) {
+        return fused_state[index];
+    }
+    return 0.0;
+}
+
+@compute @workgroup_size(64)
+fn gdn_state_update_fused(
+    @builtin(workgroup_id) workgroup: vec3<u32>,
+    @builtin(local_invocation_id) local: vec3<u32>,
+) {
+    if (fused_params.key_heads == 0u
+        || fused_params.key_head_dim == 0u
+        || fused_params.value_heads == 0u
+        || fused_params.value_head_dim == 0u
+        || fused_params.value_heads < fused_params.key_heads
+        || (fused_params.value_heads % fused_params.key_heads) != 0u)
+    {
+        return;
+    }
+    let head = workgroup.x;
+    if (head >= fused_params.value_heads) {
+        return;
+    }
+    let lane = local.x;
+    if (lane == 0u) {
+        let gate_base = head;
+        let a_value = fused_gate(gate_base)
+            + fused_gate(gate_base + fused_params.value_heads * 2u);
+        let b_value = fused_gate(gate_base + fused_params.value_heads);
+        let c_value = fused_gate(gate_base + fused_params.value_heads * 3u);
+        shared_decay = exp(-exp(c_value) * softplus(a_value));
+        shared_beta = round_bf16(sigmoid(b_value));
+    }
+    workgroupBarrier();
+    let decay = shared_decay;
+    let beta = shared_beta;
+    let group_ratio = fused_params.value_heads / fused_params.key_heads;
+    let group = head / group_ratio;
+    let key_base = group * fused_params.key_head_dim;
+    let value_base = head * fused_params.value_head_dim;
+    let state_base = head * fused_params.key_head_dim * fused_params.value_head_dim;
+    var column = lane;
+    loop {
+        if (column >= fused_params.value_head_dim) {
+            break;
+        }
+        var memory = 0.0;
+        var row = 0u;
+        loop {
+            if (row >= fused_params.key_head_dim) {
+                break;
+            }
+            let key = fused_key(key_base + row);
+            let old_state = fused_state_read(
+                state_base + row * fused_params.value_head_dim + column,
+            );
+            memory = memory + key * (old_state * decay);
+            row = row + 1u;
+        }
+        let value = fused_value(value_base + column);
+        let delta = (value - memory) * beta;
+        var head_output = 0.0;
+        row = 0u;
+        loop {
+            if (row >= fused_params.key_head_dim) {
+                break;
+            }
+            let key = fused_key(key_base + row);
+            let query = fused_query(key_base + row);
+            let index = state_base + row * fused_params.value_head_dim + column;
+            let old_state = fused_state_read(index);
+            let new_state = old_state * decay + key * delta;
+            if (index < arrayLength(&fused_state)) {
+                fused_state[index] = new_state;
+            }
+            head_output = head_output + query * new_state;
+            row = row + 1u;
+        }
+        let output_index = value_base + column;
+        if (output_index < arrayLength(&fused_output)) {
+            fused_output[output_index] = round_bf16(head_output);
+        }
+        column = column + 64u;
+    }
+}
