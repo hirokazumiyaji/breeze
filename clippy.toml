@@ -1,0 +1,8 @@
+disallowed-methods = [
+  "core::clone::Clone::clone",
+  "core::clone::Clone::clone_from",
+  "core::iter::Iterator::cloned",
+  "core::option::Option::cloned",
+  "core::result::Result::cloned",
+]
+disallowed-types = ["core::clone::Clone"]
