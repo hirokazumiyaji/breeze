@@ -19,6 +19,7 @@ pub enum QuantError {
     NonFiniteMetadata,
     NonConstantUnderflow,
     NonZeroPadding,
+    InvalidCode,
     DimensionOverflow,
 }
 
@@ -33,6 +34,7 @@ impl fmt::Display for QuantError {
             Self::NonFiniteMetadata => "affine scale or minimum is not finite",
             Self::NonConstantUnderflow => "non-constant group scale rounded to zero",
             Self::NonZeroPadding => "unused affine codes or constant-group codes are not zero",
+            Self::InvalidCode => "affine code exceeds the bit width",
             Self::DimensionOverflow => "row byte count overflowed",
         })
     }
@@ -52,6 +54,21 @@ impl Encoding {
     /// Q4 baseline: 4-bit affine groups of 64.
     pub const fn affine4() -> Self {
         Self::Affine { bits: 4, group: 64 }
+    }
+
+    /// Mixed trial: 2-bit affine groups of 64 for isolated PLE ablations.
+    pub const fn affine2() -> Self {
+        Self::Affine { bits: 2, group: 64 }
+    }
+
+    /// Mixed trial: 3-bit affine groups of 64 for experts and PLE.
+    pub const fn affine3() -> Self {
+        Self::Affine { bits: 3, group: 64 }
+    }
+
+    /// Mixed trial: 6-bit affine groups of 64 for sensitive matrices.
+    pub const fn affine6() -> Self {
+        Self::Affine { bits: 6, group: 64 }
     }
 
     /// Construct a validated affine encoding.
@@ -286,6 +303,76 @@ fn read_code(input: &[u8], bit_offset: usize, bits: u8) -> u32 {
         }
     }
     code
+}
+
+/// Pack unsigned affine codes LSB-first into an output byte buffer.
+///
+/// The output length must equal `ceil(codes.len() * bits / 8)` and any unused
+/// high bits in the final byte are left zero.
+pub fn pack_codes_into(bits: u8, codes: &[u8], output: &mut [u8]) -> Result<(), QuantError> {
+    if !SUPPORTED_BITS.contains(&bits) {
+        return Err(QuantError::InvalidBits);
+    }
+    let total_bits = codes
+        .len()
+        .checked_mul(usize::from(bits))
+        .ok_or(QuantError::DimensionOverflow)?;
+    let needed = total_bits
+        .checked_add(7)
+        .ok_or(QuantError::DimensionOverflow)?
+        / 8;
+    if output.len() != needed {
+        return Err(QuantError::InvalidLength);
+    }
+    let maximum = (1_u16 << bits) - 1;
+    for code in codes {
+        if u16::from(*code) > maximum {
+            return Err(QuantError::InvalidCode);
+        }
+    }
+    output.fill(0);
+    for (index, code) in codes.iter().enumerate() {
+        write_code(u32::from(*code), index * usize::from(bits), bits, output);
+    }
+    Ok(())
+}
+
+/// Pack affine codes into a caller-sized const array (acceptance helper).
+///
+/// Panics when `bits` is unsupported, `N` is not the packed byte length or a
+/// code exceeds the bit width. Use [`pack_codes_into`] for fallible packing.
+pub fn pack_codes<const N: usize>(bits: u8, codes: &[u8]) -> [u8; N] {
+    let mut output = [0_u8; N];
+    assert_eq!(pack_codes_into(bits, codes, &mut output), Ok(()));
+    output
+}
+
+/// Unpack unsigned affine codes packed LSB-first, rejecting non-zero padding.
+pub fn unpack_codes(bits: u8, input: &[u8], codes: &mut [u8]) -> Result<(), QuantError> {
+    if !SUPPORTED_BITS.contains(&bits) {
+        return Err(QuantError::InvalidBits);
+    }
+    let total_bits = codes
+        .len()
+        .checked_mul(usize::from(bits))
+        .ok_or(QuantError::DimensionOverflow)?;
+    let needed = total_bits
+        .checked_add(7)
+        .ok_or(QuantError::DimensionOverflow)?
+        / 8;
+    if input.len() != needed {
+        return Err(QuantError::InvalidLength);
+    }
+    if total_bits % 8 != 0 {
+        let used = total_bits % 8;
+        if input[input.len() - 1] >> used != 0 {
+            return Err(QuantError::NonZeroPadding);
+        }
+    }
+    for (index, code) in codes.iter_mut().enumerate() {
+        *code = read_code(input, index * usize::from(bits), bits) as u8;
+    }
+    Ok(())
 }
 
 /// Pack one f32 row into the requested artifact encoding.

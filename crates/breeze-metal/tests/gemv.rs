@@ -243,14 +243,14 @@ mod macos {
     #[derive(Debug)]
     enum CaseEncoding {
         Bf16,
-        Affine(u16),
+        Affine { bits: u8, group: u16 },
     }
 
     fn encoding_for(case: &CaseEncoding) -> Encoding {
         match case {
             CaseEncoding::Bf16 => Encoding::Bf16,
-            CaseEncoding::Affine(group) => Encoding::Affine {
-                bits: 4,
+            CaseEncoding::Affine { bits, group } => Encoding::Affine {
+                bits: *bits,
                 group: *group,
             },
         }
@@ -420,8 +420,28 @@ mod macos {
         assert_eq!(executor.slot_bytes(), SLOT_BYTES);
         for columns in [1_usize, 31, 32, 63, 64, 65] {
             run_case(&mut executor, columns, CaseEncoding::Bf16);
-            run_case(&mut executor, columns, CaseEncoding::Affine(64));
-            run_case(&mut executor, columns, CaseEncoding::Affine(32));
+            run_case(
+                &mut executor,
+                columns,
+                CaseEncoding::Affine { bits: 4, group: 64 },
+            );
+            run_case(
+                &mut executor,
+                columns,
+                CaseEncoding::Affine { bits: 4, group: 32 },
+            );
+        }
+    }
+
+    #[test]
+    fn reads_two_three_and_six_bit_affine_weights() {
+        let mut executor = GemvExecutor::open(SLOT_BYTES).expect("open executor");
+        for bits in [2_u8, 3, 6] {
+            for group in [32_u16, 64] {
+                for columns in [1_usize, 31, 64, 65, 96] {
+                    run_case(&mut executor, columns, CaseEncoding::Affine { bits, group });
+                }
+            }
         }
     }
 
@@ -582,7 +602,7 @@ mod macos {
         assert_eq!(executor.available_slots(), 2);
 
         let columns = 32_usize;
-        let mut packed = build_packed(1, columns, &CaseEncoding::Affine(64));
+        let mut packed = build_packed(1, columns, &CaseEncoding::Affine { bits: 4, group: 64 });
         packed[0..2].copy_from_slice(&0x7c00_u16.to_le_bytes());
         let source = SliceSource {
             rows: 1,
@@ -604,7 +624,7 @@ mod macos {
         }
         assert_eq!(executor.available_slots(), 2);
 
-        let mut packed = build_packed(1, 32, &CaseEncoding::Affine(64));
+        let mut packed = build_packed(1, 32, &CaseEncoding::Affine { bits: 4, group: 64 });
         packed[0..2].copy_from_slice(&0x8000_u16.to_le_bytes());
         let source = SliceSource {
             rows: 1,
@@ -673,6 +693,40 @@ mod macos {
         .expect("decode last weight");
         let expected = decoded[0] * input_value(0);
         assert!((output_storage[last_row] - expected).abs() <= 1e-4);
+    }
+
+    #[test]
+    fn rejects_nonzero_padding_for_three_and_six_bit_affine_rows() {
+        let mut executor = GemvExecutor::open(SLOT_BYTES).expect("open executor");
+        for (bits, code_bytes) in [(3_u8, 24_usize), (6_u8, 48_usize)] {
+            let columns = 3_usize;
+            let row_bytes = 4 + code_bytes;
+            let mut packed = vec![0_u8; row_bytes];
+            packed[0..2].copy_from_slice(&0x3c00_u16.to_le_bytes());
+            packed[2..4].copy_from_slice(&0_u16.to_le_bytes());
+            let padding_bit = 3 * usize::from(bits);
+            let padding_byte = 4 + padding_bit / 8;
+            packed[padding_byte] |= 1 << (padding_bit % 8);
+            let source = SliceSource {
+                rows: 1,
+                columns,
+                packed,
+                calls: AtomicUsize::new(0),
+                max_read: AtomicUsize::new(0),
+            };
+            let matrix =
+                Matrix::new(1, columns, Encoding::Affine { bits, group: 64 }).expect("matrix");
+            let mut input_values = vec![1.0_f32; columns];
+            let mut output_values = vec![0.0_f32; 1];
+            {
+                let input = Activations::new(&mut input_values);
+                let mut output = Activations::new(&mut output_values);
+                let error = linear(&mut executor, &matrix, &source, &input, &mut output)
+                    .expect_err("nonzero affine padding must fail");
+                assert_eq!(error, GemvError::Linear(LinearError::InvalidSource));
+            }
+            assert_eq!(executor.available_slots(), 2);
+        }
     }
 
     #[test]

@@ -11,6 +11,9 @@ use breeze_core::quant::{
 };
 use breeze_models::qwen4::config::{Qwen4Config, RawQwen4Config};
 use breeze_models::qwen4::convert::{MODEL_REVISION, Recipe};
+use breeze_models::qwen4::convert::{
+    is_expert_role, is_ple_matrix_role, is_protected_role, is_sensitive_role, role_byte_report,
+};
 use breeze_models::qwen4::weights::expected_tensors;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1367,4 +1370,123 @@ fn rejects_aliased_output_files() {
         validate(&destination),
         Err(ConvertError::InvalidManifest(_))
     ));
+}
+
+#[test]
+fn converts_mixed_recipes_with_role_specific_encodings() {
+    let temp = TempDir::new("mixed");
+    let source = temp.path().join("source");
+    build_tiny_model(&source);
+    for (recipe, expert_encoding, sensitive_encoding, ple_bits) in [
+        (Recipe::Mixed, "affine3", "affine6", "affine3"),
+        (Recipe::MixedPle2, "affine3", "affine6", "affine2"),
+        (Recipe::MixedExperts3, "affine3", "affine4", "affine4"),
+        (Recipe::MixedSensitive6, "affine4", "affine6", "affine4"),
+        (Recipe::MixedPle3, "affine4", "affine4", "affine3"),
+        (Recipe::MixedPle2Only, "affine4", "affine4", "affine2"),
+    ] {
+        let name = recipe.name();
+        let destination = temp.path().join(name);
+        convert(&source, &destination, recipe).expect("convert mixed");
+        validate(&destination).expect("validate mixed");
+        let manifest_text = fs::read_to_string(destination.join("breeze.json")).expect("manifest");
+        let mut root = JsonValue::parse(&manifest_text)
+            .expect("manifest JSON")
+            .into_object()
+            .expect("manifest object");
+        assert_eq!(
+            root.remove("recipe")
+                .and_then(JsonValue::into_string)
+                .as_deref(),
+            Some(name)
+        );
+        assert!(matches!(root.remove("lossy"), Some(JsonValue::Bool(true))));
+        let tensors = take_array(&mut root, "tensors");
+        let mut seen = 0_usize;
+        for descriptor in tensors {
+            let mut fields = descriptor.into_object().expect("descriptor");
+            let tensor_name = take_string(&mut fields, "name");
+            let encoding = take_string(&mut fields, "encoding");
+            let _ = take_u64(&mut fields, "offset");
+            let _ = take_u64(&mut fields, "length");
+            let _ = take_u64(&mut fields, "row_stride");
+            let _ = take_array(&mut fields, "shape");
+            if tensor_name == "model.layers.0.mlp.experts.gate_up_proj" {
+                assert_eq!(encoding, expert_encoding);
+                seen += 1;
+            }
+            if tensor_name == "model.layers.0.linear_attn.in_proj_qkv.weight" {
+                assert_eq!(encoding, sensitive_encoding);
+                seen += 1;
+            }
+            if tensor_name == "model.layers.1.ple.ple_embedding.ngram_embedding.weight" {
+                assert_eq!(encoding, ple_bits);
+                seen += 1;
+            }
+            if tensor_name == "model.layers.0.linear_attn.norm.weight"
+                || tensor_name == "model.layers.0.mlp.router.weight"
+                || tensor_name == "model.layers.0.mlp.experts.shared_expert_gate.weight"
+            {
+                assert_eq!(encoding, "bf16");
+            }
+        }
+        assert_eq!(seen, 3);
+    }
+}
+
+#[test]
+fn mixed_role_byte_report_tiny_fixture_matches_precision_document() {
+    let expectations = expected_tensors(&tiny_config()).expect("expectations");
+    let expected_groups = [
+        (Recipe::Source, [7_072_u64, 17_024, 49_152, 67_584, 32_768]),
+        (Recipe::Q4, [7_072, 21_024, 36_864, 50_688, 31_680]),
+        (Recipe::Mixed, [7_072, 16_352, 28_672, 73_216, 31_680]),
+        (Recipe::MixedPle2, [7_072, 11_680, 28_672, 73_216, 31_680]),
+        (
+            Recipe::MixedExperts3,
+            [7_072, 21_024, 28_672, 50_688, 31_680],
+        ),
+        (
+            Recipe::MixedSensitive6,
+            [7_072, 21_024, 36_864, 73_216, 31_680],
+        ),
+        (Recipe::MixedPle3, [7_072, 16_352, 36_864, 50_688, 31_680]),
+        (
+            Recipe::MixedPle2Only,
+            [7_072, 11_680, 36_864, 50_688, 31_680],
+        ),
+    ];
+    for (recipe, expected) in expected_groups {
+        let mut groups = [0_u64; 5];
+        for expectation in &expectations {
+            if expectation.is_optional() {
+                continue;
+            }
+            let role = expectation.role();
+            let index = if is_protected_role(role)
+                || matches!(expectation.encoding(), breeze_core::tensor::Encoding::I64)
+            {
+                0
+            } else if is_ple_matrix_role(role) {
+                1
+            } else if is_expert_role(role) {
+                2
+            } else if is_sensitive_role(role) {
+                3
+            } else {
+                4
+            };
+            let report =
+                role_byte_report(&recipe, role, expectation.encoding(), expectation.shape())
+                    .expect("role byte report");
+            groups[index] += report.bytes;
+        }
+        assert_eq!(groups, expected, "recipe {} per-role groups", recipe.name());
+        assert_eq!(
+            groups.iter().sum::<u64>(),
+            expected.iter().sum::<u64>(),
+            "recipe {} total",
+            recipe.name()
+        );
+    }
 }

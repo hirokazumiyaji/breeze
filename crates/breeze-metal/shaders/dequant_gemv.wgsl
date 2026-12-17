@@ -3,6 +3,7 @@ struct Params {
     columns: u32,
     row_stride: u32,
     group: u32,
+    bits: u32,
 }
 
 @group(0) @binding(0) var<storage, read> weights: array<u32>;
@@ -104,8 +105,22 @@ fn gemv_bf16(
     reduce_row(row, sum, lane);
 }
 
+fn load_code(base_byte: u32, within: u32, bits: u32) -> u32 {
+    let bit_offset = within * bits;
+    let byte_offset = base_byte + bit_offset / 8u;
+    let shift = bit_offset % 8u;
+    let word0 = load_weight(byte_offset / 4u);
+    var raw = (word0 >> ((byte_offset % 4u) * 8u)) & 0xffu;
+    if (shift + bits > 8u) {
+        let next_offset = byte_offset + 1u;
+        let word1 = load_weight(next_offset / 4u);
+        raw = raw | (((word1 >> ((next_offset % 4u) * 8u)) & 0xffu) << 8u);
+    }
+    return (raw >> shift) & ((1u << bits) - 1u);
+}
+
 @compute @workgroup_size(64)
-fn gemv_q4(
+fn gemv_affine(
     @builtin(workgroup_id) workgroup: vec3<u32>,
     @builtin(local_invocation_id) local: vec3<u32>,
 ) {
@@ -113,8 +128,8 @@ fn gemv_q4(
     let lane = local.x;
     let row_base = row * params.row_stride;
     let group = params.group;
-    let code_bytes = (group * 4u) / 8u;
-    let group_bytes = 4u + code_bytes;
+    let bits = params.bits;
+    let group_bytes = 4u + (group * bits) / 8u;
     var sum = 0.0;
     var column = lane;
     loop {
@@ -127,10 +142,7 @@ fn gemv_q4(
         let header = load_weight(group_base / 4u);
         let scale = f32_from_f16(header & 0xffffu);
         let minimum = f32_from_f16((header >> 16u) & 0xffffu);
-        let byte_offset = group_base + 4u + (within / 2u);
-        let word = load_weight(byte_offset / 4u);
-        let byte = (word >> ((byte_offset % 4u) * 8u)) & 0xffu;
-        let code = (byte >> ((within % 2u) * 4u)) & 0xfu;
+        let code = load_code(group_base + 4u, within, bits);
         let value = f32(code) * scale + minimum;
         sum = sum + value * load_activation(column);
         column = column + 64u;

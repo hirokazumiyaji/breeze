@@ -53,7 +53,7 @@ pub struct Matrix {
 }
 
 impl Matrix {
-    /// Validate a BF16 or affine-4 matrix shape and its packed row stride.
+    /// Validate a BF16 or 2/3/4/6-bit affine matrix shape and packed row stride.
     pub fn new(rows: usize, columns: usize, encoding: Encoding) -> Result<Self, LinearError> {
         if rows == 0 || columns == 0 {
             return Err(LinearError::InvalidDimensions);
@@ -61,8 +61,14 @@ impl Matrix {
         let supported = matches!(
             &encoding,
             Encoding::Bf16
+                | Encoding::Affine { bits: 2, group: 32 }
+                | Encoding::Affine { bits: 2, group: 64 }
+                | Encoding::Affine { bits: 3, group: 32 }
+                | Encoding::Affine { bits: 3, group: 64 }
                 | Encoding::Affine { bits: 4, group: 32 }
                 | Encoding::Affine { bits: 4, group: 64 }
+                | Encoding::Affine { bits: 6, group: 32 }
+                | Encoding::Affine { bits: 6, group: 64 }
         );
         if !supported {
             return Err(LinearError::UnsupportedEncoding);

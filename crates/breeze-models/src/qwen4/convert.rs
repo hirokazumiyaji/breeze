@@ -18,6 +18,12 @@ pub const DEFAULT_GROUP: u16 = 64;
 pub enum Recipe {
     Source,
     Q4,
+    Mixed,
+    MixedPle2,
+    MixedExperts3,
+    MixedSensitive6,
+    MixedPle3,
+    MixedPle2Only,
 }
 
 impl Recipe {
@@ -26,6 +32,12 @@ impl Recipe {
         match self {
             Self::Source => "source",
             Self::Q4 => "q4",
+            Self::Mixed => "mixed",
+            Self::MixedPle2 => "mixed-ple2",
+            Self::MixedExperts3 => "mixed-experts3",
+            Self::MixedSensitive6 => "mixed-sensitive6",
+            Self::MixedPle3 => "mixed-ple3",
+            Self::MixedPle2Only => "mixed-ple2-only",
         }
     }
 
@@ -33,7 +45,13 @@ impl Recipe {
     pub const fn is_lossy(&self) -> bool {
         match self {
             Self::Source => false,
-            Self::Q4 => true,
+            Self::Q4
+            | Self::Mixed
+            | Self::MixedPle2
+            | Self::MixedExperts3
+            | Self::MixedSensitive6
+            | Self::MixedPle3
+            | Self::MixedPle2Only => true,
         }
     }
 
@@ -42,6 +60,12 @@ impl Recipe {
         match name {
             "source" => Some(Self::Source),
             "q4" => Some(Self::Q4),
+            "mixed" => Some(Self::Mixed),
+            "mixed-ple2" => Some(Self::MixedPle2),
+            "mixed-experts3" => Some(Self::MixedExperts3),
+            "mixed-sensitive6" => Some(Self::MixedSensitive6),
+            "mixed-ple3" => Some(Self::MixedPle3),
+            "mixed-ple2-only" => Some(Self::MixedPle2Only),
             _ => None,
         }
     }
@@ -66,9 +90,105 @@ impl Recipe {
                         })
                     }
                 }
+                Self::Mixed => mixed_encoding(role, 3, 3, 6, 4),
+                Self::MixedPle2 => mixed_encoding(role, 2, 3, 6, 4),
+                Self::MixedExperts3 => mixed_encoding(role, 4, 3, 4, 4),
+                Self::MixedSensitive6 => mixed_encoding(role, 4, 4, 6, 4),
+                Self::MixedPle3 => mixed_encoding(role, 3, 4, 4, 4),
+                Self::MixedPle2Only => mixed_encoding(role, 2, 4, 4, 4),
             },
         }
     }
+}
+
+fn mixed_encoding(
+    role: &TensorRole,
+    ple_bits: u8,
+    expert_bits: u8,
+    sensitive_bits: u8,
+    remaining_bits: u8,
+) -> Result<Encoding, QuantError> {
+    if is_protected_role(role) {
+        return Ok(Encoding::Bf16);
+    }
+    if is_ple_matrix_role(role) {
+        return Encoding::affine(ple_bits, DEFAULT_GROUP);
+    }
+    let bits = if is_expert_role(role) {
+        expert_bits
+    } else if is_sensitive_role(role) {
+        sensitive_bits
+    } else {
+        remaining_bits
+    };
+    Encoding::affine(bits, DEFAULT_GROUP)
+}
+
+/// Whether a role stores one of the PLE projection/embedding matrices.
+pub fn is_ple_matrix_role(role: &TensorRole) -> bool {
+    matches!(
+        role,
+        TensorRole::PleNgramEmbedding | TensorRole::PleKeyProj | TensorRole::PleValueProj
+    )
+}
+
+/// Whether a role stores a routed expert matrix (3-bit in mixed recipes).
+pub fn is_expert_role(role: &TensorRole) -> bool {
+    matches!(role, TensorRole::ExpertGateUp | TensorRole::ExpertDown)
+}
+
+/// Whether a role is a sensitive attention/shared-expert matrix (6-bit in mixed).
+pub fn is_sensitive_role(role: &TensorRole) -> bool {
+    matches!(
+        role,
+        TensorRole::GdnInProjQkv
+            | TensorRole::GdnInProjZ
+            | TensorRole::GdnInProjB
+            | TensorRole::GdnInProjA
+            | TensorRole::GdnOutProj
+            | TensorRole::QsaQProj
+            | TensorRole::QsaKProj
+            | TensorRole::QsaVProj
+            | TensorRole::QsaOProj
+            | TensorRole::IndexerQkProj
+            | TensorRole::AttnHyperDown
+            | TensorRole::AttnHyperUp
+            | TensorRole::AttnHyperInject
+            | TensorRole::SharedExpertGateProj
+            | TensorRole::SharedExpertUpProj
+            | TensorRole::SharedExpertDownProj
+    )
+}
+
+/// Encoded byte footprint for one tensor role under a recipe.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RoleByteReport {
+    pub encoding: Encoding,
+    pub rows: usize,
+    pub columns: usize,
+    pub bytes: u64,
+}
+
+/// Report the target encoding and encoded bytes for one role/shape pair.
+pub fn role_byte_report(
+    recipe: &Recipe,
+    role: &TensorRole,
+    source: &tensor::Encoding,
+    shape: &Shape,
+) -> Result<RoleByteReport, QuantError> {
+    let encoding = recipe.encoding_for(role, source)?;
+    let layout = row_layout(shape)?;
+    let row = encoding.row_bytes(layout.columns())?;
+    let bytes = u64::try_from(row)
+        .map_err(|_| QuantError::DimensionOverflow)?
+        .checked_mul(u64::try_from(layout.rows()).map_err(|_| QuantError::DimensionOverflow)?)
+        .ok_or(QuantError::DimensionOverflow)?;
+    Ok(RoleByteReport {
+        encoding,
+        rows: layout.rows(),
+        columns: layout.columns(),
+        bytes,
+    })
 }
 
 /// Tensors that stay at source precision for the Q4 recipe: norms, routing

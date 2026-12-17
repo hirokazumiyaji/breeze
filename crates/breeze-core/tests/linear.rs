@@ -37,8 +37,10 @@ fn matrix_plans_validate_encodings_dimensions_and_tile_boundaries() {
         Matrix::new(1, 4, Encoding::I64),
         Err(LinearError::UnsupportedEncoding)
     );
+    Matrix::new(1, 4, Encoding::Affine { bits: 2, group: 32 })
+        .expect("two-bit affine matrix is supported");
     assert_eq!(
-        Matrix::new(1, 4, Encoding::Affine { bits: 2, group: 32 }),
+        Matrix::new(1, 4, Encoding::Affine { bits: 5, group: 32 }),
         Err(LinearError::UnsupportedEncoding)
     );
 

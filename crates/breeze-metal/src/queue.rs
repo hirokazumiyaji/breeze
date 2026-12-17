@@ -38,7 +38,23 @@ pub trait Backend {
 #[derive(Debug, PartialEq, Eq)]
 pub enum GemvEncoding {
     Bf16,
+    Affine2,
+    Affine3,
     Affine4,
+    Affine6,
+}
+
+impl GemvEncoding {
+    /// Bits per affine code, or zero for BF16.
+    pub const fn bits(&self) -> u32 {
+        match self {
+            Self::Bf16 => 0,
+            Self::Affine2 => 2,
+            Self::Affine3 => 3,
+            Self::Affine4 => 4,
+            Self::Affine6 => 6,
+        }
+    }
 }
 
 /// Constant parameters passed to the GEMV pipeline.
@@ -98,13 +114,17 @@ pub(crate) fn valid_gemv_dispatch(dispatch: &GemvDispatch) -> bool {
             let minimum = u64::from(dispatch.columns) * 2;
             dispatch.row_stride % 2 == 0 && minimum <= u64::from(dispatch.row_stride)
         }
-        GemvEncoding::Affine4 => {
+        GemvEncoding::Affine2
+        | GemvEncoding::Affine3
+        | GemvEncoding::Affine4
+        | GemvEncoding::Affine6 => {
             if dispatch.group != 32 && dispatch.group != 64 {
                 return false;
             }
             let group = u64::from(dispatch.group);
+            let bits = u64::from(dispatch.encoding.bits());
             let groups = u64::from(dispatch.columns).div_ceil(group);
-            let group_bytes = 4 + group / 2;
+            let group_bytes = 4 + group * bits / 8;
             let minimum = groups * group_bytes;
             dispatch.row_stride % 4 == 0 && minimum <= u64::from(dispatch.row_stride)
         }

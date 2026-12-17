@@ -1,4 +1,4 @@
-//! Safe Metal GEMV execution over BF16 and affine-4 weights.
+//! Safe Metal GEMV execution over BF16 and 2/3/4/6-bit affine weights.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -59,7 +59,7 @@ pub(crate) struct GemvSubmission<'a> {
 pub(crate) struct GemvPipelines {
     layout: wgpu::BindGroupLayout,
     bf16: wgpu::ComputePipeline,
-    affine4: wgpu::ComputePipeline,
+    affine: wgpu::ComputePipeline,
 }
 
 impl GemvPipelines {
@@ -127,11 +127,11 @@ impl GemvPipelines {
             compilation_options: Default::default(),
             cache: None,
         });
-        let affine4 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("breeze-dequant-gemv-affine4"),
+        let affine = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("breeze-dequant-gemv-affine"),
             layout: Some(&pipeline_layout),
             module: &shader,
-            entry_point: Some("gemv_q4"),
+            entry_point: Some("gemv_affine"),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -141,7 +141,7 @@ impl GemvPipelines {
         Ok(Self {
             layout,
             bf16,
-            affine4,
+            affine,
         })
     }
 
@@ -170,16 +170,19 @@ impl GemvPipelines {
             || aligned_weight_bytes > weights.size()
             || u64::from(dispatch.columns) * 4 > input.size()
             || u64::from(dispatch.rows) * 4 > output.size()
-            || params.size() < 16
+            || params.size() < 20
         {
             return Err(MetalError::InvalidDispatch);
         }
-        if 16 > u64::from(device.limits().max_uniform_buffer_binding_size) {
+        if 20 > u64::from(device.limits().max_uniform_buffer_binding_size) {
             return Err(MetalError::InvalidDispatch);
         }
         let pipeline = match dispatch.encoding {
             GemvEncoding::Bf16 => &self.bf16,
-            GemvEncoding::Affine4 => &self.affine4,
+            GemvEncoding::Affine2
+            | GemvEncoding::Affine3
+            | GemvEncoding::Affine4
+            | GemvEncoding::Affine6 => &self.affine,
         };
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("breeze-dequant-gemv"),
@@ -206,7 +209,7 @@ impl GemvPipelines {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: params.raw(),
                         offset: 0,
-                        size: NonZeroU64::new(16),
+                        size: NonZeroU64::new(20),
                     }),
                 },
             ],
@@ -449,6 +452,17 @@ fn serialize_activations(values: &[f32], columns: usize) -> Result<Vec<u8>, Gemv
     Ok(bytes)
 }
 
+fn read_code(input: &[u8], index: usize, bits: usize) -> u16 {
+    let bit_offset = index * bits;
+    let byte_offset = bit_offset / 8;
+    let shift = bit_offset % 8;
+    let mut raw = u16::from(input[byte_offset]) as u32;
+    if shift + bits > 8 {
+        raw |= (u16::from(input[byte_offset + 1]) as u32) << 8;
+    }
+    ((raw >> shift) & ((1_u32 << bits) - 1)) as u16
+}
+
 fn validate_tile(matrix: &Matrix, tile: &[u8]) -> Result<(), GemvError> {
     let columns = matrix.columns();
     let stride = matrix.row_stride();
@@ -487,7 +501,11 @@ fn validate_tile(matrix: &Matrix, tile: &[u8]) -> Result<(), GemvError> {
                 }
             }
         }
-        Encoding::Affine { bits: 4, group } => {
+        Encoding::Affine { bits, group } => {
+            let bits = usize::from(*bits);
+            if !matches!(bits, 2 | 3 | 4 | 6) {
+                return Err(LinearError::UnsupportedEncoding.into());
+            }
             let group = usize::from(*group);
             if group != 32 && group != 64 {
                 return Err(LinearError::UnsupportedEncoding.into());
@@ -496,7 +514,7 @@ fn validate_tile(matrix: &Matrix, tile: &[u8]) -> Result<(), GemvError> {
                 .checked_add(group - 1)
                 .ok_or(LinearError::InvalidDimensions)?
                 / group;
-            let group_bytes = 4 + group / 2;
+            let group_bytes = 4 + group * bits / 8;
             let row_min = groups
                 .checked_mul(group_bytes)
                 .ok_or(LinearError::InvalidDimensions)?;
@@ -514,15 +532,14 @@ fn validate_tile(matrix: &Matrix, tile: &[u8]) -> Result<(), GemvError> {
                         return Err(LinearError::NonFiniteWeights.into());
                     }
                     let valid = (columns - group_index * group).min(group);
-                    let codes = &tile[base + 4..base + 4 + group / 2];
+                    let codes = &tile[base + 4..base + 4 + group * bits / 8];
                     if scale & 0x7fff == 0 {
                         if codes.iter().any(|byte| *byte != 0) {
                             return Err(LinearError::InvalidSource.into());
                         }
                     } else if valid < group {
                         for index in valid..group {
-                            let code = (codes[index / 2] >> ((index % 2) * 4)) & 0x0f;
-                            if code != 0 {
+                            if read_code(codes, index, bits) != 0 {
                                 return Err(LinearError::InvalidSource.into());
                             }
                         }
@@ -548,9 +565,19 @@ fn prepare_tile(
         u32::try_from(matrix.row_stride()).map_err(|_| LinearError::InvalidTilePlan)?;
     let (encoding, group) = match matrix.encoding() {
         Encoding::Bf16 => (GemvEncoding::Bf16, 0_u32),
-        Encoding::Affine { bits: 4, group } => (GemvEncoding::Affine4, u32::from(*group)),
+        Encoding::Affine { bits, group } => {
+            let encoding = match bits {
+                2 => GemvEncoding::Affine2,
+                3 => GemvEncoding::Affine3,
+                4 => GemvEncoding::Affine4,
+                6 => GemvEncoding::Affine6,
+                _ => return Err(LinearError::UnsupportedEncoding.into()),
+            };
+            (encoding, u32::from(*group))
+        }
         _ => return Err(LinearError::UnsupportedEncoding.into()),
     };
+    let bits = encoding.bits();
     let input_size = columns
         .checked_mul(4)
         .ok_or(LinearError::InvalidDimensions)?;
@@ -577,16 +604,17 @@ fn prepare_tile(
         group,
         encoding,
     };
-    let mut params_bytes = Vec::with_capacity(16);
+    let mut params_bytes = Vec::with_capacity(20);
     for value in [
         dispatch.rows,
         dispatch.columns,
         dispatch.row_stride,
         dispatch.group,
+        bits,
     ] {
         params_bytes.extend_from_slice(&value.to_le_bytes());
     }
-    let params = device.create_buffer(16, &params_bytes)?;
+    let params = device.create_buffer(20, &params_bytes)?;
     Ok((input, output, params, dispatch))
 }
 
