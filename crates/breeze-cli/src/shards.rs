@@ -306,25 +306,25 @@ fn parse_config(model_dir: &Path, model_root: &Path) -> Result<Qwen4Config, Impo
     let mut root = value
         .into_object()
         .ok_or_else(|| ImportError::new(ImportErrorKind::Json, "config.json is not an object"))?;
-    if let Some(vision) = root.remove("vision_config") {
-        if vision.into_object().is_none() {
-            return Err(ImportError::new(
-                ImportErrorKind::Config,
-                "vision_config is not an object",
-            ));
-        }
+    if let Some(vision) = root.remove("vision_config")
+        && vision.into_object().is_none()
+    {
+        return Err(ImportError::new(
+            ImportErrorKind::Config,
+            "vision_config is not an object",
+        ));
     }
     let architectures = take_string_array(&mut root, "architectures", "config")?;
     let outer_model_type = take_string(&mut root, "model_type", "config")?;
     let outer_tie_word_embeddings = take_bool(&mut root, "tie_word_embeddings", "config")?;
     let mut text_config = take_object(&mut root, "text_config", "config")?;
-    if let Some(mtp) = text_config.remove("mtp") {
-        if mtp.into_object().is_none() {
-            return Err(ImportError::new(
-                ImportErrorKind::Config,
-                "text_config.mtp is not an object",
-            ));
-        }
+    if let Some(mtp) = text_config.remove("mtp")
+        && mtp.into_object().is_none()
+    {
+        return Err(ImportError::new(
+            ImportErrorKind::Config,
+            "text_config.mtp is not an object",
+        ));
     }
     let text_tie_word_embeddings = match text_config.remove("tie_word_embeddings") {
         Some(JsonValue::Bool(value)) => value,
@@ -409,13 +409,13 @@ fn parse_index(model_dir: &Path, model_root: &Path) -> Result<Vec<(String, Strin
             "model.safetensors.index.json is not an object",
         )
     })?;
-    if let Some(metadata) = root.remove("metadata") {
-        if metadata.into_object().is_none() {
-            return Err(ImportError::new(
-                ImportErrorKind::Json,
-                "index metadata is not an object",
-            ));
-        }
+    if let Some(metadata) = root.remove("metadata")
+        && metadata.into_object().is_none()
+    {
+        return Err(ImportError::new(
+            ImportErrorKind::Json,
+            "index metadata is not an object",
+        ));
     }
     let weight_map = take_object(&mut root, "weight_map", "index")?;
     if weight_map.is_empty() {

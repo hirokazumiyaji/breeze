@@ -128,7 +128,8 @@ fn sha256_hex(data: &[u8]) -> String {
         message.push(0);
     }
     message.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in message.chunks_exact(64) {
+    let (chunks, _remainder) = message.as_chunks::<64>();
+    for chunk in chunks {
         let mut words = [0_u32; 64];
         for (index, word) in words.iter_mut().take(16).enumerate() {
             let start = index * 4;
@@ -263,10 +264,8 @@ struct GeneratedTensor {
 }
 
 fn source_name(name: &str, language_model_prefix: bool) -> String {
-    if language_model_prefix {
-        if let Some(rest) = name.strip_prefix("model.") {
-            return format!("model.language_model.{rest}");
-        }
+    if language_model_prefix && let Some(rest) = name.strip_prefix("model.") {
+        return format!("model.language_model.{rest}");
     }
     String::from(name)
 }
