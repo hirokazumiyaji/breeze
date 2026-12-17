@@ -5,10 +5,18 @@
 use breeze_core as _;
 
 pub mod device;
+#[cfg(target_os = "macos")]
+pub mod gemv;
 pub mod queue;
+#[cfg(target_os = "macos")]
+pub mod upload;
 
 pub use device::Device;
-pub use queue::{Backend, Batch, Queue, Ticket};
+#[cfg(target_os = "macos")]
+pub use gemv::{GemvError, GemvExecutor};
+pub use queue::{
+    Backend, Batch, GemvBatch, GemvDispatch, GemvEncoding, GemvLeases, GemvTicket, Queue, Ticket,
+};
 
 /// Failures from the safe Metal adapter and queue.
 #[derive(Debug, PartialEq, Eq)]

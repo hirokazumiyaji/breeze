@@ -29,10 +29,14 @@
   `breeze-metal` and `breeze-core`; 1 direct external crate (`wgpu`) and 60
   transitive external crates. Duplicate versions reported by `cargo tree -d`:
   `hashbrown` 0.15.5 and 0.17.2; `syn` 2.0.119 and 3.0.10.
+  The B09 integration tests also use the workspace `breeze-models` crate as a
+  test-only dev-dependency; it is not a normal or build dependency and adds no
+  external packages to the normal build graph.
 - **Binary size**: the `breeze` shell binary remains 455,584 bytes because B07
   does not link the Metal adapter into the CLI. A minimal release example that
-  opens the device, copies guarded data and reads it back is 5,246,640 bytes
-  (+4,791,056 bytes over the shell baseline).
+  opens the device, copies guarded data and reads it back is 5,293,632 bytes
+  (+4,838,048 bytes over the shell baseline); the B09 device open also validates
+  and embeds the GEMV pipelines.
 - **Dispatch cost** (MacBook-class Apple M3 Max, 48 GiB unified memory,
   40 cores, Metal 4; Rust 1.100.1 release): 2,000 sequential 3-element guarded
   copy dispatches using `submit` + `Ticket::wait_buffers` averaged **1,634 us
