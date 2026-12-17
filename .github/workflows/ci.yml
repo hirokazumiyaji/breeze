@@ -90,3 +90,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: tools/check-spec.sh
+      - name: Run reference oracle tests
+        run: python3 -m unittest discover -s tools/reference -p test_export.py
