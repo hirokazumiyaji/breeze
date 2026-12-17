@@ -9,3 +9,4 @@ pub mod linear;
 pub mod options;
 pub mod shards;
 pub mod tokenizer;
+pub mod windows;

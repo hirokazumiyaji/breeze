@@ -7,6 +7,8 @@ use breeze_core as _;
 pub mod device;
 #[cfg(target_os = "macos")]
 pub mod gemv;
+#[cfg(target_os = "macos")]
+pub(crate) mod ple;
 pub mod queue;
 #[cfg(target_os = "macos")]
 pub mod upload;

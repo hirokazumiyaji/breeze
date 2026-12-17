@@ -235,14 +235,19 @@ pub fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
-fn f32_to_bf16(value: f32) -> u16 {
+/// Convert an f32 to bfloat16 with round-to-nearest-even.
+pub fn f32_to_bf16(value: f32) -> u16 {
     let bits = value.to_bits();
+    if value.is_nan() {
+        return ((bits >> 16) & 0x8000) as u16 | 0x7fc0;
+    }
     let lsb = (bits >> 16) & 1;
     let rounded = bits.wrapping_add(0x7FFF + lsb);
     (rounded >> 16) as u16
 }
 
-fn bf16_to_f32(bits: u16) -> f32 {
+/// Decode bfloat16 bits to f32 (widening is exact).
+pub fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
 
