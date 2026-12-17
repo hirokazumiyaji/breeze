@@ -11,6 +11,7 @@ use breeze_core::budget::MemoryPlan;
 use qwen4::weights::{ValidatedIndex, ValidatedTensor};
 
 pub mod qwen4;
+pub mod radix;
 
 /// Model construction, state-transition and verification failures.
 #[derive(Debug, PartialEq, Eq)]

@@ -1,5 +1,6 @@
 //! Qwen4 model configuration and validated checkpoint metadata.
 
+pub mod checkpoint;
 pub mod config;
 pub mod convert;
 pub mod forward;
