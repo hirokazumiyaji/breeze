@@ -121,6 +121,31 @@ pub fn verify_ids(proposed: &[u32], target: &[u32]) -> Vec<u32> {
 
 type VerifyOutcome = (Vec<u32>, Option<u32>, Option<Logits>, bool, Checkpoint);
 
+fn greedy_token_allowed<F: Fn(u32) -> bool>(
+    logits: &Logits,
+    allowed: F,
+) -> Result<u32, ModelError> {
+    if logits.is_empty() {
+        return Err(ModelError::InvalidState);
+    }
+    let mut best: Option<(u32, f32)> = None;
+    for (index, value) in logits.values().iter().enumerate() {
+        if !value.is_finite() {
+            return Err(ModelError::NonFinite);
+        }
+        let id = u32::try_from(index).map_err(|_| ModelError::InvalidState)?;
+        if !allowed(id) {
+            continue;
+        }
+        match best {
+            None => best = Some((id, *value)),
+            Some((_, best_value)) if *value > best_value => best = Some((id, *value)),
+            _ => {}
+        }
+    }
+    best.map(|(id, _)| id).ok_or(ModelError::InvalidState)
+}
+
 fn greedy_token(logits: &Logits) -> Result<u32, ModelError> {
     if logits.is_empty() {
         return Err(ModelError::InvalidState);
@@ -214,6 +239,85 @@ impl<M: Model> SpeculativeState<M> {
     /// Request cancellation; the next verification publishes nothing.
     pub fn cancel(&mut self) {
         self.cancelled = true;
+    }
+
+    /// Verify one candidate against grammar-masked target logits and commit the
+    /// legal target choice (accepted candidate or replacement).
+    pub fn verify_masked<F: Fn(u32) -> bool>(
+        &mut self,
+        candidate: &Candidate,
+        allowed: F,
+    ) -> Result<VerifiedBatch, ModelError> {
+        if self.finished {
+            return Err(ModelError::InvalidState);
+        }
+        if self.cancelled {
+            self.cancelled = false;
+            return Ok(VerifiedBatch {
+                committed: Vec::new(),
+                accepted: 0,
+                replacement: None,
+                replayed: 0,
+                cancelled: true,
+                eos: false,
+            });
+        }
+        let target = {
+            let logits = self.logits.as_ref().ok_or(ModelError::InvalidState)?;
+            greedy_token_allowed(logits, allowed)?
+        };
+        let matches = candidate.token == target;
+        let eos = Some(target) == self.eos_token;
+        let result = (|| -> Result<(Logits, Checkpoint), ModelError> {
+            let next = self.model.advance(&mut self.state, &[target])?;
+            let checkpoint = self.model.checkpoint(&self.state)?;
+            Ok((next, checkpoint))
+        })();
+        match result {
+            Ok((logits, checkpoint)) => {
+                self.logits = Some(logits);
+                self.checkpoint = checkpoint;
+                self.committed.push(target);
+                self.align_draft();
+                if eos {
+                    self.finished = true;
+                }
+                Ok(VerifiedBatch {
+                    committed: Vec::from([target]),
+                    accepted: usize::from(matches),
+                    replacement: if matches { None } else { Some(target) },
+                    replayed: 0,
+                    cancelled: false,
+                    eos,
+                })
+            }
+            Err(error) => Err(self.rollback(error)),
+        }
+    }
+
+    /// Consume one grammar-forced target token in causal order.
+    pub fn consume_committed_token(&mut self, token: u32) -> Result<(), ModelError> {
+        if self.finished {
+            return Err(ModelError::InvalidState);
+        }
+        let result = (|| -> Result<(Logits, Checkpoint), ModelError> {
+            let next = self.model.advance(&mut self.state, &[token])?;
+            let checkpoint = self.model.checkpoint(&self.state)?;
+            Ok((next, checkpoint))
+        })();
+        match result {
+            Ok((logits, checkpoint)) => {
+                self.logits = Some(logits);
+                self.checkpoint = checkpoint;
+                self.committed.push(token);
+                self.align_draft();
+                if Some(token) == self.eos_token {
+                    self.finished = true;
+                }
+                Ok(())
+            }
+            Err(error) => Err(self.rollback(error)),
+        }
     }
 
     fn align_draft(&mut self) {

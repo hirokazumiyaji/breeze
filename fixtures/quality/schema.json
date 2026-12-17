@@ -1,0 +1,33 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "mode", "items"],
+  "properties": {
+    "name": {
+      "type": "string",
+      "enum": ["alpha", "a\"b"]
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["fast", "safe"]
+    },
+    "count": {
+      "type": "integer"
+    },
+    "items": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ok"],
+        "properties": {
+          "ok": {"type": "boolean"},
+          "value": {"type": "number"},
+          "label": {"type": "string", "enum": ["x", "y"]}
+        }
+      }
+    }
+  }
+}

@@ -6,6 +6,8 @@ pub mod backend;
 pub mod bench;
 pub mod convert;
 pub mod generate;
+#[cfg(feature = "structured")]
+pub mod grammar;
 pub mod hardware;
 pub mod json;
 pub mod linear;
