@@ -4,12 +4,15 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '17 3 * * 1'
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  BREEZE_PROPERTY_CASES: ${{ github.event_name == 'schedule' && '4096' || '256' }}
 
 jobs:
   rust:
@@ -36,6 +39,12 @@ jobs:
         with:
           components: rustfmt, clippy
           targets: thumbv7em-none-eabi
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Export session traces
+        run: tools/check-spec.sh --export-traces
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -50,3 +59,34 @@ jobs:
         run: |
           tools/check-rust-policy.sh
           tools/check-rust-policy.sh --self-test
+
+  spec:
+    name: Quint session specification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        env:
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          auth_header=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\r\n')
+          auth_args=(-c "http.${SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth_header}")
+          git "${auth_args[@]}" clone --no-checkout --depth=1 "$REPOSITORY_URL" .
+          git "${auth_args[@]}" fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Run Quint checks and replay traces
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/check-spec.sh
