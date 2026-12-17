@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/breeze-cli",
+    "crates/breeze-core",
+    "crates/breeze-metal",
+    "crates/breeze-models",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+breeze-core = { path = "crates/breeze-core" }
+breeze-metal = { path = "crates/breeze-metal" }
+breeze-models = { path = "crates/breeze-models" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+disallowed_methods = "forbid"
+disallowed_types = "forbid"

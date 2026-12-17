@@ -1,0 +1,19 @@
+[package]
+name = "breeze-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "breeze"
+path = "src/main.rs"
+
+[dependencies]
+breeze-core = { workspace = true }
+breeze-metal = { workspace = true }
+breeze-models = { workspace = true }
+
+[lints]
+workspace = true
