@@ -17,6 +17,41 @@ STATUSES = {"completed", "cancelled", "failed"}
 STOP_REASONS = {"length", "stop", "cancel", "error"}
 
 
+
+M2_MACHINE_LABEL = "M2 Pro 32 GiB (EcoStream)"
+M3_MACHINE_LABEL = "M3 Max 48 GiB (BalancedFast)"
+
+
+def canonical_machine_name(value: object) -> str:
+    """Normalize target-machine labels and B15 bench machine IDs."""
+
+    if not isinstance(value, str) or not value:
+        return str(value)
+    if value in (M2_MACHINE_LABEL, M3_MACHINE_LABEL):
+        return value
+    lowered = value.lower()
+    if ("m2pro" in lowered or "m2 pro" in lowered) and (
+        "34359738368" in value or "32 gib" in lowered or "32gib" in lowered
+    ):
+        return M2_MACHINE_LABEL
+    if ("m3max" in lowered or "m3 max" in lowered) and (
+        "51539607552" in value or "48 gib" in lowered or "48gib" in lowered
+    ):
+        return M3_MACHINE_LABEL
+    return value
+
+def canonical_machine_for_record(record: dict) -> str:
+    device = record.get("device") or {}
+    if isinstance(device, dict):
+        chip = device.get("chip")
+        ram = device.get("physical_ram_bytes")
+        if chip == "M2Pro" and ram == 34359738368:
+            return M2_MACHINE_LABEL
+        if chip == "M3Max" and ram == 51539607552:
+            return M3_MACHINE_LABEL
+    return canonical_machine_name(record.get("machine"))
+
+
 class EventError(ValueError):
     """Raised when benchmark records or JSONL streams are invalid."""
 
