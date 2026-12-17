@@ -2,7 +2,7 @@
 
 Breeze is a planned Rust inference engine for Apple Silicon Macs. Its first use case is running a coding agent locally while an editor, a compiler and containers share the same unified memory.
 
-**Status** · Design and executable specification. The inference engine and CLI have yet to be implemented. The repository contains no benchmark results.
+**Status** · Design, executable specification and the Rust workspace bootstrap. The `breeze` binary currently reports its version and help; inference is not implemented yet. The repository contains no benchmark results.
 
 ## What qualifies a release
 
@@ -50,6 +50,22 @@ quint="$tools_dir/node_modules/.bin/quint"
 ```
 
 Expect three passing examples and no invariant violation in the simulation. The [full model-checking procedure](docs/design/correctness.md#executable-abstraction) explores the finite state graph with TLC. These checks cover the session model. Engine correctness and performance require separate evidence.
+
+## Run the Rust checks
+
+The workspace contains four members: `breeze-core`, `breeze-models`, `breeze-metal` and the `breeze` binary in `breeze-cli`. With the stable toolchain and the bare-metal target installed, run these commands from the repository root:
+
+```sh
+rustup target add thumbv7em-none-eabi
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features --locked --no-deps -- -D warnings
+cargo test --workspace --locked
+cargo check --locked --lib --no-default-features --target thumbv7em-none-eabi -p breeze-core -p breeze-models
+tools/check-rust-policy.sh
+tools/check-rust-policy.sh --self-test
+```
+
+CI runs the same checks on Linux and macOS. The Rust policy script rejects unsafe code, `Clone` declarations and calls, and forbidden dependencies in first-party Rust. Its self-test exercises deliberately invalid fixture snippets.
 
 ## License
 
