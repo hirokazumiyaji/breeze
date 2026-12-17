@@ -9,5 +9,12 @@ publish.workspace = true
 [dependencies]
 breeze-core = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "26.0.1", default-features = false, features = [
+    "std",
+    "metal",
+    "wgsl",
+] }
+
 [lints]
 workspace = true

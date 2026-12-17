@@ -364,7 +364,7 @@ fn workspace_package_edges_follow_ownership() {
             .get("breeze-metal")
             .expect("breeze-metal package is present")
             .join(","),
-        "breeze-core"
+        "breeze-core,wgpu"
     );
     assert_eq!(
         edges
