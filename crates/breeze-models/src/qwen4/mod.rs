@@ -8,6 +8,7 @@ pub mod gdn;
 pub mod linear;
 pub mod math;
 pub mod moe;
+pub mod mtp;
 pub mod ple;
 pub mod qsa;
 pub mod streams;

@@ -12,6 +12,7 @@ pub mod linear;
 pub mod options;
 pub mod run;
 pub mod shards;
+pub mod speculate;
 pub mod tokenizer;
 pub mod windows;
 pub mod worker;

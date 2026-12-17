@@ -1,0 +1,7 @@
+{
+  "schema": "breeze-draft-v1",
+  "available": false,
+  "reason": "MTP draft weights are inventoried separately and are not part of the text oracle.",
+  "max_available_depth": 0,
+  "shape_matches": false
+}
