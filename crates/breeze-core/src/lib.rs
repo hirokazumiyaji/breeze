@@ -5,5 +5,6 @@
 
 pub mod budget;
 pub mod index;
+pub mod quant;
 pub mod session;
 pub mod tensor;

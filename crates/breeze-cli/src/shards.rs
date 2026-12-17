@@ -299,7 +299,10 @@ fn take_u64_array(
     }
 }
 
-fn parse_config(model_dir: &Path, model_root: &Path) -> Result<Qwen4Config, ImportError> {
+pub(crate) fn parse_config(
+    model_dir: &Path,
+    model_root: &Path,
+) -> Result<Qwen4Config, ImportError> {
     let path = model_dir.join("config.json");
     let text = read_limited_text(&path, MAX_CONFIG_BYTES, "config", model_root)?;
     let value = JsonValue::parse(&text).map_err(|error| json_parse_error("config.json", error))?;
