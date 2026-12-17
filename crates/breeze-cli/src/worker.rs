@@ -4,12 +4,14 @@
 //! timer expiry, cancellation and sampled pressure changes.
 
 use breeze_core::pressure::{Effects, Observation, PressureError, Residency, reclaim};
+use breeze_models::radix::{CacheKey, Lease, PrefixCheckpoint, RadixCache, RadixError};
 
 /// Host worker owning resident state and applying reclamation effects.
 pub struct ReclaimWorker {
     residency: Residency,
     observations: u64,
     busy: bool,
+    prefix: RadixCache,
 }
 
 impl ReclaimWorker {
@@ -37,6 +39,7 @@ impl ReclaimWorker {
             },
             observations: 0,
             busy: false,
+            prefix: RadixCache::new(),
         }
     }
 
@@ -46,6 +49,7 @@ impl ReclaimWorker {
             residency,
             observations: 0,
             busy: false,
+            prefix: RadixCache::new(),
         }
     }
 
@@ -116,6 +120,32 @@ impl ReclaimWorker {
     pub fn readmit(&mut self, now_ms: u64) {
         self.note_activity(now_ms);
     }
+
+    pub fn prefix_cache(&self) -> &RadixCache {
+        &self.prefix
+    }
+
+    /// Publish one full hybrid prefix checkpoint into the worker's radix cache.
+    pub fn publish_prefix(
+        &mut self,
+        key: CacheKey,
+        checkpoint: PrefixCheckpoint,
+    ) -> Result<(), RadixError> {
+        self.prefix.publish(key, checkpoint)
+    }
+
+    /// Borrow a pinned prefix lease if a complete matching checkpoint exists.
+    pub fn lookup_prefix(&mut self, key: &CacheKey, tokens: &[u32]) -> Option<Lease> {
+        self.prefix.lookup(key, tokens)
+    }
+
+    pub fn release_prefix(&mut self, lease: Lease) {
+        self.prefix.release(lease);
+    }
+
+    pub fn evict_prefix_one(&mut self) -> bool {
+        self.prefix.evict_one()
+    }
 }
 
 #[cfg(test)]
@@ -177,6 +207,52 @@ mod tests {
         let timer = idle.arm_timer.as_ref().expect("idle timer");
         assert_eq!(timer.deadline_ms(), 14_000);
         assert_eq!(worker.next_deadline_ms(), Some(14_000));
+    }
+
+    #[test]
+    fn worker_hosts_radix_prefix_cache() {
+        let mut worker = ReclaimWorker::new(1, 100);
+        let key = breeze_models::radix::CacheKey {
+            model_hash: 1,
+            tokenizer_hash: 2,
+            weights_hash: 3,
+            kv_encoding: 0,
+            numerical_policy: 4,
+            positional_settings: 5,
+            draft_mode: 0,
+        };
+        let mut prompt = Vec::with_capacity(512);
+        for token in 0..512_u32 {
+            prompt.push(token);
+        }
+        let mut checkpoint_tokens = Vec::with_capacity(512);
+        checkpoint_tokens.extend_from_slice(&prompt);
+        let checkpoint = breeze_models::radix::PrefixCheckpoint::new(
+            checkpoint_tokens,
+            breeze_models::Checkpoint::new(vec![1, 2, 3]),
+        );
+        worker
+            .publish_prefix(key, checkpoint)
+            .expect("publish prefix");
+        assert_eq!(worker.prefix_cache().snapshot_count(), 1);
+        let lease = worker
+            .lookup_prefix(
+                &breeze_models::radix::CacheKey {
+                    model_hash: 1,
+                    tokenizer_hash: 2,
+                    weights_hash: 3,
+                    kv_encoding: 0,
+                    numerical_policy: 4,
+                    positional_settings: 5,
+                    draft_mode: 0,
+                },
+                &prompt,
+            )
+            .expect("lookup prefix");
+        assert_eq!(lease.tokens, 512);
+        assert!(lease.exact);
+        worker.release_prefix(lease);
+        assert!(worker.evict_prefix_one());
     }
 
     #[test]
