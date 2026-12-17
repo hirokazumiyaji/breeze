@@ -644,7 +644,7 @@ fn converted_config(directory: &Path) -> Result<Qwen4Config, BackendError> {
     parse_config(directory, &root).map_err(BackendError::Import)
 }
 
-fn host_hardware() -> Result<&'static Hardware, BackendError> {
+pub(crate) fn host_hardware() -> Result<&'static Hardware, BackendError> {
     static HARDWARE: OnceLock<Result<Hardware, String>> = OnceLock::new();
     let cached = HARDWARE.get_or_init(|| {
         #[cfg(target_os = "macos")]

@@ -11,6 +11,7 @@ breeze - local inference engine for Apple Silicon
 
 Usage: breeze [--help] [--version]
        breeze run MODEL [OPTIONS]
+       breeze bench MODEL [OPTIONS]
 
 Options:
   -h, --help     Show this help and exit
@@ -21,6 +22,9 @@ fn main() -> ExitCode {
     let all_arguments: Vec<String> = std::env::args().skip(1).collect();
     if all_arguments.first().map(String::as_str) == Some("run") {
         return breeze_cli::run::run_cli(&all_arguments[1..]);
+    }
+    if all_arguments.first().map(String::as_str) == Some("bench") {
+        return breeze_cli::bench::run_cli(&all_arguments[1..]);
     }
     let mut arguments = all_arguments.into_iter();
     let first = arguments.next();

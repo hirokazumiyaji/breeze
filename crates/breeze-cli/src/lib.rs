@@ -3,6 +3,7 @@
 //! Host-side library for the Breeze command line tool.
 
 pub mod backend;
+pub mod bench;
 pub mod convert;
 pub mod generate;
 pub mod hardware;

@@ -92,3 +92,5 @@ jobs:
         run: tools/check-spec.sh
       - name: Run reference oracle tests
         run: python3 -m unittest discover -s tools/reference -p test_export.py
+      - name: Run benchmark event and energy tests
+        run: python3 -m unittest discover -s tools/bench -p test_energy.py
