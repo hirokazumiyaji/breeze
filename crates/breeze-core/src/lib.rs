@@ -7,6 +7,7 @@ pub mod budget;
 pub mod index;
 pub mod lifetime;
 pub mod linear;
+pub mod pages;
 pub mod quant;
 pub mod session;
 pub mod tensor;

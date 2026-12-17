@@ -3,7 +3,10 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use breeze_core::quant::{bf16_to_f32, f32_to_bf16};
+use breeze_core::pages::{
+    KvEncoding, MAX_PAGES, PAGE_POSITIONS, PageError, PageId, PagePool, kv_bytes_per_position,
+};
+use breeze_core::quant::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 
 use super::gdn::Activations;
 use super::math::{
@@ -21,6 +24,7 @@ pub enum QsaError {
     InvalidActivations,
     InvalidCursor,
     NonFinite,
+    Page(PageError),
 }
 
 impl core::fmt::Display for QsaError {
@@ -31,6 +35,7 @@ impl core::fmt::Display for QsaError {
             Self::InvalidActivations => formatter.write_str("QSA activations are invalid"),
             Self::InvalidCursor => formatter.write_str("QSA cursor is invalid"),
             Self::NonFinite => formatter.write_str("QSA values must be finite"),
+            Self::Page(error) => write!(formatter, "QSA page failure: {error}"),
         }
     }
 }
@@ -53,6 +58,314 @@ pub struct QsaShape {
     pub max_positions: usize,
 }
 
+const PAGED_MAGIC: [u8; 4] = *b"BQSP";
+const PAGED_VERSION: u32 = 1;
+
+fn map_page(error: PageError) -> QsaError {
+    QsaError::Page(error)
+}
+
+fn round_code(value: f32) -> i8 {
+    let negative = value < 0.0;
+    let magnitude = if negative { -value } else { value };
+    let code = if magnitude >= 127.0 {
+        127_u32
+    } else {
+        let truncated = magnitude as u32;
+        let fraction = magnitude - truncated as f32;
+        if fraction > 0.5 || (fraction == 0.5 && truncated % 2 != 0) {
+            truncated + 1
+        } else {
+            truncated
+        }
+    };
+    let signed = code as i8;
+    if negative { -signed } else { signed }
+}
+
+fn encode_q8_position(values: &[f32], output: &mut [u8]) -> Result<(), QsaError> {
+    let groups = values.len().div_ceil(32);
+    if output.len() != groups * 34 {
+        return Err(QsaError::InvalidDimensions);
+    }
+    for group in 0..groups {
+        let start = group * 32;
+        let end = (start + 32).min(values.len());
+        let mut maximum = 0.0_f32;
+        for value in &values[start..end] {
+            if !value.is_finite() {
+                return Err(QsaError::NonFinite);
+            }
+            maximum = maximum.max(value.abs());
+        }
+        let group_offset = group * 34;
+        if maximum == 0.0 {
+            output[group_offset..group_offset + 34].fill(0);
+            continue;
+        }
+        let mut scale_bits = f32_to_f16(maximum / 127.0);
+        let mut scale = f16_to_f32(scale_bits);
+        while !scale.is_finite() || scale <= 0.0 || scale * 127.0 < maximum {
+            if scale_bits >= 0x7bff {
+                return Err(QsaError::NonFinite);
+            }
+            scale_bits += 1;
+            scale = f16_to_f32(scale_bits);
+        }
+        output[group_offset..group_offset + 2].copy_from_slice(&scale_bits.to_le_bytes());
+        for index in start..start + 32 {
+            let code = if index < end {
+                round_code(values[index] / scale)
+            } else {
+                0_i8
+            };
+            output[group_offset + 2 + (index - start)] = code as u8;
+        }
+    }
+    Ok(())
+}
+
+fn decode_q8_position(bytes: &[u8], values: &mut [f32]) -> Result<(), QsaError> {
+    let groups = values.len().div_ceil(32);
+    if bytes.len() != groups * 34 {
+        return Err(QsaError::InvalidDimensions);
+    }
+    for group in 0..groups {
+        let start = group * 32;
+        let end = (start + 32).min(values.len());
+        let group_offset = group * 34;
+        let scale_bits = u16::from_le_bytes([bytes[group_offset], bytes[group_offset + 1]]);
+        let mut nonzero = false;
+        for byte in &bytes[group_offset + 2..group_offset + 34] {
+            if *byte == 0x80 {
+                return Err(QsaError::NonFinite);
+            }
+            if *byte != 0 {
+                nonzero = true;
+            }
+        }
+        if scale_bits == 0 {
+            if nonzero {
+                return Err(QsaError::NonFinite);
+            }
+            values[start..end].fill(0.0);
+            continue;
+        }
+        let scale = f16_to_f32(scale_bits);
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(QsaError::NonFinite);
+        }
+        for index in 0..32 {
+            let value = if start + index < end {
+                let code = bytes[group_offset + 2 + index] as i8;
+                (code as f32) * scale
+            } else {
+                0.0
+            };
+            if start + index < end {
+                values[start + index] = value;
+            }
+        }
+    }
+    Ok(())
+}
+
+struct PagedKv {
+    encoding: KvEncoding,
+    pool: PagePool,
+    page_ids: Vec<Option<PageId>>,
+    page_data: Vec<u8>,
+    position_bytes: usize,
+    page_bytes: usize,
+    staged: Vec<u8>,
+    pending: Vec<f32>,
+}
+
+impl PagedKv {
+    fn new(shape: &QsaShape, encoding: KvEncoding) -> Result<Self, QsaError> {
+        let values_per_position = shape
+            .num_kv_heads
+            .checked_mul(shape.head_dim)
+            .and_then(|value| value.checked_mul(2))
+            .ok_or(QsaError::InvalidDimensions)?;
+        let pages = shape
+            .max_positions
+            .checked_add(PAGE_POSITIONS - 1)
+            .ok_or(QsaError::InvalidDimensions)?
+            / PAGE_POSITIONS;
+        if pages == 0 || pages > MAX_PAGES {
+            return Err(QsaError::InvalidDimensions);
+        }
+        let bytes = kv_bytes_per_position(shape.num_kv_heads, shape.head_dim, &encoding)
+            .map_err(map_page)?;
+        let position_bytes = usize::try_from(bytes).map_err(|_| QsaError::InvalidDimensions)?;
+        let q8 = encoding.is_q8();
+        let pool = PagePool::new(pages, encoding, bytes).map_err(map_page)?;
+        let page_bytes =
+            usize::try_from(pool.page_bytes()).map_err(|_| QsaError::InvalidDimensions)?;
+        let data_len = pages
+            .checked_mul(page_bytes)
+            .ok_or(QsaError::InvalidDimensions)?;
+        let mut page_ids = Vec::new();
+        page_ids.resize_with(pages, || None);
+        Ok(Self {
+            encoding: if q8 { KvEncoding::Q8 } else { KvEncoding::Bf16 },
+            pool,
+            page_ids,
+            page_data: vec![0_u8; data_len],
+            position_bytes,
+            page_bytes,
+            staged: vec![0_u8; position_bytes],
+            pending: vec![0.0_f32; values_per_position],
+        })
+    }
+
+    fn reset(&mut self) {
+        self.pool.reset();
+        for id in &mut self.page_ids {
+            *id = None;
+        }
+        self.page_data.fill(0);
+        self.staged.fill(0);
+        self.pending.fill(0.0);
+    }
+
+    fn stage(&mut self) -> Result<(), QsaError> {
+        match self.encoding {
+            KvEncoding::Bf16 => {
+                for index in 0..self.pending.len() {
+                    let bits = f32_to_bf16(self.pending[index]);
+                    self.staged[index * 2..index * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+                    let decoded = bf16_to_f32(bits);
+                    if !decoded.is_finite() {
+                        return Err(QsaError::NonFinite);
+                    }
+                    self.pending[index] = decoded;
+                }
+            }
+            KvEncoding::Q8 => {
+                encode_q8_position(&self.pending, &mut self.staged)?;
+                decode_q8_position(&self.staged, &mut self.pending)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn channel(&self, position: usize, channel: usize) -> Result<f32, QsaError> {
+        let page_index = position / PAGE_POSITIONS;
+        let within = position % PAGE_POSITIONS;
+        let page = self
+            .page_ids
+            .get(page_index)
+            .and_then(|id| id.as_ref())
+            .ok_or(QsaError::InvalidCursor)?;
+        if !self.pool.is_live(page) {
+            return Err(QsaError::InvalidCursor);
+        }
+        let slot = usize::try_from(page.slot()).map_err(|_| QsaError::InvalidCursor)?;
+        let offset = slot
+            .checked_mul(self.page_bytes)
+            .and_then(|value| value.checked_add(within * self.position_bytes))
+            .ok_or(QsaError::InvalidDimensions)?;
+        match self.encoding {
+            KvEncoding::Bf16 => {
+                let channel_offset = offset
+                    .checked_add(channel.checked_mul(2).ok_or(QsaError::InvalidDimensions)?)
+                    .ok_or(QsaError::InvalidDimensions)?;
+                let bytes = self
+                    .page_data
+                    .get(channel_offset..channel_offset + 2)
+                    .ok_or(QsaError::InvalidDimensions)?;
+                let value = bf16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]));
+                if !value.is_finite() {
+                    return Err(QsaError::NonFinite);
+                }
+                Ok(value)
+            }
+            KvEncoding::Q8 => {
+                let group = channel / 32;
+                let group_offset = offset
+                    .checked_add(group.checked_mul(34).ok_or(QsaError::InvalidDimensions)?)
+                    .ok_or(QsaError::InvalidDimensions)?;
+                let bytes = self
+                    .page_data
+                    .get(group_offset..group_offset + 34)
+                    .ok_or(QsaError::InvalidDimensions)?;
+                let scale_bits = u16::from_le_bytes([bytes[0], bytes[1]]);
+                if scale_bits == 0 {
+                    if bytes[2..].iter().any(|byte| *byte != 0) {
+                        return Err(QsaError::NonFinite);
+                    }
+                    return Ok(0.0);
+                }
+                let scale = f16_to_f32(scale_bits);
+                if !scale.is_finite() || scale <= 0.0 {
+                    return Err(QsaError::NonFinite);
+                }
+                let code_byte = bytes[2 + (channel % 32)];
+                if code_byte == 0x80 {
+                    return Err(QsaError::NonFinite);
+                }
+                let code = code_byte as i8;
+                let value = (code as f32) * scale;
+                if !value.is_finite() {
+                    return Err(QsaError::NonFinite);
+                }
+                Ok(value)
+            }
+        }
+    }
+
+    fn commit(&mut self, position: usize) -> Result<(), QsaError> {
+        let page_index = position / PAGE_POSITIONS;
+        let within = position % PAGE_POSITIONS;
+        let newly_reserved = self.page_ids[page_index].is_none();
+        if newly_reserved {
+            let id = self.pool.reserve().map_err(map_page)?;
+            self.page_ids[page_index] = Some(id);
+        }
+        let page = self.page_ids[page_index]
+            .as_ref()
+            .ok_or(QsaError::InvalidCursor)?;
+        let id = PageId::new(page.slot(), page.generation());
+        if !self.pool.is_live(&id) {
+            return Err(QsaError::InvalidCursor);
+        }
+        if let Err(error) = self.pool.write(&id, within, 1) {
+            if newly_reserved {
+                let _ = self.pool.retire(&id);
+                self.page_ids[page_index] = None;
+            }
+            return Err(map_page(error));
+        }
+        let slot = usize::try_from(id.slot()).map_err(|_| QsaError::InvalidDimensions)?;
+        let offset = slot
+            .checked_mul(self.page_bytes)
+            .and_then(|value| value.checked_add(within * self.position_bytes))
+            .ok_or(QsaError::InvalidDimensions)?;
+        let end = offset
+            .checked_add(self.position_bytes)
+            .ok_or(QsaError::InvalidDimensions)?;
+        let destination = self
+            .page_data
+            .get_mut(offset..end)
+            .ok_or(QsaError::InvalidDimensions)?;
+        destination.copy_from_slice(&self.staged);
+        Ok(())
+    }
+
+    fn validate_position(&self, position: usize) -> Result<(), QsaError> {
+        let page = self
+            .page_ids
+            .get(position / PAGE_POSITIONS)
+            .and_then(|id| id.as_ref())
+            .ok_or(QsaError::InvalidCursor)?;
+        if !self.pool.is_live(page) {
+            return Err(QsaError::InvalidCursor);
+        }
+        Ok(())
+    }
+}
 /// Projection, normalization and indexer weights for one QSA layer.
 pub struct QsaWeights {
     q_proj: Vec<f32>,
@@ -104,6 +417,7 @@ pub struct QsaState {
     inv_freq: Vec<f32>,
     keys: Vec<u16>,
     values: Vec<u16>,
+    paged: Option<PagedKv>,
     compressed_keys: Vec<u16>,
     index_tail: Vec<u16>,
     tail_count: usize,
@@ -290,6 +604,15 @@ pub fn visible_positions(visible: usize) -> Result<Vec<usize>, QsaError> {
 
 impl QsaState {
     pub fn new(weights: QsaWeights, shape: QsaShape, epsilon: f32) -> Result<Self, QsaError> {
+        Self::build(weights, shape, epsilon, None)
+    }
+
+    fn build(
+        weights: QsaWeights,
+        shape: QsaShape,
+        epsilon: f32,
+        paged_encoding: Option<KvEncoding>,
+    ) -> Result<Self, QsaError> {
         if shape.hidden == 0
             || shape.num_heads == 0
             || shape.num_kv_heads == 0
@@ -427,6 +750,18 @@ impl QsaState {
             .ok_or(QsaError::InvalidDimensions)?;
         let mut trace_logits = reserved_vec::<f32>(trace_capacity)?;
         trace_logits.clear();
+        let paged = match paged_encoding {
+            Some(encoding) => Some(PagedKv::new(&shape, encoding)?),
+            None => None,
+        };
+        let (keys, values) = if paged.is_some() {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                reserved_vec::<u16>(key_capacity)?,
+                reserved_vec::<u16>(key_capacity)?,
+            )
+        };
         Ok(Self {
             weights,
             shape,
@@ -435,8 +770,9 @@ impl QsaState {
             query_scale,
             indexer_scale,
             inv_freq,
-            keys: reserved_vec::<u16>(key_capacity)?,
-            values: reserved_vec::<u16>(key_capacity)?,
+            keys,
+            values,
+            paged,
             compressed_keys: reserved_vec::<u16>(compressed_capacity)?,
             index_tail,
             tail_count: 0,
@@ -473,6 +809,9 @@ impl QsaState {
         self.cursor = 0;
         self.keys.clear();
         self.values.clear();
+        if let Some(paged) = self.paged.as_mut() {
+            paged.reset();
+        }
         self.compressed_keys.clear();
         self.index_tail.fill(0);
         self.tail_count = 0;
@@ -487,6 +826,106 @@ impl QsaState {
 
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    /// Enable paged KV storage behind explicit opt-in before any tokens.
+    pub fn enable_paged(&mut self, encoding: KvEncoding) -> Result<(), QsaError> {
+        if self.paged.is_some()
+            || self.cursor != 0
+            || !self.keys.is_empty()
+            || !self.values.is_empty()
+        {
+            return Err(QsaError::InvalidCursor);
+        }
+        let paged = PagedKv::new(&self.shape, encoding)?;
+        self.keys = Vec::new();
+        self.values = Vec::new();
+        self.paged = Some(paged);
+        Ok(())
+    }
+
+    /// Construct a paged QSA state with the chosen KV encoding.
+    pub fn new_paged(
+        weights: QsaWeights,
+        shape: QsaShape,
+        epsilon: f32,
+        encoding: KvEncoding,
+    ) -> Result<Self, QsaError> {
+        Self::build(weights, shape, epsilon, Some(encoding))
+    }
+
+    /// Page-pool metadata bytes for this state's pages.
+    pub fn paged_pool_metadata_bytes(&self) -> Option<usize> {
+        self.paged.as_ref().map(|paged| paged.pool.metadata_bytes())
+    }
+
+    /// Page-table bytes (Option<PageId> per page) for this state.
+    pub fn paged_page_table_bytes(&self) -> Option<usize> {
+        self.paged
+            .as_ref()
+            .map(|paged| paged.page_ids.len() * core::mem::size_of::<Option<PageId>>())
+    }
+
+    /// Staged position bytes plus pending f32 K/V decode bytes per layer.
+    pub fn paged_staging_bytes(&self) -> Option<usize> {
+        self.paged
+            .as_ref()
+            .map(|paged| paged.staged.len() + paged.pending.len() * core::mem::size_of::<f32>())
+    }
+
+    /// Allocated page-data bytes per layer (payload plus page padding).
+    pub fn paged_page_data_bytes(&self) -> Option<usize> {
+        self.paged.as_ref().map(|paged| paged.page_data.len())
+    }
+
+    /// Compressed index keys and tail bytes kept outside KV pages.
+    pub fn index_state_bytes(&self) -> usize {
+        (self.compressed_keys.capacity() + self.index_tail.capacity() + self.saved_tail.capacity())
+            * core::mem::size_of::<u16>()
+    }
+
+    pub fn is_paged(&self) -> bool {
+        self.paged.is_some()
+    }
+
+    pub fn paged_encoding(&self) -> Option<&KvEncoding> {
+        self.paged.as_ref().map(|paged| &paged.encoding)
+    }
+
+    /// Direct read of a committed paged key channel.
+    pub fn paged_key(&self, position: usize, kv_head: usize, dim: usize) -> Result<f32, QsaError> {
+        let paged = self.paged.as_ref().ok_or(QsaError::InvalidCursor)?;
+        if position >= self.cursor
+            || kv_head >= self.shape.num_kv_heads
+            || dim >= self.shape.head_dim
+        {
+            return Err(QsaError::InvalidCursor);
+        }
+        paged.validate_position(position)?;
+        paged.channel(position, kv_head * self.shape.head_dim + dim)
+    }
+
+    /// Direct read of a committed paged value channel.
+    pub fn paged_value(
+        &self,
+        position: usize,
+        kv_head: usize,
+        dim: usize,
+    ) -> Result<f32, QsaError> {
+        let paged = self.paged.as_ref().ok_or(QsaError::InvalidCursor)?;
+        let kv_dim = self
+            .shape
+            .num_kv_heads
+            .checked_mul(self.shape.head_dim)
+            .ok_or(QsaError::InvalidDimensions)?;
+        if position >= self.cursor
+            || kv_head >= self.shape.num_kv_heads
+            || dim >= self.shape.head_dim
+        {
+            return Err(QsaError::InvalidCursor);
+        }
+        paged.validate_position(position)?;
+        paged.channel(position, kv_dim + kv_head * self.shape.head_dim + dim)
     }
 
     pub fn keys(&self) -> &[u16] {
@@ -522,6 +961,9 @@ impl QsaState {
     }
 
     pub fn state_bytes(&self) -> Vec<u8> {
+        if self.paged.is_some() {
+            return self.paged_state_bytes();
+        }
         let mut bytes = Vec::with_capacity(
             16 + (self.keys.len()
                 + self.values.len()
@@ -546,7 +988,139 @@ impl QsaState {
         bytes
     }
 
+    fn paged_state_bytes(&self) -> Vec<u8> {
+        let Some(paged) = self.paged.as_ref() else {
+            return Vec::new();
+        };
+        let cursor = self.cursor;
+        let tail_len = self.index_tail().len();
+        let compressed_len = self.compressed_keys.len();
+        let capacity =
+            28 + (compressed_len + tail_len) * 2 + cursor.saturating_mul(paged.position_bytes);
+        let mut bytes = Vec::with_capacity(capacity);
+        bytes.extend_from_slice(&PAGED_MAGIC);
+        bytes.extend_from_slice(&PAGED_VERSION.to_le_bytes());
+        let tag = if paged.encoding.is_q8() { 1_u8 } else { 0_u8 };
+        bytes.push(tag);
+        bytes.extend_from_slice(&[0_u8; 3]);
+        bytes.extend_from_slice(&(cursor as u64).to_le_bytes());
+        bytes.extend_from_slice(&(self.tail_count as u64).to_le_bytes());
+        for value in &self.compressed_keys {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in self.index_tail() {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for position in 0..cursor {
+            let page_index = position / PAGE_POSITIONS;
+            let within = position % PAGE_POSITIONS;
+            let Some(Some(page)) = paged.page_ids.get(page_index) else {
+                return bytes;
+            };
+            let Ok(slot) = usize::try_from(page.slot()) else {
+                return bytes;
+            };
+            let Some(offset) = slot
+                .checked_mul(paged.page_bytes)
+                .and_then(|value| value.checked_add(within * paged.position_bytes))
+            else {
+                return bytes;
+            };
+            let Some(slice) = paged.page_data.get(offset..offset + paged.position_bytes) else {
+                return bytes;
+            };
+            bytes.extend_from_slice(slice);
+        }
+        bytes
+    }
+
+    fn validate_paged_state(&self, bytes: &[u8]) -> Result<usize, QsaError> {
+        let paged = self.paged.as_ref().ok_or(QsaError::InvalidCursor)?;
+        if bytes.len() < 28 || bytes[..4] != PAGED_MAGIC {
+            return Err(QsaError::InvalidCursor);
+        }
+        let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if version != PAGED_VERSION {
+            return Err(QsaError::InvalidCursor);
+        }
+        let tag = bytes[8];
+        let expected_tag = if paged.encoding.is_q8() { 1_u8 } else { 0_u8 };
+        if tag != expected_tag || bytes[9..12].iter().any(|byte| *byte != 0) {
+            return Err(QsaError::InvalidCursor);
+        }
+        let cursor = usize::try_from(u64::from_le_bytes([
+            bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18], bytes[19],
+        ]))
+        .map_err(|_| QsaError::InvalidCursor)?;
+        let tail_count = usize::try_from(u64::from_le_bytes([
+            bytes[20], bytes[21], bytes[22], bytes[23], bytes[24], bytes[25], bytes[26], bytes[27],
+        ]))
+        .map_err(|_| QsaError::InvalidCursor)?;
+        if cursor > self.shape.max_positions
+            || tail_count >= self.shape.compress_ratio
+            || tail_count != cursor % self.shape.compress_ratio
+        {
+            return Err(QsaError::InvalidCursor);
+        }
+        let compressed_len = (cursor / self.shape.compress_ratio)
+            .checked_mul(self.shape.indexer_dim)
+            .ok_or(QsaError::InvalidCursor)?;
+        let tail_len = tail_count
+            .checked_mul(self.shape.indexer_dim)
+            .ok_or(QsaError::InvalidCursor)?;
+        let index_bytes = compressed_len
+            .checked_add(tail_len)
+            .and_then(|value| value.checked_mul(2))
+            .ok_or(QsaError::InvalidCursor)?;
+        let data_len = cursor
+            .checked_mul(paged.position_bytes)
+            .ok_or(QsaError::InvalidCursor)?;
+        let expected = 28_usize
+            .checked_add(index_bytes)
+            .and_then(|value| value.checked_add(data_len))
+            .ok_or(QsaError::InvalidCursor)?;
+        if bytes.len() != expected {
+            return Err(QsaError::InvalidCursor);
+        }
+        let index_end = 28 + index_bytes;
+        for chunk in bytes[28..index_end].chunks_exact(2) {
+            let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if !bf16_to_f32(bits).is_finite() {
+                return Err(QsaError::NonFinite);
+            }
+        }
+        let data = &bytes[index_end..];
+        if paged.encoding.is_q8() {
+            let values = paged.pending.len();
+            let mut scratch = vec![0.0_f32; values];
+            for position in 0..cursor {
+                let start = position * paged.position_bytes;
+                let slice = &data[start..start + paged.position_bytes];
+                decode_q8_position(slice, &mut scratch).map_err(|_| QsaError::NonFinite)?;
+            }
+        } else {
+            for position in 0..cursor {
+                let start = position * paged.position_bytes;
+                for chunk in data[start..start + paged.position_bytes].chunks_exact(2) {
+                    if !bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])).is_finite() {
+                        return Err(QsaError::NonFinite);
+                    }
+                }
+            }
+        }
+        Ok(cursor)
+    }
+
     pub fn validate_state(&self, bytes: &[u8]) -> Result<usize, QsaError> {
+        if bytes.starts_with(&PAGED_MAGIC) {
+            if self.paged.is_none() {
+                return Err(QsaError::InvalidCursor);
+            }
+            return self.validate_paged_state(bytes);
+        }
+        if self.paged.is_some() {
+            return Err(QsaError::InvalidCursor);
+        }
         if bytes.len() < 16 {
             return Err(QsaError::InvalidCursor);
         }
@@ -594,6 +1168,12 @@ impl QsaState {
     }
 
     pub fn restore_state(&mut self, bytes: &[u8]) -> Result<(), QsaError> {
+        if bytes.starts_with(&PAGED_MAGIC) {
+            return self.restore_paged_state(bytes);
+        }
+        if self.paged.is_some() {
+            return Err(QsaError::InvalidCursor);
+        }
         let cursor = self.validate_state(bytes)?;
         let mut tail_bytes = [0_u8; 8];
         tail_bytes.copy_from_slice(&bytes[8..16]);
@@ -643,6 +1223,75 @@ impl QsaState {
         Ok(())
     }
 
+    fn restore_paged_state(&mut self, bytes: &[u8]) -> Result<(), QsaError> {
+        let cursor = self.validate_paged_state(bytes)?;
+        let tail_count = usize::try_from(u64::from_le_bytes([
+            bytes[20], bytes[21], bytes[22], bytes[23], bytes[24], bytes[25], bytes[26], bytes[27],
+        ]))
+        .map_err(|_| QsaError::InvalidCursor)?;
+        let compressed_len = (cursor / self.shape.compress_ratio)
+            .checked_mul(self.shape.indexer_dim)
+            .ok_or(QsaError::InvalidCursor)?;
+        let tail_len = tail_count
+            .checked_mul(self.shape.indexer_dim)
+            .ok_or(QsaError::InvalidCursor)?;
+        let index_end = 28 + (compressed_len + tail_len) * 2;
+        let data = &bytes[index_end..];
+        let mut offset = 28;
+        let mut next_u16 = || -> u16 {
+            let value = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+            offset += 2;
+            value
+        };
+        self.compressed_keys.clear();
+        for _ in 0..compressed_len {
+            self.compressed_keys.push(next_u16());
+        }
+        self.index_tail.fill(0);
+        for slot in self.index_tail.iter_mut().take(tail_len) {
+            *slot = next_u16();
+        }
+        let paged = self.paged.as_mut().ok_or(QsaError::InvalidCursor)?;
+        paged.reset();
+        let pages = cursor.div_ceil(PAGE_POSITIONS);
+        let mut data_offset: usize = 0;
+        for page_index in 0..pages {
+            let used = (cursor - page_index * PAGE_POSITIONS).min(PAGE_POSITIONS);
+            let id = paged.pool.reserve().map_err(map_page)?;
+            let slot = usize::try_from(id.slot()).map_err(|_| QsaError::InvalidDimensions)?;
+            let copy_len = used
+                .checked_mul(paged.position_bytes)
+                .ok_or(QsaError::InvalidDimensions)?;
+            let end_offset = data_offset
+                .checked_add(copy_len)
+                .ok_or(QsaError::InvalidDimensions)?;
+            let source = data
+                .get(data_offset..end_offset)
+                .ok_or(QsaError::InvalidCursor)?;
+            let base = slot
+                .checked_mul(paged.page_bytes)
+                .ok_or(QsaError::InvalidDimensions)?;
+            let destination = paged
+                .page_data
+                .get_mut(base..base + copy_len)
+                .ok_or(QsaError::InvalidDimensions)?;
+            destination.copy_from_slice(source);
+            paged.pool.write(&id, 0, used).map_err(map_page)?;
+            paged.page_ids[page_index] = Some(id);
+            data_offset = end_offset;
+        }
+        self.tail_count = tail_count;
+        self.cursor = cursor;
+        self.scores.clear();
+        self.order.clear();
+        self.selected_groups.clear();
+        self.positions.clear();
+        self.logits.clear();
+        self.probabilities.clear();
+        self.trace_logits.clear();
+        Ok(())
+    }
+
     fn token_index(&self, position: usize, kv_head: usize, index: usize) -> usize {
         (position * self.shape.num_kv_heads + kv_head) * self.shape.head_dim + index
     }
@@ -678,6 +1327,7 @@ impl QsaState {
     fn process_token_inner(&mut self, row: &[f32]) -> Result<(), QsaError> {
         let shape = &self.shape;
         let q_dim = shape.num_heads * shape.head_dim;
+        let kv_dim = shape.num_kv_heads * shape.head_dim;
         let indexer_dim = shape.indexer_dim;
         let position = self.cursor;
         linear_bf16(&self.weights.q_proj, &mut self.q_proj, row);
@@ -741,12 +1391,23 @@ impl QsaState {
             if !finite(&self.k_norm) {
                 return Err(QsaError::NonFinite);
             }
-            for value in &self.k_norm {
-                self.keys.push(f32_to_bf16(*value));
+            if let Some(paged) = self.paged.as_mut() {
+                for index in 0..shape.head_dim {
+                    paged.pending[kv_head * shape.head_dim + index] = self.k_norm[index];
+                    paged.pending[kv_dim + kv_head * shape.head_dim + index] =
+                        self.v_proj[start + index];
+                }
+            } else {
+                for value in &self.k_norm {
+                    self.keys.push(f32_to_bf16(*value));
+                }
+                for value in &self.v_proj[start..start + shape.head_dim] {
+                    self.values.push(f32_to_bf16(*value));
+                }
             }
-            for value in &self.v_proj[start..start + shape.head_dim] {
-                self.values.push(f32_to_bf16(*value));
-            }
+        }
+        if let Some(paged) = self.paged.as_mut() {
+            paged.stage()?;
         }
         let indexer_q_end = shape.indexer_heads * indexer_dim;
         for head in 0..shape.indexer_heads {
@@ -854,13 +1515,23 @@ impl QsaState {
         );
         self.trace_logits.clear();
         let kv_group_size = shape.num_heads / shape.num_kv_heads;
+        let paged = self.paged.as_ref();
         for head in 0..shape.num_heads {
             let kv_head = head / kv_group_size;
             self.logits.clear();
             for &selected in &self.positions {
                 let mut sum = 0.0_f64;
                 for index in 0..shape.head_dim {
-                    let key = bf16_to_f32(self.keys[self.token_index(selected, kv_head, index)]);
+                    let key = if let Some(paged) = paged {
+                        let channel = kv_head * shape.head_dim + index;
+                        if selected == position {
+                            paged.pending[channel]
+                        } else {
+                            paged.channel(selected, channel)?
+                        }
+                    } else {
+                        bf16_to_f32(self.keys[self.token_index(selected, kv_head, index)])
+                    };
                     sum += f64::from(self.query_heads[head * shape.head_dim + index] * key);
                 }
                 let inner = bf16_round(sum as f32);
@@ -893,8 +1564,16 @@ impl QsaState {
             self.head_output.fill(0.0);
             for (probability, &selected) in self.probabilities.iter().zip(self.positions.iter()) {
                 for index in 0..shape.head_dim {
-                    let value =
-                        bf16_to_f32(self.values[self.token_index(selected, kv_head, index)]);
+                    let value = if let Some(paged) = paged {
+                        let channel = kv_dim + kv_head * shape.head_dim + index;
+                        if selected == position {
+                            paged.pending[channel]
+                        } else {
+                            paged.channel(selected, channel)?
+                        }
+                    } else {
+                        bf16_to_f32(self.values[self.token_index(selected, kv_head, index)])
+                    };
                     self.head_output[index] += *probability * value;
                 }
             }
@@ -911,7 +1590,11 @@ impl QsaState {
         if !finite(&self.projected_row) {
             return Err(QsaError::NonFinite);
         }
-        self.cursor = self.cursor.checked_add(1).ok_or(QsaError::InvalidCursor)?;
+        let next_cursor = self.cursor.checked_add(1).ok_or(QsaError::InvalidCursor)?;
+        if let Some(paged) = self.paged.as_mut() {
+            paged.commit(position)?;
+        }
+        self.cursor = next_cursor;
         Ok(())
     }
 }
@@ -975,4 +1658,100 @@ pub fn qsa(state: &mut QsaState, input: &Activations) -> Result<Activations, Qsa
     }
     Activations::new(tokens, state.shape.hidden, output_values)
         .map_err(|_| QsaError::InvalidDimensions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_q8_position, encode_q8_position};
+
+    #[test]
+    fn q8_groups_of_thirty_two_encode_round_even_and_validate_scales() {
+        let mut values = [0.0_f32; 64];
+        for (index, value) in values.iter_mut().enumerate() {
+            *value = if index < 32 {
+                ((index as f32) - 16.0) * 0.25
+            } else {
+                ((index - 32) as f32) * 0.01
+            };
+        }
+        let mut bytes = [0_u8; 68];
+        encode_q8_position(&values, &mut bytes).expect("encode q8");
+        let mut decoded = [0.0_f32; 64];
+        decode_q8_position(&bytes, &mut decoded).expect("decode q8");
+        for index in 0..64 {
+            let scale = if index < 32 {
+                let maximum = 16.0_f32 * 0.25;
+                breeze_core::quant::f16_to_f32(breeze_core::quant::f32_to_f16(maximum / 127.0))
+            } else {
+                let maximum = 31.0_f32 * 0.01;
+                breeze_core::quant::f16_to_f32(breeze_core::quant::f32_to_f16(maximum / 127.0))
+            };
+            assert!((decoded[index] - values[index]).abs() <= scale * 0.5 + 1e-6);
+        }
+
+        let zero = [0.0_f32; 32];
+        let mut zero_bytes = [0_u8; 34];
+        encode_q8_position(&zero, &mut zero_bytes).expect("encode zero");
+        assert_eq!(&zero_bytes[..2], &[0, 0]);
+        assert!(zero_bytes[2..].iter().all(|byte| *byte == 0));
+        let mut zero_decoded = [1.0_f32; 32];
+        decode_q8_position(&zero_bytes, &mut zero_decoded).expect("decode zero");
+        assert!(zero_decoded.iter().all(|value| *value == 0.0));
+
+        let mut bad_zero = zero_bytes;
+        bad_zero[2] = 1;
+        assert!(decode_q8_position(&bad_zero, &mut zero_decoded).is_err());
+
+        let mut bad_scale = bytes;
+        bad_scale[0] = 0x00;
+        bad_scale[1] = 0x7c;
+        assert!(decode_q8_position(&bad_scale, &mut decoded).is_err());
+        let mut bad_negative = bytes;
+        bad_negative[0] = 0x00;
+        bad_negative[1] = 0xbc;
+        assert!(decode_q8_position(&bad_negative, &mut decoded).is_err());
+        assert!(encode_q8_position(&[f32::NAN; 32], &mut [0_u8; 34]).is_err());
+
+        for maximum in [1.128e-5_f32, 1e-4, 5e-4] {
+            let mut boundary = [0.0_f32; 32];
+            for (index, value) in boundary.iter_mut().enumerate() {
+                let sign = if index % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+                *value = sign * maximum * (0.25 + 0.75 * (index as f32) / 31.0);
+            }
+            boundary[0] = maximum;
+            boundary[1] = -maximum;
+            let mut boundary_bytes = [0_u8; 34];
+            encode_q8_position(&boundary, &mut boundary_bytes).expect("encode boundary");
+            let mut boundary_decoded = [0.0_f32; 32];
+            decode_q8_position(&boundary_bytes, &mut boundary_decoded).expect("decode boundary");
+            let scale = breeze_core::quant::f16_to_f32(u16::from_le_bytes([
+                boundary_bytes[0],
+                boundary_bytes[1],
+            ]));
+            for index in 0..32 {
+                assert!(
+                    (boundary_decoded[index] - boundary[index]).abs() <= scale * 0.5 + 1e-10,
+                    "maximum {maximum} index {index}"
+                );
+            }
+            assert!(scale * 127.0 >= maximum);
+        }
+
+        let tiny = [1e-6_f32; 32];
+        let mut tiny_bytes = [0_u8; 34];
+        encode_q8_position(&tiny, &mut tiny_bytes).expect("encode tiny");
+        assert_ne!(&tiny_bytes[..2], &[0, 0]);
+        let mut tiny_decoded = [0.0_f32; 32];
+        decode_q8_position(&tiny_bytes, &mut tiny_decoded).expect("decode tiny");
+        for value in tiny_decoded {
+            assert!((value - 1e-6).abs() < 1e-7);
+        }
+
+        let mut bad_code = zero_bytes;
+        bad_code[2] = 0x80;
+        assert!(decode_q8_position(&bad_code, &mut zero_decoded).is_err());
+        let mut bad_nonzero = bytes;
+        bad_nonzero[36] = 0x80;
+        assert!(decode_q8_position(&bad_nonzero, &mut decoded).is_err());
+    }
 }
