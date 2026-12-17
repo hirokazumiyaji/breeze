@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod convert;
+pub mod gdn;
 pub mod linear;
 pub mod math;
 pub mod ple;

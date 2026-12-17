@@ -5,7 +5,7 @@ use breeze_core::quant::{bf16_to_f32, f32_to_bf16};
 const LN2: f64 = core::f64::consts::LN_2;
 const INV_LN2: f64 = core::f64::consts::LOG2_E;
 
-fn sqrt_f64(value: f64) -> f64 {
+pub fn sqrt_f64(value: f64) -> f64 {
     if value.is_nan() || value.is_infinite() {
         return value;
     }
@@ -83,4 +83,75 @@ pub fn silu_f32(value: f32) -> f32 {
 
 pub fn bf16_round(value: f32) -> f32 {
     bf16_to_f32(f32_to_bf16(value))
+}
+
+fn ln_f64(value: f64) -> f64 {
+    if value.is_nan() || value.is_infinite() {
+        return value;
+    }
+    if value <= 0.0 {
+        return if value == 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            f64::NAN
+        };
+    }
+    let mut bits = value.to_bits();
+    let mut exponent = (((bits >> 52) & 0x7ff) as i32) - 1023;
+    if ((bits >> 52) & 0x7ff) == 0 {
+        let scaled = value * 18_014_398_509_481_984.0;
+        bits = scaled.to_bits();
+        exponent = ((((bits >> 52) & 0x7ff) as i32) - 1023) - 54;
+    }
+    let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    let y = (mantissa - 1.0) / (mantissa + 1.0);
+    let y2 = y * y;
+    let mut term = y;
+    let mut sum = 0.0;
+    for index in 0..20 {
+        sum += term / (2 * index + 1) as f64;
+        term *= y2;
+    }
+    2.0 * sum + exponent as f64 * LN2
+}
+
+fn ln1p_f64(value: f64) -> f64 {
+    if value.is_nan() || value.is_infinite() || value < 0.0 {
+        return ln_f64(1.0 + value);
+    }
+    if value > 0.5 {
+        return ln_f64(1.0 + value);
+    }
+    let y = value / (2.0 + value);
+    let y2 = y * y;
+    let mut term = y;
+    let mut sum = 0.0;
+    for index in 0..20 {
+        sum += term / (2 * index + 1) as f64;
+        term *= y2;
+    }
+    2.0 * sum
+}
+
+pub fn softplus_f32(value: f32) -> f32 {
+    if value > 0.0 {
+        let z = exp_f32(-value);
+        let log = ln1p_f64(z as f64) as f32;
+        value + log
+    } else {
+        let z = exp_f32(value);
+        ln1p_f64(z as f64) as f32
+    }
+}
+
+pub fn linear_bf16(weight: &[f32], output: &mut [f32], input: &[f32]) {
+    let in_features = input.len();
+    for (out_index, output_value) in output.iter_mut().enumerate() {
+        let mut total = 0.0_f32;
+        let base = out_index * in_features;
+        for (in_index, input_value) in input.iter().enumerate() {
+            total += weight[base + in_index] * input_value;
+        }
+        *output_value = bf16_round(total);
+    }
 }
