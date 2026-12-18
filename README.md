@@ -67,6 +67,15 @@ tools/check-rust-policy.sh --self-test
 
 CI runs the same checks on Linux and macOS. The Rust policy script rejects unsafe code, `Clone` declarations and calls, and forbidden dependencies in first-party Rust. Its self-test exercises deliberately invalid fixture snippets.
 
+## Release qualification
+
+Release eligibility is decided by `tools/bench/qualify.py` from joined evidence:
+`python3 tools/bench/qualify.py --evidence evidence.json` prints JSON whose
+`matrix` field holds the Markdown matrix (`| jq -r .matrix`); it exits 0 pass,
+1 fail, 2 blocked/inconclusive. See
+[qualification evidence](docs/results/qualification.md); no default promotion or
+speedup is claimed until all target-machine rows pass simultaneously.
+
 ## License
 
 [MIT](LICENSE)
