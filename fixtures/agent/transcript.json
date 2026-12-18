@@ -1,0 +1,38 @@
+{
+  "agent": "breeze-replay",
+  "version": "1.0",
+  "invocation": "python3 tools/agent/replay.py --transcript fixtures/agent/transcript.json --endpoint http://127.0.0.1:PORT",
+  "project": {
+    "files": {
+      "calc.py": "def add(a, b):\n    return a - b\n",
+      "test_calc.py": "import unittest\nfrom calc import add\n\nclass CalcTest(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n\nif __name__ == '__main__':\n    unittest.main()\n"
+    }
+  },
+  "delays": {
+    "read": 0.01,
+    "edit": 0.01,
+    "test": 0.02
+  },
+  "steps": [
+    {
+      "call_id": "call-1",
+      "tool": "read",
+      "arguments": {
+        "path": "calc.py"
+      }
+    },
+    {
+      "call_id": "call-2",
+      "tool": "edit",
+      "arguments": {
+        "path": "calc.py",
+        "content": "def add(a, b):\n    return a + b\n"
+      }
+    },
+    {
+      "call_id": "call-3",
+      "tool": "test",
+      "arguments": {}
+    }
+  ]
+}

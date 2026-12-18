@@ -96,5 +96,7 @@ jobs:
         run: |
           python3 -m unittest discover -s tools/bench -p test_energy.py
           python3 -m unittest discover -s tools/bench -p test_compare.py
+      - name: Run agent replay tests
+        run: python3 -m unittest discover -s tools/agent -p test_replay.py
       - name: Run quality scoring tests
         run: python3 -m unittest discover -s tools/quality -p test_score.py
