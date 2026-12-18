@@ -12,4 +12,5 @@ pub mod mtp;
 pub mod ple;
 pub mod qsa;
 pub mod streams;
+pub mod tools;
 pub mod weights;

@@ -1,0 +1,67 @@
+{
+  "schema": "breeze-tools-v1",
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "read",
+        "description": "Read a file with an opaque zip code.",
+        "parameters": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "zip"
+          ],
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "zip": {
+              "type": "string"
+            },
+            "limit": {
+              "type": "integer"
+            },
+            "flag": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "write",
+        "description": "Write escaped text to a path.",
+        "parameters": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "text"
+          ],
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "conflict": {
+    "response_schema": {
+      "type": "object",
+      "properties": {
+        "answer": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
