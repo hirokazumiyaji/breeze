@@ -16,5 +16,7 @@ pub mod run;
 pub mod shards;
 pub mod speculate;
 pub mod tokenizer;
+#[cfg(feature = "structured")]
+pub mod tools;
 pub mod windows;
 pub mod worker;

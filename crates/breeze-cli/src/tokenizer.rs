@@ -210,6 +210,21 @@ pub struct ToolCall {
 }
 
 impl ToolCall {
+    /// Opaque call ID, if attached.
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    /// Tool function name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Ordered typed JSON arguments.
+    pub fn arguments(&self) -> &[(String, OrderedJson)] {
+        &self.arguments
+    }
+
     /// Parse JSON arguments while preserving object key order.
     pub fn new(name: impl Into<String>, arguments_json: &str) -> Result<Self, TokenizerError> {
         Ok(Self {
@@ -233,6 +248,11 @@ pub struct Tool {
 }
 
 impl Tool {
+    /// Normalized rendered JSON (wrapped as a function tool).
+    pub fn rendered(&self) -> &str {
+        &self.rendered
+    }
+
     /// Normalize a bare function schema or wrapped function tool and render it
     /// with the spacing and key order used by the pinned chat encoder.
     pub fn from_json(json: &str) -> Result<Self, TokenizerError> {
