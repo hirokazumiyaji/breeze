@@ -1549,5 +1549,71 @@ class RoundTwentyTwoTests(unittest.TestCase):
         self.assertEqual(result.status, "pass", result.reason)
 
 
+
+class ChoiceTests(unittest.TestCase):
+    def test_streaming_choices_max_with_usage_only_chunk(self):
+        from client import stream_chat
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.rfile.readline()
+                length = 0
+                while True:
+                    line = self.rfile.readline()
+                    if line in (b"\r\n", b""):
+                        break
+                    if line.lower().startswith(b"content-length:"):
+                        length = int(line.split(b":", 1)[1])
+                self.rfile.read(length)
+                import json as json_module
+                payload = (
+                    b'data: {"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null}]}\n\n'
+                    b'data: {"choices":[{"index":1,"delta":{"content":"b"},"finish_reason":null}]}\n\n'
+                    b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+                    b'data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}\n\n'
+                    b"data: [DONE]\n\n"
+                )
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n")
+                self.wfile.write(f"{len(payload):x}\r\n".encode() + payload + b"\r\n0\r\n\r\n")
+                self.wfile.flush()
+        server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            timing = stream_chat(f"http://127.0.0.1:{server.server_address[1]}", {"stream": True})
+            self.assertEqual(timing.choices, 2)
+        finally:
+            server.shutdown(); server.server_close()
+
+    def test_nonstream_tool_calls_across_two_choices(self):
+        from client import stream_chat
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.rfile.readline()
+                length = 0
+                while True:
+                    line = self.rfile.readline()
+                    if line in (b"\r\n", b""):
+                        break
+                    if line.lower().startswith(b"content-length:"):
+                        length = int(line.split(b":", 1)[1])
+                self.rfile.read(length)
+                import json as json_module
+                payload = json_module.dumps({"choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "a", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}, "finish_reason": "tool_calls"},
+                    {"index": 1, "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "b", "type": "function", "function": {"name": "edit", "arguments": "{}"}}]}, "finish_reason": "tool_calls"},
+                ], "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}).encode()
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload)
+                self.wfile.flush()
+        server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            timing = stream_chat(f"http://127.0.0.1:{server.server_address[1]}", {"stream": False})
+            self.assertEqual(len(timing.tool_calls), 2)
+            self.assertEqual(timing.choices, 2)
+        finally:
+            server.shutdown(); server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

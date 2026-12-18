@@ -57,7 +57,7 @@
 
 - Fail-first observed: the initial compare test run failed with
   `ModuleNotFoundError: No module named 'compare'`.
-- `python3 -m unittest discover -s tools/bench -p test_compare.py` passes 88
+- `python3 -m unittest discover -s tools/bench -p test_compare.py` passes 90
   tests: missing opponent blocked, clear paired win across both machines/
   competitors/all workloads, changed weights, unequal work, duplicate keys, tie,
   uncertainty larger than saving, warm-cache mismatch, quality/energy losses,
@@ -124,7 +124,7 @@
 
 ## Checks
 
-- `python3 -m unittest discover -s tools/bench -p test_compare.py` (88)
+- `python3 -m unittest discover -s tools/bench -p test_compare.py` (90)
 - existing `tools/bench` and `tools/quality` Python suites
 
 

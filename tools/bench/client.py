@@ -24,6 +24,7 @@ class Timing:
     tokens: list[str] = field(default_factory=list)
     tool_calls: list[dict] = field(default_factory=list)
     finish_reason: str | None = None
+    choices: int = 0
     usage: dict | None = None
     error: str | None = None
     done: bool = False
@@ -82,7 +83,14 @@ def _handle_event(timing: Timing, event: dict) -> None:
     if "error" in event:
         timing.error = timing.error or json.dumps(event["error"], sort_keys=True)
         return
-    for choice in event.get("choices", []):
+    choices = event.get("choices", [])
+    if isinstance(choices, list):
+        timing.choices = max(
+            timing.choices,
+            len(choices),
+            *(choice.get("index", 0) + 1 for choice in choices if isinstance(choice, dict)),
+        )
+    for choice in choices:
         delta = choice.get("delta") or {}
         piece = delta.get("content") or ""
         tool_calls = delta.get("tool_calls") or []
@@ -181,7 +189,14 @@ def stream_chat(endpoint: str, payload: dict, timeout: float | None = None) -> T
                 if "error" in event:
                     timing.error = json.dumps(event["error"], sort_keys=True)
                 else:
-                    for choice in event.get("choices", []):
+                    choices = event.get("choices", [])
+                    if isinstance(choices, list):
+                        timing.choices = max(
+                            timing.choices,
+                            len(choices),
+                            *(choice.get("index", 0) + 1 for choice in choices if isinstance(choice, dict)),
+                        )
+                    for choice in choices:
                         message = choice.get("message") or {}
                         piece = message.get("content") or ""
                         if piece:
@@ -189,7 +204,7 @@ def stream_chat(endpoint: str, payload: dict, timeout: float | None = None) -> T
                             timing.content = piece
                         if message.get("tool_calls"):
                             _mark_visible(timing)
-                            timing.tool_calls = list(message["tool_calls"])
+                            timing.tool_calls.extend(message["tool_calls"])
                         timing.finish_reason = choice.get("finish_reason")
                     timing.usage = event.get("usage")
                     timing.done = True
