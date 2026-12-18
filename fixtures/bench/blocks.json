@@ -1,0 +1,63 @@
+{
+  "manifest": {
+    "manifest_hash": "manifest-example",
+    "weights_hash": "weights-example",
+    "machines": [
+      "m2-pro",
+      "m3-max"
+    ],
+    "competitors": [
+      "breeze",
+      "ollama",
+      "llama.cpp"
+    ],
+    "workloads": [
+      "short",
+      "repository",
+      "reused",
+      "agent"
+    ],
+    "workload_sizes": {
+      "short": {
+        "prompt_ids": 128,
+        "output_ids": 64
+      },
+      "repository": {
+        "prompt_ids": 4096,
+        "output_ids": 256
+      },
+      "reused": {
+        "prompt_ids": 12288,
+        "output_ids": 384
+      },
+      "agent": {
+        "prompt_ids": 384,
+        "output_ids": 384
+      }
+    },
+    "planned_blocks": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "planned_repetitions": 1
+  },
+  "blocks": []
+}

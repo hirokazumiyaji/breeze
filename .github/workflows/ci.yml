@@ -93,6 +93,8 @@ jobs:
       - name: Run reference oracle tests
         run: python3 -m unittest discover -s tools/reference -p test_export.py
       - name: Run benchmark event and energy tests
-        run: python3 -m unittest discover -s tools/bench -p test_energy.py
+        run: |
+          python3 -m unittest discover -s tools/bench -p test_energy.py
+          python3 -m unittest discover -s tools/bench -p test_compare.py
       - name: Run quality scoring tests
         run: python3 -m unittest discover -s tools/quality -p test_score.py
