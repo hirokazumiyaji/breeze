@@ -124,7 +124,7 @@ impl OrderedJson {
     }
 }
 
-fn render_string(text: &str, output: &mut String) {
+pub(crate) fn render_string(text: &str, output: &mut String) {
     output.push('"');
     for character in text.chars() {
         match character {

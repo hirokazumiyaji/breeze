@@ -28,7 +28,7 @@ impl WindowProfile {
 }
 
 /// Page source backing one PLE window pool.
-pub trait PageReader {
+pub trait PageReader: Send {
     fn read_page(&mut self, page: u64, destination: &mut [u8]) -> Result<usize, WindowError>;
 }
 

@@ -2,6 +2,8 @@
 
 //! Host-side library for the Breeze command line tool.
 
+#[cfg(feature = "serve")]
+pub mod api;
 pub mod backend;
 pub mod bench;
 pub mod convert;
@@ -13,8 +15,12 @@ pub mod json;
 pub mod linear;
 pub mod options;
 pub mod run;
+#[cfg(feature = "serve")]
+pub mod serve;
 pub mod shards;
 pub mod speculate;
+#[cfg(feature = "serve")]
+pub mod sse;
 pub mod tokenizer;
 #[cfg(feature = "structured")]
 pub mod tools;

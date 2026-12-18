@@ -442,7 +442,7 @@ pub fn ple_rows_with_layout(
 }
 
 /// Packed BF16 row source for PLE embedding rows.
-pub trait PleRowSource {
+pub trait PleRowSource: Send {
     fn read_row(&mut self, row: u64, destination: &mut [f32]) -> Result<(), PleError>;
 }
 
