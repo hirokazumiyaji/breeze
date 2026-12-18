@@ -12,6 +12,7 @@ breeze - local inference engine for Apple Silicon
 Usage: breeze [--help] [--version]
        breeze run MODEL [OPTIONS]
        breeze bench MODEL [OPTIONS]
+       breeze serve MODEL [OPTIONS] (requires --features serve)
 
 Options:
   -h, --help     Show this help and exit
@@ -25,6 +26,19 @@ fn main() -> ExitCode {
     }
     if all_arguments.first().map(String::as_str) == Some("bench") {
         return breeze_cli::bench::run_cli(&all_arguments[1..]);
+    }
+    if all_arguments.first().map(String::as_str) == Some("serve") {
+        #[cfg(feature = "serve")]
+        {
+            return ExitCode::from(
+                u8::try_from(breeze_cli::serve::run_cli(&all_arguments[1..])).unwrap_or(1),
+            );
+        }
+        #[cfg(not(feature = "serve"))]
+        {
+            eprintln!("serve is unavailable in this build");
+            return ExitCode::from(2);
+        }
     }
     let mut arguments = all_arguments.into_iter();
     let first = arguments.next();

@@ -32,7 +32,7 @@ Options:
       --allow-lossy    Allow a lossy converted artifact
   -h, --help           Show this help and exit
 
-Unavailable in this build: --mtp-depth, --prefix-cache, --offload-ple
+Unavailable in this build: --idle-evict, --mtp-depth, --prefix-cache, --offload-ple
 ";
 
 /// Argument parsing outcomes.
@@ -148,7 +148,7 @@ pub fn parse_run_arguments(arguments: &[String]) -> RunParse {
                     }
                 }
             }
-            "--mtp-depth" | "--prefix-cache" | "--offload-ple" => {
+            "--mtp-depth" | "--prefix-cache" | "--offload-ple" | "--idle-evict" => {
                 return RunParse::Error(format!("{argument} is unavailable in this build"));
             }
             option if option.starts_with('-') => {
@@ -223,7 +223,10 @@ impl From<GenerateError> for RunError {
     }
 }
 
-fn decode_visible(tokens: &[u32], finish_reason: FinishReason) -> Result<String, RunError> {
+pub(crate) fn decode_visible(
+    tokens: &[u32],
+    finish_reason: FinishReason,
+) -> Result<String, RunError> {
     let mut decoder = Utf8Decoder::new();
     let mut text = String::new();
     for token in tokens {

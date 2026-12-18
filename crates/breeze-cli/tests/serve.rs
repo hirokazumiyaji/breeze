@@ -1,0 +1,755 @@
+#![cfg(all(feature = "serve", feature = "structured"))]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use breeze_cli::api::{ApiError, parse_chat_request, parse_request};
+use breeze_cli::api::{ChatRequest, ResponseToolCall, Usage};
+use breeze_cli::serve::{
+    ChatBackend, Completion, OutputEvent, ServeError, ServeWorker, ServerConfig, start,
+};
+use breeze_cli::sse::collect_sse;
+
+struct MockBackend {
+    content: String,
+    tool: Option<ResponseToolCall>,
+    block: Option<&'static (Mutex<bool>, Condvar)>,
+    cancel_observed: Option<&'static AtomicBool>,
+    loop_until_cancel: bool,
+}
+
+impl MockBackend {
+    fn new(content: &str) -> Self {
+        Self {
+            content: content.to_string(),
+            tool: None,
+            block: None,
+            cancel_observed: None,
+            loop_until_cancel: false,
+        }
+    }
+}
+
+impl ChatBackend for MockBackend {
+    fn model_id(&self) -> String {
+        String::from("test-model")
+    }
+
+    fn generate(
+        &mut self,
+        request: &ChatRequest,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(OutputEvent) -> bool,
+    ) -> Result<Completion, ApiError> {
+        if let Some(block) = self.block {
+            let (lock, condvar) = block;
+            let mut released = lock.lock().expect("block lock");
+            while !*released && !cancel.load(Ordering::SeqCst) {
+                let timeout = condvar
+                    .wait_timeout(released, Duration::from_millis(20))
+                    .expect("wait");
+                released = timeout.0;
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return Err(ApiError::new(499, "cancelled", "cancelled while queued"));
+            }
+        }
+        let last = request
+            .messages
+            .last()
+            .map(|(_, text)| text.as_str())
+            .unwrap_or("");
+        if last == "fail500" {
+            return Err(ApiError::new(500, "internal_error", "backend failed"));
+        }
+        if last == "fail503" {
+            return Err(ApiError::new(503, "service_unavailable", "pressure"));
+        }
+        if last == "streamfail" {
+            let _ = emit(OutputEvent::Content(String::from("partial")));
+            return Err(ApiError::new(500, "internal_error", "mid-stream failure"));
+        }
+        if self.loop_until_cancel {
+            for index in 0..1000 {
+                if cancel.load(Ordering::SeqCst) {
+                    if let Some(flag) = &self.cancel_observed {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    return Err(ApiError::new(499, "cancelled", "sink closed"));
+                }
+                if !emit(OutputEvent::Content(format!("chunk-{index};"))) {
+                    if let Some(flag) = &self.cancel_observed {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    return Err(ApiError::new(499, "cancelled", "sink closed"));
+                }
+            }
+        } else {
+            for character in self.content.chars() {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(ApiError::new(499, "cancelled", "sink closed"));
+                }
+                if !emit(OutputEvent::Content(character.to_string())) {
+                    return Err(ApiError::new(499, "cancelled", "sink closed"));
+                }
+            }
+            if let Some(tool) = &self.tool
+                && !emit(OutputEvent::ToolCall(ResponseToolCall {
+                    id: String::from(tool.id.as_str()),
+                    name: String::from(tool.name.as_str()),
+                    arguments: String::from(tool.arguments.as_str()),
+                }))
+            {
+                return Err(ApiError::new(499, "cancelled", "sink closed"));
+            }
+        }
+        let completion_tokens = self.content.chars().count() + usize::from(self.tool.is_some());
+        let prompt_tokens = request.messages.len();
+        Ok(Completion {
+            usage: Usage {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens: prompt_tokens + completion_tokens,
+            },
+            finish_reason: if self.tool.is_some() {
+                String::from("tool_calls")
+            } else if last == "length" {
+                String::from("length")
+            } else {
+                String::from("stop")
+            },
+        })
+    }
+}
+
+fn chat_request(stream: bool, message: &str) -> String {
+    let body = format!(
+        "{{\"model\":\"test-model\",\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}],\"max_tokens\":32,\"stream\":{}}}",
+        message, stream
+    );
+    format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+fn read_response_tcp(address: SocketAddr, request: &str) -> Vec<u8> {
+    let mut stream = TcpStream::connect(address).expect("connect tcp");
+    stream.write_all(request.as_bytes()).expect("write request");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).expect("read response");
+    response
+}
+
+fn read_response_uds(path: &PathBuf, request: &str) -> Vec<u8> {
+    let mut stream = UnixStream::connect(path).expect("connect uds");
+    stream.write_all(request.as_bytes()).expect("write request");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).expect("read response");
+    response
+}
+
+fn split_response(response: &[u8]) -> (String, Vec<u8>) {
+    let text = String::from_utf8(response.to_vec()).expect("response utf8");
+    let index = text.find("\r\n\r\n").expect("header end");
+    (text[..index].to_string(), response[index + 4..].to_vec())
+}
+
+fn status(headers: &str) -> u16 {
+    headers
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse().ok())
+        .expect("status")
+}
+
+fn socket_path(name: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let id = NEXT.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!(
+        "breeze-serve-{}-{}-{}.sock",
+        std::process::id(),
+        name,
+        id
+    ))
+}
+
+#[test]
+fn acceptance_sse_reply_has_one_done_marker() {
+    let server = start(
+        Box::new(MockBackend::new("hello world")),
+        ServerConfig::tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+    )
+    .expect("server");
+    let response = read_response_tcp(server.tcp_addr().expect("addr"), &chat_request(true, "hi"));
+    let (headers, body) = split_response(&response);
+    assert_eq!(status(&headers), 200);
+    let reply = String::from_utf8(body).expect("sse utf8");
+    let summary = collect_sse(&reply).expect("sse");
+    assert_eq!(summary.done_count, 1);
+    assert_eq!(summary.content, "hello world");
+    assert_eq!(summary.finish_reason.as_deref(), Some("stop"));
+    assert_eq!(summary.usage, Some((1, 11, 12)));
+    assert_eq!(summary.errors, 0);
+    assert_eq!(server.worker().active(), 0);
+    server.shutdown();
+}
+
+#[test]
+fn tcp_and_uds_share_transcript_and_private_socket() {
+    let path = socket_path("parity");
+    let server = start(
+        Box::new(MockBackend {
+            content: String::from("日本語🎉"),
+            tool: Some(ResponseToolCall {
+                id: String::from("call-1"),
+                name: String::from("read"),
+                arguments: String::from("{\"zip\":\"007\"}"),
+            }),
+            block: None,
+            cancel_observed: None,
+            loop_until_cancel: false,
+        }),
+        ServerConfig::both(SocketAddr::from(([127, 0, 0, 1], 0)), path.to_path_buf()),
+    )
+    .expect("server");
+    let mode = fs::symlink_metadata(&path)
+        .expect("socket metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    let address = server.tcp_addr().expect("addr");
+
+    for request in [chat_request(false, "hi"), chat_request(true, "hi")] {
+        let tcp = read_response_tcp(address, &request);
+        let uds = read_response_uds(&path, &request);
+        let (tcp_headers, tcp_body) = split_response(&tcp);
+        let (uds_headers, uds_body) = split_response(&uds);
+        assert_eq!(status(&tcp_headers), 200);
+        assert_eq!(status(&uds_headers), 200);
+        if request.contains("\"stream\":true") {
+            let tcp_reply = String::from_utf8(tcp_body).expect("tcp sse");
+            let uds_reply = String::from_utf8(uds_body).expect("uds sse");
+            let tcp_summary = collect_sse(&tcp_reply).expect("tcp sse parse");
+            let uds_summary = collect_sse(&uds_reply).expect("uds sse parse");
+            assert_eq!(tcp_summary.done_count, 1);
+            assert_eq!(uds_summary.done_count, 1);
+            assert_eq!(tcp_summary.content, "日本語🎉");
+            assert_eq!(uds_summary.content, "日本語🎉");
+            assert_eq!(tcp_summary.tool_calls.len(), 1);
+            assert_eq!(uds_summary.tool_calls.len(), 1);
+            assert!(tcp_summary.tool_calls[0].2.contains("007"));
+            assert_eq!(tcp_summary.tool_calls, uds_summary.tool_calls);
+            assert_eq!(tcp_summary.finish_reason, uds_summary.finish_reason);
+            assert_eq!(tcp_summary.usage, uds_summary.usage);
+            assert_eq!(tcp_reply.matches("\"role\":\"assistant\"").count(), 1);
+            assert!(
+                tcp_reply
+                    .split("\n\n")
+                    .next()
+                    .expect("first frame")
+                    .contains("\"role\":\"assistant\"")
+            );
+        } else {
+            let tcp_text = String::from_utf8(tcp_body).expect("tcp json");
+            let uds_text = String::from_utf8(uds_body).expect("uds json");
+            let tcp_parsed = breeze_cli::json::JsonValue::parse(&tcp_text).expect("tcp json");
+            let uds_parsed = breeze_cli::json::JsonValue::parse(&uds_text).expect("uds json");
+            let mut tcp_fields = tcp_parsed.into_object().expect("tcp object");
+            let mut uds_fields = uds_parsed.into_object().expect("uds object");
+            tcp_fields.remove("id");
+            tcp_fields.remove("created");
+            uds_fields.remove("id");
+            uds_fields.remove("created");
+            assert_eq!(tcp_fields, uds_fields);
+            assert!(tcp_text.contains("日本語🎉"));
+            assert!(tcp_text.contains("\"name\":\"read\""));
+            assert!(tcp_text.contains("\"arguments\":\"{\\\"zip\\\":\\\"007\\\"}\""));
+            assert!(tcp_text.contains("\"finish_reason\":\"tool_calls\""));
+            assert!(tcp_text.contains("\"total_tokens\":"));
+        }
+    }
+    assert_eq!(server.worker().active(), 0);
+    server.shutdown();
+    assert!(!path.exists());
+
+    let preexisting = socket_path("preexisting");
+    fs::write(&preexisting, b"occupied").expect("create preexisting");
+    let error = start(
+        Box::new(MockBackend::new("x")),
+        ServerConfig::uds(preexisting.to_path_buf()),
+    );
+    assert!(matches!(error, Err(ServeError::SocketExists(_))));
+    fs::remove_file(&preexisting).expect("cleanup preexisting");
+
+    let owned = socket_path("owned");
+    let server = start(
+        Box::new(MockBackend::new("x")),
+        ServerConfig::uds(owned.to_path_buf()),
+    )
+    .expect("uds server");
+    fs::remove_file(&owned).expect("unlink socket");
+    fs::write(&owned, b"replacement").expect("replacement file");
+    server.shutdown();
+    assert_eq!(fs::read(&owned).expect("other file kept"), b"replacement");
+    fs::remove_file(&owned).expect("cleanup owned");
+}
+
+#[test]
+fn split_utf8_request_and_response_are_preserved() {
+    let server = start(
+        Box::new(MockBackend::new("あいう")),
+        ServerConfig::tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+    )
+    .expect("server");
+    let request = chat_request(true, "日本語");
+    let bytes = request.as_bytes();
+    let split = request.find("日本語").expect("utf8 in request") + 1;
+    let mut stream = TcpStream::connect(server.tcp_addr().expect("addr")).expect("connect");
+    stream.write_all(&bytes[..split]).expect("first half");
+    thread::sleep(Duration::from_millis(20));
+    stream.write_all(&bytes[split..]).expect("second half");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).expect("read");
+    let (headers, body) = split_response(&response);
+    assert_eq!(status(&headers), 200);
+    let summary = collect_sse(&String::from_utf8(body).expect("body")).expect("sse");
+    assert_eq!(summary.content, "あいう");
+    assert_eq!(summary.done_count, 1);
+    server.shutdown();
+}
+
+#[test]
+fn http_parser_rejects_ambiguous_framing_and_limits() {
+    let conflicting = b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nx";
+    assert_eq!(
+        parse_request(conflicting).err().map(|e| e.status),
+        Some(400)
+    );
+    let chunked = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    assert_eq!(parse_request(chunked).err().map(|e| e.status), Some(400));
+    let ambiguous = b"POST / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: identity\r\n\r\nx";
+    assert_eq!(parse_request(ambiguous).err().map(|e| e.status), Some(400));
+    let too_large = b"POST / HTTP/1.1\r\nContent-Length: 2097152\r\n\r\n";
+    assert_eq!(parse_request(too_large).err().map(|e| e.status), Some(413));
+    let signed = b"POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello";
+    assert_eq!(parse_request(signed).err().map(|e| e.status), Some(400));
+    let spaced_name = b"POST / HTTP/1.1\r\nContent-Length : 5\r\n\r\nhello";
+    assert_eq!(
+        parse_request(spaced_name).err().map(|e| e.status),
+        Some(400)
+    );
+    let server = start(
+        Box::new(MockBackend::new("ok")),
+        ServerConfig::tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+    )
+    .expect("server");
+    let origin_addr = || server.tcp_addr().expect("addr");
+    let origin = "POST /v1/chat/completions HTTP/1.1\r\nOrigin: http://evil\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+    assert_eq!(
+        status(&split_response(&read_response_tcp(origin_addr(), origin)).0),
+        400
+    );
+    let bad_host = "GET /health HTTP/1.1\r\nHost: evil.example\r\n\r\n";
+    assert_eq!(
+        status(&split_response(&read_response_tcp(origin_addr(), bad_host)).0),
+        400
+    );
+    let good_host = "GET /health HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n";
+    assert_eq!(
+        status(&split_response(&read_response_tcp(origin_addr(), good_host)).0),
+        200
+    );
+    let wrong_type = "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}";
+    assert_eq!(
+        status(&split_response(&read_response_tcp(origin_addr(), wrong_type)).0),
+        400
+    );
+    let huge_header = vec![b'a'; 20 * 1024];
+    assert_eq!(
+        parse_request(&huge_header).err().map(|e| e.status),
+        Some(413)
+    );
+    server.shutdown();
+}
+
+#[test]
+fn error_status_mapping_and_post_header_failure() {
+    let server = start(
+        Box::new(MockBackend::new("ok")),
+        ServerConfig::tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+    )
+    .expect("server");
+    let address = server.tcp_addr().expect("addr");
+
+    let bad_json = "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n{";
+    let bad_response = split_response(&read_response_tcp(address, bad_json));
+    assert_eq!(status(&bad_response.0), 400);
+    assert!(String::from_utf8_lossy(&bad_response.1).contains("invalid JSON"));
+    let body = "{\"model\":\"other\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}";
+    let request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    assert_eq!(
+        status(&split_response(&read_response_tcp(address, &request)).0),
+        404
+    );
+    let too_large = "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2097152\r\n\r\n";
+    assert_eq!(
+        status(&split_response(&read_response_tcp(address, too_large)).0),
+        413
+    );
+    let missing = "GET /missing HTTP/1.1\r\n\r\n";
+    assert_eq!(
+        status(&split_response(&read_response_tcp(address, missing)).0),
+        404
+    );
+    let length_response = read_response_tcp(address, &chat_request(false, "length"));
+    let (_, length_body) = split_response(&length_response);
+    assert!(
+        String::from_utf8(length_body)
+            .expect("length")
+            .contains("\"finish_reason\":\"length\"")
+    );
+    let health = "GET /health HTTP/1.1\r\n\r\n";
+    let (headers, body) = split_response(&read_response_tcp(address, health));
+    assert_eq!(status(&headers), 200);
+    assert_eq!(
+        String::from_utf8(body).expect("health"),
+        "{\"status\":\"ok\"}"
+    );
+    let models = "GET /v1/models HTTP/1.1\r\n\r\n";
+    let (_, body) = split_response(&read_response_tcp(address, models));
+    assert!(
+        String::from_utf8(body)
+            .expect("models")
+            .contains("\"id\":\"test-model\"")
+    );
+
+    assert_eq!(
+        status(&split_response(&read_response_tcp(address, &chat_request(false, "fail500"))).0),
+        500
+    );
+    assert_eq!(
+        status(&split_response(&read_response_tcp(address, &chat_request(false, "fail503"))).0),
+        503
+    );
+    let response = read_response_tcp(address, &chat_request(true, "streamfail"));
+    let (headers, body) = split_response(&response);
+    assert_eq!(status(&headers), 200);
+    let reply = String::from_utf8(body).expect("stream error body");
+    let summary = collect_sse(&reply).expect("sse error");
+    assert_eq!(summary.errors, 1);
+    assert_eq!(summary.done_count, 0);
+    assert!(summary.finish_reason.is_none());
+    assert_eq!(summary.content, "partial");
+    server.shutdown();
+}
+
+#[test]
+fn full_queue_returns_429_and_cancel_releases_worker() {
+    let gate: &'static (Mutex<bool>, Condvar) =
+        Box::leak(Box::new((Mutex::new(false), Condvar::new())));
+    let server = start(
+        Box::new(MockBackend {
+            content: String::from("ok"),
+            tool: None,
+            block: Some(gate),
+            cancel_observed: None,
+            loop_until_cancel: false,
+        }),
+        ServerConfig {
+            bind: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            uds: None,
+            max_queue: 0,
+        },
+    )
+    .expect("server");
+    let address = server.tcp_addr().expect("addr");
+    let request = chat_request(false, "hi");
+    let first = thread::spawn(move || read_response_tcp(address, &request));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.worker().active() == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(server.worker().active(), 1);
+    let busy = read_response_tcp(address, &chat_request(false, "hi"));
+    assert_eq!(status(&split_response(&busy).0), 429);
+    let busy_stream = read_response_tcp(address, &chat_request(true, "hi"));
+    assert_eq!(status(&split_response(&busy_stream).0), 429);
+    assert!(
+        String::from_utf8_lossy(&split_response(&busy_stream).1).contains("rate_limit_exceeded")
+    );
+    {
+        let (lock, condvar) = gate;
+        let mut released = lock.lock().expect("gate");
+        *released = true;
+        condvar.notify_all();
+    }
+    let response = first.join().expect("first client");
+    assert_eq!(status(&split_response(&response).0), 200);
+    assert_eq!(server.worker().active(), 0);
+
+    let cancel_observed: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let worker = ServeWorker::with_queue(
+        Box::new(MockBackend {
+            content: String::from("x"),
+            tool: None,
+            block: None,
+            cancel_observed: Some(cancel_observed),
+            loop_until_cancel: true,
+        }),
+        2,
+    );
+    let cancel = AtomicBool::new(false);
+    let request = ChatRequest {
+        model: String::from("test-model"),
+        messages: vec![(String::from("user"), String::from("hi"))],
+        max_tokens: 8,
+        stream: true,
+        token_limit_field: "max_tokens",
+    };
+    let result = worker.run(&request, &cancel, &mut |_event| {
+        cancel.store(true, Ordering::SeqCst);
+        false
+    });
+    assert!(result.is_err());
+    assert!(cancel_observed.load(Ordering::SeqCst));
+    assert_eq!(worker.active(), 0);
+    server.shutdown();
+}
+
+#[test]
+fn shutdown_drains_active_and_rejects_new_admission() {
+    let gate: &'static (Mutex<bool>, Condvar) =
+        Box::leak(Box::new((Mutex::new(false), Condvar::new())));
+    let server = start(
+        Box::new(MockBackend {
+            content: String::from("ok"),
+            tool: None,
+            block: Some(gate),
+            cancel_observed: None,
+            loop_until_cancel: false,
+        }),
+        ServerConfig::tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+    )
+    .expect("server");
+    let address = server.tcp_addr().expect("addr");
+    let worker = server.worker();
+    let request = chat_request(false, "hi");
+    let client = thread::spawn(move || read_response_tcp(address, &request));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while worker.active() == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(worker.active(), 1);
+    let shutdown = thread::spawn(move || server.shutdown());
+    thread::sleep(Duration::from_millis(50));
+    assert!(!shutdown.is_finished());
+    {
+        let (lock, condvar) = gate;
+        let mut released = lock.lock().expect("gate");
+        *released = true;
+        condvar.notify_all();
+    }
+    let response = client.join().expect("client");
+    assert_eq!(status(&split_response(&response).0), 200);
+    shutdown.join().expect("shutdown thread");
+    assert_eq!(worker.active(), 0);
+    let error = worker.admit().err().expect("shutdown rejects admission");
+    assert_eq!(error.status, 503);
+}
+
+#[test]
+fn stale_socket_is_reused_and_live_socket_is_refused() {
+    let path = socket_path("stale");
+    {
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind stale");
+        drop(listener);
+    }
+    let target = path.with_extension("target");
+    fs::write(&target, b"x").expect("target file");
+    let link = path.with_extension("link");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    assert!(matches!(
+        start(
+            Box::new(MockBackend::new("ok")),
+            ServerConfig::uds(link.to_path_buf())
+        ),
+        Err(ServeError::SocketExists(_))
+    ));
+    fs::remove_file(&link).expect("remove symlink");
+    fs::remove_file(&target).expect("remove target");
+    let server = start(
+        Box::new(MockBackend::new("ok")),
+        ServerConfig::uds(path.to_path_buf()),
+    )
+    .expect("stale socket reused");
+    let error = start(
+        Box::new(MockBackend::new("ok")),
+        ServerConfig::uds(path.to_path_buf()),
+    );
+    assert!(matches!(error, Err(ServeError::SocketExists(_))));
+    server.shutdown();
+    assert!(!path.exists());
+}
+
+#[test]
+fn validation_edges_and_overlong_socket_path() {
+    let valid = "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}";
+    assert!(parse_chat_request(valid.as_bytes(), "test-model").is_ok());
+    for body in [
+        "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":null}]}",
+        "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"system\",\"content\":\"y\"}]}",
+        "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"\"}]}",
+        "{\"model\":\"test-model\",\"messages\":[{\"role\":\"system\",\"content\":\"s\"}]}",
+    ] {
+        let error = parse_chat_request(body.as_bytes(), "test-model").expect_err("reject");
+        assert_eq!(error.status, 400, "{body}");
+        assert_eq!(error.param.as_deref(), Some("messages"), "{body}");
+    }
+    for (body, param) in [
+        (
+            "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"temperature\":1}",
+            "temperature",
+        ),
+        (
+            "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"n\":2}",
+            "n",
+        ),
+    ] {
+        let error = parse_chat_request(body.as_bytes(), "test-model").expect_err("reject");
+        assert_eq!(error.status, 400, "{body}");
+        assert_eq!(error.param.as_deref(), Some(param), "{body}");
+    }
+    let limit = "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_completion_tokens\":0}";
+    let error = parse_chat_request(limit.as_bytes(), "test-model").expect_err("limit");
+    assert_eq!(error.param.as_deref(), Some("max_completion_tokens"));
+    let trailing = b"GET /health HTTP/1.1 junk\r\n\r\n";
+    assert_eq!(
+        parse_request(trailing).err().map(|error| error.status),
+        Some(400)
+    );
+    let binary = env!("CARGO_BIN_EXE_breeze");
+    let bad = Command::new(binary)
+        .args(["serve", "model", "--uds", "/tmp/"])
+        .output()
+        .expect("run bad uds");
+    assert_eq!(bad.status.code(), Some(2));
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").expect("busy port");
+    let busy_address = busy.local_addr().expect("busy addr").to_string();
+    let bad_after_bind = Command::new(binary)
+        .args([
+            "serve",
+            "model",
+            "--listen",
+            &busy_address,
+            "--uds",
+            "/tmp/",
+        ])
+        .output()
+        .expect("run bad uds with busy port");
+    assert_eq!(bad_after_bind.status.code(), Some(2));
+    let existing = std::env::temp_dir().join(format!("bz-serve-existing-{}", std::process::id()));
+    fs::write(&existing, b"x").expect("existing file");
+    let occupied = Command::new(binary)
+        .args([
+            "serve",
+            "model",
+            "--uds",
+            existing.to_string_lossy().as_ref(),
+        ])
+        .output()
+        .expect("run occupied uds");
+    assert_eq!(occupied.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&occupied.stderr).contains("socket path exists"));
+    assert_eq!(fs::read(&existing).expect("existing kept"), b"x");
+    let _ = fs::remove_file(&existing);
+    let overlong = std::env::temp_dir().join("x".repeat(200));
+    let result = start(
+        Box::new(MockBackend::new("ok")),
+        ServerConfig::uds(overlong),
+    );
+    assert!(matches!(result, Err(ServeError::InvalidConfiguration(_))));
+    let long_parent = std::path::Path::new("/tmp").join("p".repeat(96)).join("s");
+    let parent_error = start(
+        Box::new(MockBackend::new("ok")),
+        ServerConfig::uds(long_parent),
+    );
+    match parent_error {
+        Err(ServeError::InvalidConfiguration(message)) => {
+            assert!(
+                message.contains("parent directory is too long"),
+                "{message}"
+            );
+        }
+        _ => panic!("expected parent directory error"),
+    }
+    for bad in ["/tmp/", "/tmp/x/", "/tmp/x/.", "/tmp/x/.."] {
+        let error = start(
+            Box::new(MockBackend::new("ok")),
+            ServerConfig::uds(PathBuf::from(bad)),
+        );
+        assert!(
+            matches!(error, Err(ServeError::InvalidConfiguration(_))),
+            "{bad}"
+        );
+    }
+    let default_call = parse_chat_request(
+        br#"{"model":"test-model","messages":[{"role":"user","content":"x"}]}"#,
+        "test-model",
+    )
+    .expect("default");
+    assert_eq!(default_call.token_limit_field, "max_tokens");
+    let completion_call = parse_chat_request(
+        br#"{"model":"test-model","messages":[{"role":"user","content":"x"}],"max_completion_tokens":4}"#,
+        "test-model",
+    )
+    .expect("completion");
+    assert_eq!(completion_call.token_limit_field, "max_completion_tokens");
+    let direct = parse_chat_request(
+        br#"{"model":"test-model","messages":[{"role":"user","content":"x"}],"max_tokens":4}"#,
+        "test-model",
+    )
+    .expect("direct");
+    assert_eq!(direct.token_limit_field, "max_tokens");
+    let both = parse_chat_request(
+        br#"{"model":"test-model","messages":[{"role":"user","content":"x"}],"max_tokens":4,"max_completion_tokens":4}"#,
+        "test-model",
+    );
+    assert!(both.is_err());
+    let dir = std::env::temp_dir().join(format!("bz-model-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("model dir");
+    let link = std::env::temp_dir().join(format!("bz-model-link-{}", std::process::id()));
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&dir, &link).expect("model link");
+    assert_eq!(
+        breeze_cli::serve::model_id_for_path(&link),
+        link.file_name().expect("link name").to_string_lossy()
+    );
+    assert_eq!(
+        breeze_cli::serve::model_id_for_path(std::path::Path::new(".")),
+        fs::canonicalize(".")
+            .expect("cwd")
+            .file_name()
+            .expect("cwd name")
+            .to_string_lossy()
+    );
+    let _ = std::fs::remove_file(&link);
+    let _ = fs::remove_dir(&dir);
+    let idle = breeze_cli::run::parse_run_arguments(&[String::from("--idle-evict")]);
+    assert!(matches!(idle, breeze_cli::run::RunParse::Error(_)));
+}

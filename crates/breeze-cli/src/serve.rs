@@ -1,0 +1,957 @@
+//! Local HTTP/Unix-socket serving behind the `serve` feature.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::api::{
+    ApiError, ChatRequest, ChatResponse, MAX_QUEUE, Request, ResponseToolCall, Usage,
+    parse_chat_request, parse_request, response_error, response_ok, response_stream_headers,
+};
+use crate::backend::LoadedModel;
+use crate::generate::{FinishReason, GenerateError, Worker};
+use crate::sse::{render_content_chunk, render_tool_chunk};
+use crate::tokenizer::{Message, encode_chat, stop_token_ids};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ServeError {
+    InvalidConfiguration(String),
+    Io(String),
+    SocketExists(String),
+}
+
+impl std::fmt::Display for ServeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidConfiguration(detail) => {
+                write!(formatter, "invalid server config: {detail}")
+            }
+            Self::Io(detail) => write!(formatter, "server IO failed: {detail}"),
+            Self::SocketExists(detail) => write!(formatter, "socket path exists: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for ServeError {}
+
+pub enum OutputEvent {
+    Content(String),
+    ToolCall(ResponseToolCall),
+}
+
+pub struct Completion {
+    pub usage: Usage,
+    pub finish_reason: String,
+}
+
+pub trait ChatBackend: Send {
+    fn model_id(&self) -> String;
+    fn generate(
+        &mut self,
+        request: &ChatRequest,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(OutputEvent) -> bool,
+    ) -> Result<Completion, ApiError>;
+}
+
+/// Single-worker serving host with bounded queue admission.
+pub struct ServeWorker {
+    backend: Mutex<Box<dyn ChatBackend>>,
+    model_id: String,
+    active: AtomicUsize,
+    next_id: AtomicU64,
+    max_queue: usize,
+    shutdown: AtomicBool,
+}
+
+impl ServeWorker {
+    pub fn with_queue(backend: Box<dyn ChatBackend>, max_queue: usize) -> Self {
+        let model_id = backend.model_id();
+        Self {
+            backend: Mutex::new(backend),
+            model_id,
+            active: AtomicUsize::new(0),
+            next_id: AtomicU64::new(1),
+            max_queue,
+            shutdown: AtomicBool::new(false),
+        }
+    }
+
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    pub fn model_id(&self) -> &str {
+        self.model_id.as_str()
+    }
+
+    pub fn healthy(&self) -> bool {
+        !self.backend.is_poisoned()
+    }
+
+    pub fn next_id(&self) -> String {
+        let value = self.next_id.fetch_add(1, Ordering::SeqCst);
+        format!("chatcmpl-{value}")
+    }
+
+    pub fn admit(&self) -> Result<Permit<'_>, ApiError> {
+        let mut current = self.active.load(Ordering::SeqCst);
+        loop {
+            if current > self.max_queue {
+                return Err(ApiError::new(429, "rate_limit_exceeded", "queue is full"));
+            }
+            match self.active.compare_exchange(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+        if self.shutdown.load(Ordering::SeqCst) {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            return Err(ApiError::new(
+                503,
+                "service_unavailable",
+                "server is shutting down",
+            ));
+        }
+        Ok(Permit { worker: self })
+    }
+
+    pub fn run(
+        &self,
+        request: &ChatRequest,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(OutputEvent) -> bool,
+    ) -> Result<Completion, ApiError> {
+        self.admit()?.run(request, cancel, emit)
+    }
+}
+
+pub struct Permit<'a> {
+    worker: &'a ServeWorker,
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.worker.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Permit<'_> {
+    pub fn run(
+        &self,
+        request: &ChatRequest,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(OutputEvent) -> bool,
+    ) -> Result<Completion, ApiError> {
+        let mut backend = self
+            .worker
+            .backend
+            .lock()
+            .map_err(|_| ApiError::new(500, "internal_error", "worker lock poisoned"))?;
+        backend.generate(request, cancel, emit)
+    }
+}
+
+pub struct ServerConfig {
+    pub bind: Option<SocketAddr>,
+    pub uds: Option<PathBuf>,
+    pub max_queue: usize,
+}
+
+impl ServerConfig {
+    pub fn tcp(address: SocketAddr) -> Self {
+        Self {
+            bind: Some(address),
+            uds: None,
+            max_queue: MAX_QUEUE,
+        }
+    }
+
+    pub fn uds(path: PathBuf) -> Self {
+        Self {
+            bind: None,
+            uds: Some(path),
+            max_queue: MAX_QUEUE,
+        }
+    }
+
+    pub fn both(address: SocketAddr, path: PathBuf) -> Self {
+        Self {
+            bind: Some(address),
+            uds: Some(path),
+            max_queue: MAX_QUEUE,
+        }
+    }
+}
+
+pub struct RunningServer {
+    tcp_addr: Option<SocketAddr>,
+    uds_path: Option<PathBuf>,
+    uds_identity: Option<(u64, u64)>,
+    handles: Vec<thread::JoinHandle<()>>,
+    worker: &'static ServeWorker,
+}
+
+impl RunningServer {
+    pub fn tcp_addr(&self) -> Option<SocketAddr> {
+        self.tcp_addr
+    }
+
+    pub fn uds_path(&self) -> Option<&Path> {
+        self.uds_path.as_deref()
+    }
+
+    pub fn worker(&self) -> &'static ServeWorker {
+        self.worker
+    }
+
+    pub fn shutdown(mut self) {
+        self.worker.shutdown.store(true, Ordering::SeqCst);
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+        while self.worker.active() > 0 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if let (Some(path), Some((dev, ino))) = (&self.uds_path, self.uds_identity)
+            && let Ok(metadata) = fs::symlink_metadata(path)
+            && metadata.dev() == dev
+            && metadata.ino() == ino
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn read_request(stream: &mut dyn Read) -> Result<Request, ApiError> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let read = match stream.read(&mut chunk) {
+            Ok(read) => read,
+            Err(_) => {
+                return Err(ApiError::new(400, "invalid_request_error", "read failed"));
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        match parse_request(&buffer) {
+            Ok((request, _)) => return Ok(request),
+            Err(error) => {
+                if error.code != "incomplete_request" {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    if buffer.is_empty() {
+        return Err(ApiError::new(400, "invalid_request_error", "empty request"));
+    }
+    Err(ApiError::new(
+        400,
+        "incomplete_request",
+        "incomplete request",
+    ))
+}
+
+fn host_is_loopback(value: &str) -> bool {
+    let host = if let Some(rest) = value.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((host, _)) => host,
+            None => return false,
+        }
+    } else if let Some((host, port)) = value.rsplit_once(':') {
+        if port.bytes().all(|byte| byte.is_ascii_digit()) {
+            host
+        } else {
+            value
+        }
+    } else {
+        value
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|address| address.is_loopback())
+        .unwrap_or(false)
+}
+
+fn ensure_stream_headers(stream: &mut dyn Write, headers_sent: &mut bool) -> bool {
+    if *headers_sent {
+        return true;
+    }
+    if stream.write_all(&response_stream_headers()).is_err() {
+        return false;
+    }
+    *headers_sent = true;
+    true
+}
+
+fn handle_connection(mut stream: Box<dyn ReadWrite>, worker: &ServeWorker, tcp: bool) {
+    let request = match read_request(&mut stream) {
+        Ok(request) => request,
+        Err(error) => {
+            let _ = stream.write_all(&response_error(&error));
+            let _ = stream.flush();
+            return;
+        }
+    };
+    for (name, value) in &request.headers {
+        if name == "origin" {
+            let error = ApiError::new(
+                400,
+                "invalid_request_error",
+                "cross-origin requests are not allowed",
+            );
+            let _ = stream.write_all(&response_error(&error));
+            let _ = stream.flush();
+            return;
+        }
+        if tcp && name == "host" && !host_is_loopback(value) {
+            let error = ApiError::new(400, "invalid_request_error", "Host must be loopback");
+            let _ = stream.write_all(&response_error(&error));
+            let _ = stream.flush();
+            return;
+        }
+    }
+    if request.method == "POST"
+        && request.path == "/v1/chat/completions"
+        && !request.headers.iter().any(|(name, value)| {
+            name == "content-type"
+                && value
+                    .split(';')
+                    .next()
+                    .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+        })
+    {
+        let error = ApiError::new(
+            400,
+            "invalid_request_error",
+            "Content-Type must be application/json",
+        );
+        let _ = stream.write_all(&response_error(&error));
+        let _ = stream.flush();
+        return;
+    }
+    if request.method == "GET" && request.path == "/health" {
+        if worker.shutdown.load(Ordering::SeqCst) || !worker.healthy() {
+            let error = ApiError::new(503, "service_unavailable", "server is unhealthy");
+            let _ = stream.write_all(&response_error(&error));
+            let _ = stream.flush();
+            return;
+        }
+        let _ = stream.write_all(&response_ok("{\"status\":\"ok\"}", "application/json"));
+        let _ = stream.flush();
+        return;
+    }
+    if request.method == "GET" && request.path == "/v1/models" {
+        let mut body = String::from("{\"object\":\"list\",\"data\":[{\"id\":");
+        crate::api::push_json_string(worker.model_id(), &mut body);
+        body.push_str(",\"object\":\"model\"}]}");
+        let _ = stream.write_all(&response_ok(&body, "application/json"));
+        let _ = stream.flush();
+        return;
+    }
+    if request.method != "POST" || request.path != "/v1/chat/completions" {
+        let error = ApiError::new(404, "not_found", "route not found");
+        let _ = stream.write_all(&response_error(&error));
+        let _ = stream.flush();
+        return;
+    }
+    let chat = match parse_chat_request(&request.body, worker.model_id()) {
+        Ok(chat) => chat,
+        Err(error) => {
+            let _ = stream.write_all(&response_error(&error));
+            let _ = stream.flush();
+            return;
+        }
+    };
+    let id = worker.next_id();
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let cancel = AtomicBool::new(false);
+    if chat.stream {
+        let permit = match worker.admit() {
+            Ok(permit) => permit,
+            Err(error) => {
+                let _ = stream.write_all(&response_error(&error));
+                let _ = stream.flush();
+                return;
+            }
+        };
+        let mut headers_sent = false;
+        let mut first = true;
+        let mut tool_index = 0_usize;
+        let result = permit.run(&chat, &cancel, &mut |event| match event {
+            OutputEvent::Content(text) => {
+                if !ensure_stream_headers(&mut stream, &mut headers_sent) {
+                    cancel.store(true, Ordering::SeqCst);
+                    return false;
+                }
+                let frame = render_content_chunk(
+                    &id,
+                    created,
+                    chat.model.as_str(),
+                    &text,
+                    first,
+                    None,
+                    None,
+                );
+                first = false;
+                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                    cancel.store(true, Ordering::SeqCst);
+                    return false;
+                }
+                true
+            }
+            OutputEvent::ToolCall(tool) => {
+                if !ensure_stream_headers(&mut stream, &mut headers_sent) {
+                    cancel.store(true, Ordering::SeqCst);
+                    return false;
+                }
+                let frame =
+                    render_tool_chunk(&id, created, chat.model.as_str(), tool_index, &tool, first);
+                first = false;
+                tool_index += 1;
+                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                    cancel.store(true, Ordering::SeqCst);
+                    return false;
+                }
+                true
+            }
+        });
+        match result {
+            Ok(completion) => {
+                if !ensure_stream_headers(&mut stream, &mut headers_sent) {
+                    return;
+                }
+                let finish = render_content_chunk(
+                    &id,
+                    created,
+                    chat.model.as_str(),
+                    "",
+                    first,
+                    Some(&completion.finish_reason),
+                    Some(&completion.usage),
+                );
+                if stream.write_all(finish.as_bytes()).is_ok() {
+                    let _ = stream.write_all(b"data: [DONE]\n\n");
+                }
+                let _ = stream.flush();
+            }
+            Err(error) => {
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                if headers_sent {
+                    let mut frame = String::from("data: ");
+                    frame.push_str(&error.render());
+                    frame.push_str("\n\n");
+                    let _ = stream.write_all(frame.as_bytes());
+                    let _ = stream.flush();
+                } else {
+                    let _ = stream.write_all(&response_error(&error));
+                    let _ = stream.flush();
+                }
+            }
+        }
+    } else {
+        let permit = match worker.admit() {
+            Ok(permit) => permit,
+            Err(error) => {
+                let _ = stream.write_all(&response_error(&error));
+                let _ = stream.flush();
+                return;
+            }
+        };
+        let mut content = String::new();
+        let mut tool_calls = Vec::new();
+        let result = permit.run(&chat, &cancel, &mut |event| match event {
+            OutputEvent::Content(text) => {
+                content.push_str(&text);
+                true
+            }
+            OutputEvent::ToolCall(tool) => {
+                tool_calls.push(tool);
+                true
+            }
+        });
+        match result {
+            Ok(completion) => {
+                let response = ChatResponse {
+                    id,
+                    created,
+                    model: chat.model,
+                    content,
+                    tool_calls,
+                    finish_reason: completion.finish_reason,
+                    usage: completion.usage,
+                };
+                let _ = stream.write_all(&response_ok(&response.render(), "application/json"));
+                let _ = stream.flush();
+            }
+            Err(error) => {
+                let _ = stream.write_all(&response_error(&error));
+                let _ = stream.flush();
+            }
+        }
+    }
+}
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
+fn handle_tcp(stream: TcpStream, worker: &'static ServeWorker) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let boxed: Box<dyn ReadWrite> = Box::new(stream);
+    handle_connection(boxed, worker, true);
+}
+
+fn handle_uds(stream: UnixStream, worker: &'static ServeWorker) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let boxed: Box<dyn ReadWrite> = Box::new(stream);
+    handle_connection(boxed, worker, false);
+}
+
+pub fn model_id_for_path(path: &Path) -> String {
+    if let Some(name) = path.file_name() {
+        return name.to_string_lossy().into_owned();
+    }
+    fs::canonicalize(path)
+        .ok()
+        .and_then(|canonical| {
+            canonical
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+fn next_temp_dir(parent: &Path) -> PathBuf {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
+    parent.join(format!(
+        ".bz-{}-{}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::SeqCst)
+    ))
+}
+
+fn check_socket_path(path: &Path) -> Result<(), ServeError> {
+    let text = path.to_string_lossy();
+    let last = text.rsplit('/').next().unwrap_or("");
+    if last.is_empty() || last == "." || last == ".." {
+        return Err(ServeError::InvalidConfiguration(String::from(
+            "socket path must name a file",
+        )));
+    }
+    std::os::unix::net::SocketAddr::from_pathname(path)
+        .map(|_| ())
+        .map_err(|error| {
+            ServeError::InvalidConfiguration(format!(
+                "invalid socket path {}: {error}",
+                path.display()
+            ))
+        })
+}
+
+fn socket_parent(path: &Path) -> PathBuf {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn socket_temp_length(path: &Path) -> Result<(), ServeError> {
+    check_socket_path(path)?;
+    let temp_dir = next_temp_dir(&socket_parent(path));
+    if check_socket_path(&temp_dir.join("s")).is_err() {
+        return Err(ServeError::InvalidConfiguration(format!(
+            "socket parent directory is too long for a private temporary socket (target {})",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn clear_stale_uds(path: &Path) -> Result<(), ServeError> {
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        let stale = metadata.file_type().is_socket()
+            && matches!(
+                UnixStream::connect(path),
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused
+            );
+        if stale
+            && let Ok(current) = fs::symlink_metadata(path)
+            && current.dev() == metadata.dev()
+            && current.ino() == metadata.ino()
+        {
+            fs::remove_file(path).map_err(|error| ServeError::Io(error.to_string()))?;
+            return Ok(());
+        }
+        return Err(ServeError::SocketExists(path.display().to_string()));
+    }
+    Ok(())
+}
+
+pub fn start(
+    backend: Box<dyn ChatBackend>,
+    config: ServerConfig,
+) -> Result<RunningServer, ServeError> {
+    if config.bind.is_none() && config.uds.is_none() {
+        return Err(ServeError::InvalidConfiguration(String::from(
+            "no listener configured",
+        )));
+    }
+    if let Some(address) = config.bind
+        && !address.ip().is_loopback()
+    {
+        return Err(ServeError::InvalidConfiguration(String::from(
+            "TCP listener must be loopback",
+        )));
+    }
+    if let Some(path) = &config.uds {
+        socket_temp_length(path)?;
+        clear_stale_uds(path)?;
+    }
+    let tcp_listener = match config.bind {
+        Some(address) => {
+            let listener =
+                TcpListener::bind(address).map_err(|error| ServeError::Io(error.to_string()))?;
+            let bound = listener
+                .local_addr()
+                .map_err(|error| ServeError::Io(error.to_string()))?;
+            listener
+                .set_nonblocking(true)
+                .map_err(|error| ServeError::Io(error.to_string()))?;
+            Some((listener, bound))
+        }
+        None => None,
+    };
+    let (uds_listener, uds_identity, uds_path) = match config.uds {
+        Some(path) => {
+            let temp_dir = next_temp_dir(&socket_parent(&path));
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+                .create(&temp_dir)
+                .map_err(|error| ServeError::Io(error.to_string()))?;
+            let temp_socket = temp_dir.join("s");
+            let setup = (|| -> Result<(UnixListener, (u64, u64)), ServeError> {
+                let listener = UnixListener::bind(&temp_socket)
+                    .map_err(|error| ServeError::Io(error.to_string()))?;
+                fs::set_permissions(&temp_socket, fs::Permissions::from_mode(0o600))
+                    .map_err(|error| ServeError::Io(error.to_string()))?;
+                listener
+                    .set_nonblocking(true)
+                    .map_err(|error| ServeError::Io(error.to_string()))?;
+                let metadata = fs::symlink_metadata(&temp_socket)
+                    .map_err(|error| ServeError::Io(error.to_string()))?;
+                fs::hard_link(&temp_socket, &path).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        ServeError::SocketExists(path.display().to_string())
+                    } else {
+                        ServeError::Io(error.to_string())
+                    }
+                })?;
+                Ok((listener, (metadata.dev(), metadata.ino())))
+            })();
+            let _ = fs::remove_file(&temp_socket);
+            let _ = fs::remove_dir(&temp_dir);
+            let (listener, identity) = setup?;
+            (Some(listener), Some(identity), Some(path))
+        }
+        None => (None, None, None),
+    };
+    let worker: &'static ServeWorker =
+        Box::leak(Box::new(ServeWorker::with_queue(backend, config.max_queue)));
+    let mut handles = Vec::new();
+    let tcp_addr = tcp_listener.as_ref().map(|(_, bound)| *bound);
+    if let Some((listener, _)) = tcp_listener {
+        handles.push(thread::spawn(move || {
+            while !worker.shutdown.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if worker.shutdown.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let _ = thread::Builder::new().spawn(move || handle_tcp(stream, worker));
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        }));
+    }
+    if let Some(listener) = uds_listener {
+        handles.push(thread::spawn(move || {
+            while !worker.shutdown.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if worker.shutdown.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let _ = thread::Builder::new().spawn(move || handle_uds(stream, worker));
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        }));
+    }
+    Ok(RunningServer {
+        tcp_addr,
+        uds_path,
+        uds_identity,
+        handles,
+        worker,
+    })
+}
+
+pub struct WorkerBackend {
+    worker: Worker<LoadedModel>,
+    model_id: String,
+}
+
+impl WorkerBackend {
+    pub fn new(worker: Worker<LoadedModel>, model_id: String) -> Self {
+        Self { worker, model_id }
+    }
+}
+
+impl ChatBackend for WorkerBackend {
+    fn model_id(&self) -> String {
+        String::from(self.model_id.as_str())
+    }
+
+    fn generate(
+        &mut self,
+        request: &ChatRequest,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(OutputEvent) -> bool,
+    ) -> Result<Completion, ApiError> {
+        let mut messages = Vec::with_capacity(request.messages.len());
+        for (role, content) in &request.messages {
+            messages.push(match role.as_str() {
+                "system" => Message::system(content.as_str()),
+                "developer" => Message::developer(content.as_str()),
+                "user" => Message::user(content.as_str()),
+                "assistant" => Message::assistant(content.as_str()),
+                _ => return Err(ApiError::new(400, "invalid_request_error", "invalid role")),
+            });
+        }
+        let encoded = encode_chat(&messages, &[])
+            .map_err(|error| ApiError::new(400, "invalid_request_error", error.to_string()))?;
+        let mut prompt = Vec::with_capacity(encoded.len());
+        for token in &encoded {
+            prompt.push(token.value());
+        }
+        let stops: Vec<u32> = stop_token_ids().iter().map(|token| token.value()).collect();
+        let generated = self
+            .worker
+            .run(&prompt, request.max_tokens, &stops, cancel)
+            .map_err(|error| match error {
+                GenerateError::Cancelled => ApiError::new(499, "cancelled", "generation cancelled"),
+                GenerateError::ContextOverflow => ApiError::new(
+                    400,
+                    "context_length_exceeded",
+                    "request exceeds model context",
+                )
+                .with_param(request.token_limit_field),
+                other => ApiError::new(500, "internal_error", other.to_string()),
+            })?;
+        let finish_reason = match generated.finish_reason {
+            FinishReason::Stop => String::from("stop"),
+            FinishReason::Length => String::from("length"),
+        };
+        let text = crate::run::decode_visible(&generated.tokens, generated.finish_reason)
+            .map_err(|error| ApiError::new(500, "internal_error", error.to_string()))?;
+        if !emit(OutputEvent::Content(text)) {
+            return Err(ApiError::new(499, "cancelled", "sink closed"));
+        }
+        let prompt_tokens = prompt.len();
+        let completion_tokens = generated.completion_tokens;
+        Ok(Completion {
+            usage: Usage {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens: prompt_tokens + completion_tokens,
+            },
+            finish_reason,
+        })
+    }
+}
+
+pub fn run_cli(args: &[String]) -> i32 {
+    let mut filtered = Vec::new();
+    let mut uds: Option<PathBuf> = None;
+    let mut bind: Option<SocketAddr> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--uds" => {
+                if uds.is_some() {
+                    eprintln!("--uds may only be specified once");
+                    return 2;
+                }
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("--uds requires a path");
+                    return 2;
+                };
+                if value.is_empty() {
+                    eprintln!("--uds requires a non-empty path");
+                    return 2;
+                }
+                uds = Some(PathBuf::from(value));
+            }
+            "--listen" => {
+                if bind.is_some() {
+                    eprintln!("--listen may only be specified once");
+                    return 2;
+                }
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("--listen requires an address");
+                    return 2;
+                };
+                match value.parse::<SocketAddr>() {
+                    Ok(address) if address.ip().is_loopback() => bind = Some(address),
+                    Ok(_) => {
+                        eprintln!("--listen address must be loopback");
+                        return 2;
+                    }
+                    Err(_) => {
+                        eprintln!("invalid listen address: {value}");
+                        return 2;
+                    }
+                }
+            }
+            other => filtered.push(String::from(other)),
+        }
+        index += 1;
+    }
+    if uds.is_none() && bind.is_none() {
+        bind = Some(SocketAddr::from(([127, 0, 0, 1], 8080)));
+    }
+    if filtered
+        .iter()
+        .any(|argument| argument == "-p" || argument == "--prompt")
+    {
+        eprintln!("--prompt is not supported by serve");
+        return 2;
+    }
+    if filtered
+        .iter()
+        .any(|argument| argument == "--max-tokens" || argument.starts_with("--max-tokens="))
+    {
+        eprintln!("--max-tokens is not supported as a serve default; set it per request");
+        return 2;
+    }
+    let parsed = crate::run::parse_run_arguments(&filtered);
+    let arguments = match parsed {
+        crate::run::RunParse::Help => {
+            println!("Usage: breeze serve MODEL [--listen ADDR] [--uds PATH] [run options]");
+            println!(
+                "Unavailable in this build: --idle-evict, --offload-ple, --mtp-depth, --prefix-cache, --kv q8, tool serving, real-model streaming cancellation"
+            );
+            println!(
+                "Run options: --context N, --kv bf16, --profile NAME, --cap SIZE, --max-mem SIZE, --measured-empty-process-peak SIZE, --allow-lossy"
+            );
+            return 0;
+        }
+        crate::run::RunParse::Error(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+        crate::run::RunParse::Run(arguments) => arguments,
+    };
+    if let Some(path) = &uds
+        && let Err(error) = socket_temp_length(path)
+    {
+        eprintln!("{error}");
+        return 2;
+    }
+    if let Some(address) = bind
+        && let Err(error) = TcpListener::bind(address)
+    {
+        eprintln!("cannot bind {address}: {error}");
+        return 1;
+    }
+    if let Some(path) = &uds {
+        if let Err(error) = clear_stale_uds(path) {
+            eprintln!("{error}");
+            return 1;
+        }
+        let parent = socket_parent(path);
+        let probe = next_temp_dir(&parent);
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&probe) {
+            Ok(()) => {
+                let _ = fs::remove_dir(&probe);
+            }
+            Err(error) => {
+                eprintln!(
+                    "socket parent directory is not writable: {} ({error})",
+                    parent.display()
+                );
+                return 1;
+            }
+        }
+    }
+    let loaded = match crate::backend::load_source_with_budget(
+        &arguments.model,
+        arguments.context,
+        arguments.allow_lossy,
+        &arguments.budget,
+    ) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
+    let model_id = model_id_for_path(&arguments.model);
+    let backend = WorkerBackend::new(Worker::new(loaded), model_id);
+    let config = ServerConfig {
+        bind,
+        uds,
+        max_queue: MAX_QUEUE,
+    };
+    match start(Box::new(backend), config) {
+        Ok(server) => {
+            if let Some(address) = server.tcp_addr() {
+                println!("listening on http://{address}");
+            }
+            if let Some(path) = server.uds_path() {
+                println!("listening on unix://{}", path.display());
+            }
+            loop {
+                thread::park();
+            }
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    }
+}
