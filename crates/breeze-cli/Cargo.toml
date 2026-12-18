@@ -10,6 +10,10 @@ publish.workspace = true
 name = "breeze"
 path = "src/main.rs"
 
+[features]
+default = []
+structured = []
+
 [dependencies]
 breeze-core = { workspace = true }
 breeze-metal = { workspace = true }

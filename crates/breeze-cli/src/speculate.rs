@@ -9,6 +9,10 @@ use std::fs;
 use breeze_models::qwen4::mtp::{MtpConfig, MtpDepth, MtpError};
 
 use crate::json::OrderedJson;
+#[cfg(feature = "structured")]
+use breeze_models::qwen4::mtp::{Candidate, SpeculativeState, VerifiedBatch};
+#[cfg(feature = "structured")]
+use breeze_models::{Model, ModelError};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SpeculateError {
@@ -114,6 +118,48 @@ pub fn resolve_depth(depth: u8, fixture: &DraftFixture) -> Result<MtpDepth, Spec
         }
         other => SpeculateError::Config(other),
     })
+}
+
+/// Verify one candidate with the current grammar mask and commit the chosen
+/// target ID into the grammar.
+#[cfg(feature = "structured")]
+pub fn verify_constrained_candidate<M: Model>(
+    spec: &mut SpeculativeState<M>,
+    constraint: &mut crate::grammar::Constraint,
+    candidate: u32,
+    mask: &crate::grammar::TokenMask,
+) -> Result<VerifiedBatch, ModelError> {
+    if mask.is_empty() {
+        return Err(ModelError::InvalidState);
+    }
+    let batch = spec.verify_masked(&Candidate::new(candidate), |id| mask.allows(id))?;
+    apply_verified_tokens(constraint, batch.ids()).map_err(|_| ModelError::InvalidState)?;
+    Ok(batch)
+}
+
+/// Consume a grammar-forced token in target state and then in the grammar.
+#[cfg(feature = "structured")]
+pub fn consume_forced_token<M: Model>(
+    spec: &mut SpeculativeState<M>,
+    constraint: &mut crate::grammar::Constraint,
+    token: u32,
+) -> Result<(), ModelError> {
+    spec.consume_committed_token(token)?;
+    constraint
+        .commit(token)
+        .map_err(|_| ModelError::InvalidState)
+}
+
+/// Commit verified target IDs into a grammar constraint in order.
+#[cfg(feature = "structured")]
+pub fn apply_verified_tokens(
+    constraint: &mut crate::grammar::Constraint,
+    ids: &[u32],
+) -> Result<(), crate::grammar::ConstraintError> {
+    for id in ids {
+        constraint.commit(*id)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
