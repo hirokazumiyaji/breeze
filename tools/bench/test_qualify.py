@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from qualify import (
-    MACHINES, METRICS, config_digest, qualify,
+    MACHINES, METRICS, REQUIRED_METRICS, config_digest, qualify,
 )
 
 
@@ -51,7 +51,7 @@ def complete(config=None):
     config = config or make_config()
     rows = []
     for machine in MACHINES:
-        for metric in METRICS:
+        for metric in REQUIRED_METRICS:
             rows.append(row(machine, metric, "pass", config))
     return {"machines": list(MACHINES), "rows": rows}
 
@@ -63,6 +63,10 @@ class QualifyTests(unittest.TestCase):
             "quality", "latency", "throughput", "energy", "memory",
             "coexistence", "agent", "controlled_ollama", "controlled_llama_cpp",
         })
+        self.assertEqual(set(REQUIRED_METRICS), {
+            "quality", "latency", "throughput", "memory",
+            "coexistence", "agent", "controlled_ollama", "controlled_llama_cpp",
+        })
 
     def test_complete_simultaneous_win_passes_with_matrix_and_json(self):
         result = qualify(complete())
@@ -72,7 +76,7 @@ class QualifyTests(unittest.TestCase):
         self.assertIn("Limitations", result.matrix)
         self.assertIn("none beyond protocol scope", result.matrix)
         self.assertIn("run-quality", result.matrix)
-        self.assertEqual(len(result.rows), len(MACHINES) * len(METRICS))
+        self.assertEqual(len(result.rows), len(MACHINES) * len(REQUIRED_METRICS))
         self.assertFalse(result.promoted_default)
         self.assertFalse(result.speedup_claimed)
         payload = json.loads(result.to_json())
@@ -118,7 +122,7 @@ class QualifyTests(unittest.TestCase):
         self.assertFalse(result.passed)
         self.assertEqual(result.status, "blocked")
         self.assertIn("Overall verdict: blocked", result.matrix)
-        self.assertEqual(len(result.rows), len(MACHINES) * len(METRICS))
+        self.assertEqual(len(result.rows), len(MACHINES) * len(REQUIRED_METRICS))
         self.assertTrue(any("missing row" in row["first_failure"] for row in result.rows))
         cell = next(row for row in result.rows if row["machine"] == removed["machine"]
                     and row["metric"] == removed["metric"])
@@ -154,7 +158,7 @@ class QualifyTests(unittest.TestCase):
 
     def test_mixed_configurations_invalidate_evidence(self):
         rows = complete()["rows"]
-        target = next(item for item in rows if item["machine"] == "m2-pro" and item["metric"] == "energy")
+        target = next(item for item in rows if item["machine"] == "m2-pro" and item["metric"] == "memory")
         weights, manifest, settings, config_id = make_config(weights="weights-b", settings={"profile": "eco"})
         target.update({
             "weights_hash": weights, "manifest_hash": manifest,
@@ -228,7 +232,7 @@ class QualifyTests(unittest.TestCase):
         self.assertEqual(result.status, "fail")
         self.assertTrue(any("duplicate rows" in item for item in result.needed_rerun))
         self.assertTrue(any("duplicate" in row["first_failure"] for row in result.rows))
-        self.assertEqual(len(result.rows), len(MACHINES) * len(METRICS) + 1)
+        self.assertEqual(len(result.rows), len(MACHINES) * len(REQUIRED_METRICS) + 1)
 
     def test_extra_or_duplicate_declared_machines_block(self):
         data = complete()
@@ -283,7 +287,7 @@ class MoreQualifyTests(unittest.TestCase):
             (weights, digest("manifest-2"), settings),
         ):
             rows = complete()["rows"]
-            target = next(item for item in rows if item["machine"] == "m2-pro" and item["metric"] == "energy")
+            target = next(item for item in rows if item["machine"] == "m2-pro" and item["metric"] == "memory")
             new_config = config_digest(*change)
             target.update({
                 "weights_hash": change[0], "manifest_hash": change[1], "settings": change[2],
@@ -316,8 +320,8 @@ class MoreQualifyTests(unittest.TestCase):
         self.assertEqual(missing.returncode, 2)
         missing_payload = json.loads(missing.stdout)
         self.assertFalse(missing_payload["passed"])
-        self.assertEqual(len(missing_payload["rows"]), 18)
-        self.assertEqual(len(missing_payload["needed_rerun"]), 18)
+        self.assertEqual(len(missing_payload["rows"]), 16)
+        self.assertEqual(len(missing_payload["needed_rerun"]), 16)
         self.assertTrue(all(row["status"] == "blocked" for row in missing_payload["rows"]))
         self.assertFalse(missing_payload["promoted_default"])
         self.assertFalse(missing_payload["speedup_claimed"])
@@ -330,8 +334,8 @@ class MoreQualifyTests(unittest.TestCase):
             self.assertEqual(bad.returncode, 2)
             bad_payload = json.loads(bad.stdout)
             self.assertFalse(bad_payload["passed"])
-            self.assertEqual(len(bad_payload["rows"]), 18)
-            self.assertEqual(len(bad_payload["needed_rerun"]), 18)
+            self.assertEqual(len(bad_payload["rows"]), 16)
+            self.assertEqual(len(bad_payload["needed_rerun"]), 16)
             self.assertTrue(all(row["status"] == "blocked" for row in bad_payload["rows"]))
             self.assertFalse(bad_payload["promoted_default"])
             self.assertFalse(bad_payload["speedup_claimed"])
@@ -364,7 +368,7 @@ class RoundThreeQualifyTests(unittest.TestCase):
         rows = complete()["rows"]
         rows[0]["artifact_hash"] = "sha256:" + hashlib.sha256(b"same").hexdigest()
         for item in rows[1:]:
-            if item["machine"] == "m3-max" and item["metric"] == "energy":
+            if item["machine"] == "m3-max" and item["metric"] == "memory":
                 item["artifact_hash"] = rows[0]["artifact_hash"]
         result = qualify({"rows": rows})
         self.assertEqual(result.status, "blocked")
@@ -377,7 +381,7 @@ class RoundThreeQualifyTests(unittest.TestCase):
         self.assertEqual(result.status, "blocked")
         malformed = next(row for row in result.rows if row["metric"].startswith("malformed-row"))
         self.assertEqual(malformed["status"], "blocked")
-        self.assertIn("row 18: provide typed evidence row", result.needed_rerun)
+        self.assertIn("row 16: provide typed evidence row", result.needed_rerun)
         unknown = next(row for row in result.rows if row["machine"] == "m4")
         self.assertEqual(unknown["status"], "blocked")
         rows = complete()["rows"]
@@ -468,10 +472,10 @@ class RoundFourQualifyTests(unittest.TestCase):
         rows[0]["status"] = "fail"
         rows[0]["first_failure"] = "quality regression 12%"
         rows[0]["rerun"] = "rerun quality"
-        energy = next(item for item in rows if item["machine"] == "m3-max" and item["metric"] == "energy")
+        memory_row = next(item for item in rows if item["machine"] == "m3-max" and item["metric"] == "memory")
         shared = "sha256:" + hashlib.sha256(b"shared-across-machines").hexdigest()
         rows[0]["artifact_hash"] = shared
-        energy["artifact_hash"] = shared
+        memory_row["artifact_hash"] = shared
         return rows
 
     def test_reused_hash_preserves_fail_and_nonstring_artifact(self):
@@ -497,8 +501,8 @@ class RoundFourQualifyTests(unittest.TestCase):
         rows[0]["artifact_hash"] = "sha256:" + hashlib.sha256(b"unique-fail").hexdigest()
         # break the other shared hash owner back to unique
         for item in rows:
-            if item["machine"] == "m3-max" and item["metric"] == "energy":
-                item["artifact_hash"] = "sha256:" + hashlib.sha256(b"unique-energy").hexdigest()
+            if item["machine"] == "m3-max" and item["metric"] == "memory":
+                item["artifact_hash"] = "sha256:" + hashlib.sha256(b"unique-memory").hexdigest()
         result = qualify({"machines": ["m2-pro"], "rows": rows})
         self.assertEqual(result.status, "fail")
         cell = next(row for row in result.rows if row["machine"] == "m2-pro" and row["metric"] == "quality")
@@ -588,7 +592,7 @@ class RoundFiveQualifyTests(unittest.TestCase):
 
     def test_mixed_failed_row_preserves_both_and_cli_overflow(self):
         rows = complete()["rows"]
-        target = next(item for item in rows if item["machine"] == "m2-pro" and item["metric"] == "energy")
+        target = next(item for item in rows if item["machine"] == "m2-pro" and item["metric"] == "memory")
         target["status"] = "fail"
         target["first_failure"] = "REAL FAIL"
         target["rerun"] = "replay meter trace 7 with 20 blocks"
@@ -599,7 +603,7 @@ class RoundFiveQualifyTests(unittest.TestCase):
             "artifact_hash": "sha256:" + hashlib.sha256(b"mixed-fail").hexdigest(),
         })
         result = qualify({"rows": rows})
-        cell = next(row for row in result.rows if row["machine"] == "m2-pro" and row["metric"] == "energy")
+        cell = next(row for row in result.rows if row["machine"] == "m2-pro" and row["metric"] == "memory")
         self.assertIn("REAL FAIL", cell["first_failure"])
         self.assertIn(config_id, cell["first_failure"])
         original_config = complete()["rows"][0]["configuration_id"]
@@ -609,7 +613,7 @@ class RoundFiveQualifyTests(unittest.TestCase):
         self.assertTrue(any("original command:" in item for item in result.needed_rerun))
         self.assertTrue(any("replay meter trace 7 with 20 blocks" in item for item in result.needed_rerun))
         mixed_rerun = next(row["rerun"] for row in result.rows
-                           if row["machine"] == "m2-pro" and row["metric"] == "energy")
+                           if row["machine"] == "m2-pro" and row["metric"] == "memory")
         self.assertNotIn(" on sha256:", mixed_rerun)
         self.assertIn(original_config, mixed_rerun)
         self.assertIn(config_id, mixed_rerun)
@@ -694,7 +698,7 @@ class RoundSixQualifyTests(unittest.TestCase):
 class RoundSevenQualifyTests(unittest.TestCase):
     def test_mixed_configuration_invalid_row_still_reports_mixed(self):
         rows = complete()["rows"]
-        target = next(item for item in rows if item["machine"] == "m2-pro" and item["metric"] == "energy")
+        target = next(item for item in rows if item["machine"] == "m2-pro" and item["metric"] == "memory")
         weights, manifest, settings, config_id = make_config(weights="weights-d", settings={"profile": "eco"})
         target.update({
             "weights_hash": weights, "manifest_hash": manifest, "settings": settings,
@@ -703,7 +707,7 @@ class RoundSevenQualifyTests(unittest.TestCase):
             "uncertainty": "",
         })
         result = qualify({"rows": rows})
-        cell = next(row for row in result.rows if row["machine"] == "m2-pro" and row["metric"] == "energy")
+        cell = next(row for row in result.rows if row["machine"] == "m2-pro" and row["metric"] == "memory")
         self.assertIn("configuration changed between measurements", cell["first_failure"])
         self.assertIn("choose one of", cell["rerun"])
 
@@ -819,9 +823,9 @@ class RoundEightQualifyTests(unittest.TestCase):
         rows = complete()["rows"]
         shared = "sha256:" + hashlib.sha256(b"reused-with-invalid").hexdigest()
         rows[0]["artifact_hash"] = shared
-        energy = next(item for item in rows if item["machine"] == "m3-max" and item["metric"] == "energy")
-        energy["artifact_hash"] = shared
-        energy["uncertainty"] = ""
+        memory_row = next(item for item in rows if item["machine"] == "m3-max" and item["metric"] == "memory")
+        memory_row["artifact_hash"] = shared
+        memory_row["uncertainty"] = ""
         result = qualify({"rows": rows})
         self.assertEqual(result.status, "blocked")
         self.assertTrue(any("artifact_hash reused" in row["first_failure"] for row in result.rows))
@@ -923,9 +927,9 @@ class RoundTenQualifyTests(unittest.TestCase):
         result = qualify({"rows": rows})
         self.assertFalse(result.passed)
         rows = complete()["rows"]
-        energy = next(item for item in rows if item["machine"] == "m2-pro" and item["metric"] == "energy")
+        target = next(item for item in rows if item["machine"] == "m2-pro" and item["metric"] == "memory")
         weights, manifest, settings, _ = make_config(weights="weights-null", settings={"profile": "eco"})
-        energy.update({
+        target.update({
             "configuration_id": None, "weights_hash": weights, "manifest_hash": manifest,
             "settings": settings, "artifact_hash": "sha256:" + hashlib.sha256(b"null-energy").hexdigest(),
         })
@@ -984,9 +988,9 @@ class RoundTenQualifyTests(unittest.TestCase):
 class RoundTwelveQualifyTests(unittest.TestCase):
     def test_missing_row_lists_mixed_candidate_configurations(self):
         rows = complete()["rows"]
-        energy = next(item for item in rows if item["machine"] == "m2-pro" and item["metric"] == "energy")
+        target = next(item for item in rows if item["machine"] == "m2-pro" and item["metric"] == "latency")
         weights, manifest, settings, config_id = make_config(weights="weights-e", settings={"profile": "eco"})
-        energy.update({
+        target.update({
             "weights_hash": weights, "manifest_hash": manifest, "settings": settings,
             "configuration_id": config_id,
             "artifact_hash": "sha256:" + hashlib.sha256(b"mixed-missing").hexdigest(),
@@ -1013,7 +1017,7 @@ class BlockedFirstFailureTests(unittest.TestCase):
         rows.append(None)
         result = qualify({"rows": rows})
         self.assertEqual(result.status, "blocked")
-        self.assertEqual(result.first_failures[0], "row 18: malformed row")
+        self.assertEqual(result.first_failures[0], "row 16: malformed row")
         rows = complete()["rows"]
         rows.append({**complete()["rows"][0], "machine": "m4", "metric": "quality"})
         result = qualify({"rows": rows})
@@ -1027,7 +1031,6 @@ class ProducerGuidanceTests(unittest.TestCase):
         "quality": ("tools/quality/run.py --manifest <ready-manifest.json> --reference <ref> --candidate <candidate>", "no reference/candidate evidence producer", "fixture manifest is blocked"),
         "latency": ("breeze serve buffers output", "--features serve", "incremental streaming", "tools/bench/client.py"),
         "throughput": ("tools/bench/client.py", "--features serve", "prefill/decode rates blocked", "end-to-end rate"),
-        "energy": ("v1 run records", "breeze bench --json", "serve-based records blocked", "compare.py", "events.summarize_block", "events.load_power_csv"),
         "memory": ("no serve peak/footprint/swap/page-fault producer", "coexist.process_tree_rss"),
         "coexistence": ("BREEZE_IDLE_RECLAIM", "full 1800 s", "build-alone control missing", "no per-build duration capture", "median build time cannot be evaluated", "tools/bench/coexist.py --scenario <scenario> --command <command> --duration-seconds 1800"),
         "agent": ("tools/agent/replay.py --transcript <fixture> --endpoint <url>", "cannot drive a real multi-turn tool-calling agent"),
@@ -1061,6 +1064,33 @@ class ProducerGuidanceTests(unittest.TestCase):
                     self.assertTrue(all(fragment in item for item in matching), (metric, fragment))
         finally:
             Path(path).unlink(missing_ok=True)
+
+
+
+class EnergyDiagnosticTests(unittest.TestCase):
+    def test_missing_energy_rows_do_not_block(self):
+        result = qualify({"rows": complete()["rows"]})
+        self.assertTrue(result.passed, result.reason)
+        self.assertEqual(result.status, "pass")
+        self.assertEqual(len(result.rows), len(MACHINES) * len(REQUIRED_METRICS))
+        self.assertFalse(any(row["metric"] == "energy" for row in result.rows))
+
+    def test_supplied_energy_rows_are_diagnostic_and_never_gate(self):
+        rows = complete()["rows"]
+        energy = row("m2-pro", "energy", "fail")
+        energy["first_failure"] = "energy diagnostic failure"
+        energy["rerun"] = "rerun energy"
+        rows.append(energy)
+        result = qualify({"rows": rows})
+        self.assertTrue(result.passed, result.reason)
+        self.assertEqual(result.status, "pass")
+        cell = next(item for item in result.rows if item["metric"] == "energy")
+        self.assertTrue(cell["diagnostic"])
+        self.assertEqual(cell["status"], "fail")
+        self.assertIn("(diagnostic)", result.matrix)
+        self.assertTrue(any("(diagnostic)" in line for line in result.matrix.splitlines() if "| energy |" in line))
+        self.assertEqual(result.needed_rerun, [])
+        self.assertEqual(result.first_failures, [])
 
 
 if __name__ == "__main__":

@@ -2,18 +2,18 @@
 
 Breeze is a planned Rust inference engine for Apple Silicon Macs. Its first use case is running a coding agent locally while an editor, a compiler and containers share the same unified memory.
 
-**Status** · Design, executable specification and the Rust workspace bootstrap. The `breeze` binary currently reports its version and help; inference is not implemented yet. The repository contains no benchmark results.
+**Status** · The local inference stack and qualification tooling are implemented; full-model measurements on both target Macs remain blocked. See the [qualification evidence](docs/results/qualification.md).
 
 ## What qualifies a release
 
-For each target Mac, one configuration must finish equivalent jobs **faster and with fewer joules per job than both Ollama and llama.cpp**. It must also preserve the BF16 reference model's quality on the frozen evaluation suite and stay within its memory budget.
+For each target Mac, one configuration must finish equivalent jobs **faster than both Ollama and llama.cpp**. It must also preserve the BF16 reference model's quality on the frozen evaluation suite and stay within its memory budget. Energy measurement is an optional diagnostic when a calibrated AC meter is available; it is not required for qualification.
 
 | Target | Default engine budget | Maximum | Reserved for the rest of the system |
 | --- | ---: | ---: | ---: |
 | M2 Pro · 32 GiB | 18 GiB | 20 GiB | 12–14 GiB |
 | M3 Max · 48 GiB | 28 GiB | 32 GiB | 16–20 GiB |
 
-The initial model is Qwen4-35B-A3B, text only. Its raw weights exceed both budgets. The design streams the required rows, reuses prompt state and verifies speculative tokens with the target model. Lower precision stays experimental. The [evaluation protocol](docs/design/evaluation.md) defines the quality tests, power measurement and comparison rules.
+The initial model is Qwen4-35B-A3B, text only. Its raw weights exceed both budgets. The design streams the required rows, reuses prompt state and verifies speculative tokens with the target model. Lower precision stays experimental. The [evaluation protocol](docs/design/evaluation.md) defines the quality tests, timing/memory measurements, comparison rules and optional energy diagnostics.
 
 ## Implementation rules
 

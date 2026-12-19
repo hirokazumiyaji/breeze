@@ -1,6 +1,6 @@
 # Breeze Implementation Plan
 
-**Goal** Ship a local text inference engine that completes the same work faster and with fewer joules than both comparison engines, preserves reference quality and stays inside the target memory budgets.
+**Goal** Ship a local text inference engine that completes the same work faster than both comparison engines, preserves reference quality and stays inside the target memory budgets. Energy measurement is an optional diagnostic and is not required for qualification.
 
 **Architecture** One Rust worker interprets pure state transitions and owns Metal resources. Four crates separate formats and policy, GPU execution, model behavior and the CLI/server. An independent oracle, a finite Quint model and property tests check different failure modes.
 
