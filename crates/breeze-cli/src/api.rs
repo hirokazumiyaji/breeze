@@ -79,6 +79,48 @@ pub struct ResponseToolCall {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub struct CompletionDiagnostics {
+    pub prompt_ids: Vec<u32>,
+    pub output_ids: Vec<u32>,
+    pub prefill_ns: u64,
+    pub ttft_ns: Option<u64>,
+    pub decode_ns: u64,
+    pub total_ns: u64,
+}
+
+impl CompletionDiagnostics {
+    pub fn render(&self) -> String {
+        let mut output = String::from("{\"prompt_ids\":[");
+        for (index, token) in self.prompt_ids.iter().enumerate() {
+            if index > 0 {
+                output.push(',');
+            }
+            output.push_str(&token.to_string());
+        }
+        output.push_str("],\"output_ids\":[");
+        for (index, token) in self.output_ids.iter().enumerate() {
+            if index > 0 {
+                output.push(',');
+            }
+            output.push_str(&token.to_string());
+        }
+        output.push_str("],\"prefill_ns\":");
+        output.push_str(&self.prefill_ns.to_string());
+        output.push_str(",\"ttft_ns\":");
+        match self.ttft_ns {
+            Some(value) => output.push_str(&value.to_string()),
+            None => output.push_str("null"),
+        }
+        output.push_str(",\"decode_ns\":");
+        output.push_str(&self.decode_ns.to_string());
+        output.push_str(",\"total_ns\":");
+        output.push_str(&self.total_ns.to_string());
+        output.push('}');
+        output
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct ChatResponse {
     pub id: String,
     pub created: u64,
@@ -87,6 +129,7 @@ pub struct ChatResponse {
     pub tool_calls: Vec<ResponseToolCall>,
     pub finish_reason: String,
     pub usage: Usage,
+    pub diagnostics: Option<CompletionDiagnostics>,
 }
 
 impl ChatResponse {
@@ -129,7 +172,12 @@ impl ChatResponse {
         output.push_str(&self.usage.completion_tokens.to_string());
         output.push_str(",\"total_tokens\":");
         output.push_str(&self.usage.total_tokens.to_string());
-        output.push_str("}}");
+        output.push('}');
+        if let Some(diagnostics) = &self.diagnostics {
+            output.push_str(",\"breeze_diagnostics\":");
+            output.push_str(&diagnostics.render());
+        }
+        output.push('}');
         output
     }
 }
@@ -141,6 +189,7 @@ pub struct ChatRequest {
     pub max_tokens: usize,
     pub stream: bool,
     pub token_limit_field: &'static str,
+    pub diagnostics: bool,
 }
 
 pub fn parse_request(bytes: &[u8]) -> Result<(Request, usize), ApiError> {
@@ -317,6 +366,7 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
                 | "temperature"
                 | "n"
                 | "stream"
+                | "breeze_diagnostics"
         ) {
             return Err(ApiError::new(
                 400,
@@ -404,6 +454,18 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
         }
         None => false,
     };
+    let diagnostics = match fields.get("breeze_diagnostics") {
+        Some(JsonValue::Bool(value)) => *value,
+        Some(_) => {
+            return Err(ApiError::new(
+                400,
+                "invalid_request_error",
+                "breeze_diagnostics must be boolean",
+            )
+            .with_param("breeze_diagnostics"));
+        }
+        None => false,
+    };
     let messages = match fields.get("messages") {
         Some(JsonValue::Array(items)) if !items.is_empty() => items,
         _ => {
@@ -487,6 +549,7 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
         max_tokens,
         stream,
         token_limit_field,
+        diagnostics,
     })
 }
 

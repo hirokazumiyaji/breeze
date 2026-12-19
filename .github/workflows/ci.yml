@@ -98,6 +98,10 @@ jobs:
           python3 -m unittest discover -s tools/bench -p test_compare.py
       - name: Run agent replay tests
         run: python3 -m unittest discover -s tools/agent -p test_replay.py
+      - name: Run measurement producer tests
+        run: |
+          python3 -m unittest discover -s tools/bench -p test_memory.py
+          python3 -m unittest discover -s tools/bench -p test_measure.py
       - name: Run qualification tests
         run: python3 -m unittest discover -s tools/bench -p test_qualify.py
       - name: Run quality scoring tests

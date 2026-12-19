@@ -1,6 +1,6 @@
 //! Server-sent event envelopes and collection helpers.
 
-use crate::api::push_json_string;
+use crate::api::{CompletionDiagnostics, push_json_string};
 use crate::json::JsonValue;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -187,4 +187,11 @@ pub fn collect_sse(reply: &str) -> Result<SseSummary, SseError> {
         }
     }
     Ok(summary)
+}
+
+pub fn render_diagnostics_chunk(diagnostics: &CompletionDiagnostics) -> String {
+    let mut output = String::from("data: {\"breeze_diagnostics\":");
+    output.push_str(&diagnostics.render());
+    output.push_str("}\n\n");
+    output
 }

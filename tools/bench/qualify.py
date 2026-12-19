@@ -29,14 +29,14 @@ HASH_PATTERN = re.compile(r"^(sha256:[0-9a-f]{64}|fnv1a64:[0-9a-f]{16})$")
 STATUS_ORDER = {"pass": 0, "inconclusive": 1, "blocked": 2, "fail": 3}
 PRODUCERS = {
     "quality": "python3 tools/quality/run.py --manifest <ready-manifest.json> --reference <ref> --candidate <candidate> (blocked: no reference/candidate evidence producer; fixture manifest is blocked, freeze a ready one first)",
-    "latency": "stream_chat against breeze serve (tools/bench/client.py; no CLI yet; blocked: breeze serve buffers output, so TTFT equals completion time until incremental streaming lands; serve needs --features serve)",
-    "throughput": "stream_chat against breeze serve (tools/bench/client.py; no CLI yet; serve needs --features serve; only end-to-end rate measurable, prefill/decode rates blocked until serve streams incrementally or exposes phase timings)",
-    "energy": "events.summarize_block needs v1 run records (only diagnostic breeze bench --json emits them today); events.load_power_csv + summarize_block or compare() meter_samples in tools/bench/compare.py (no CLI yet; serve-based records blocked)",
-    "memory": "blocked: no serve peak/footprint/swap/page-fault producer; coexist.process_tree_rss is RSS only",
+    "latency": "python3 tools/bench/measure.py --engine breeze --endpoint http://127.0.0.1:8080 --model <model> --prompt <prompt> --max-tokens <N> --pid <server-pid> (incremental streaming and phase timing via breeze_diagnostics; blocked: Breeze currently implements Qwen4, not Muse Glimmer 1.5)",
+    "throughput": "python3 tools/bench/measure.py --engine breeze --endpoint http://127.0.0.1:8080 --model <model> --prompt <prompt> --max-tokens <N> --pid <server-pid> (usage-based output rate and server timings; blocked: Breeze currently implements Qwen4, not Muse Glimmer 1.5)",
+    "energy": "optional diagnostic only; events.summarize_block needs v1 run records (only diagnostic breeze bench --json emits them today); events.load_power_csv + summarize_block or compare() meter_samples in tools/bench/compare.py (no CLI yet; not required for qualification)",
+    "memory": "python3 tools/bench/memory.py --pid <server-pid> and measure.py --pid <server-pid> (process-tree RSS/VSZ/swap; page faults unavailable via ps on macOS; blocked: no full-model Breeze measurement until Muse Glimmer port)",
     "coexistence": "python3 tools/bench/coexist.py --scenario <scenario> --command <command> --duration-seconds 1800 (<command> must loop for the full 1800 s because duration is only a timeout; build-alone control missing; no per-build duration capture, looped wall_seconds only reflects the timeout, so median build time cannot be evaluated; blocked: BREEZE_IDLE_RECLAIM has no consumer and memory fields are missing)",
     "agent": "python3 tools/agent/replay.py --transcript <fixture> --endpoint <url> (blocked: endpoint cannot drive a real multi-turn tool-calling agent yet)",
-    "controlled_ollama": "compare(blocks, manifest) in tools/bench/compare.py (blocked: no row builder or engine token-ID capture; needs live Ollama/llama.cpp runs; serve buffers output, so p95 TTFT is invalid until incremental streaming lands; serve rejects tools, so the agent workload is blocked)",
-    "controlled_llama_cpp": "compare(blocks, manifest) in tools/bench/compare.py (blocked: no row builder or engine token-ID capture; needs live Ollama/llama.cpp runs; serve buffers output, so p95 TTFT is invalid until incremental streaming lands; serve rejects tools, so the agent workload is blocked)",
+    "controlled_ollama": "tools/bench/measure.py + compare(blocks, manifest) in tools/bench/compare.py (blocked: paired compare row builder and Ollama token-ID capture missing; live Ollama Muse Glimmer 1.5 is installed; serve rejects tools, so the agent workload is blocked)",
+    "controlled_llama_cpp": "tools/bench/measure.py + compare(blocks, manifest) in tools/bench/compare.py (blocked: paired compare row builder and llama.cpp token-ID capture missing; live llama.cpp Muse Glimmer 1.5 runs; serve rejects tools, so the agent workload is blocked)",
 }
 
 

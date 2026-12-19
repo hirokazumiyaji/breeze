@@ -612,6 +612,18 @@ fn greedy_worker_limits_early_stop_two_turns_and_cancellation() {
         .run(&prompt, 8, &[], &cancel)
         .expect("worker generation");
     assert_eq!(generated.tokens, expected);
+    let mut streamed = Vec::new();
+    let (stream_generated, timings) = worker
+        .run_stream(&prompt, 8, &[], &cancel, &mut |token| {
+            streamed.push(token);
+            true
+        })
+        .expect("stream generation");
+    assert_eq!(streamed, expected);
+    assert_eq!(stream_generated.tokens, expected);
+    assert!(timings.total_ns >= timings.prefill_ns);
+    assert!(timings.ttft_ns.is_some());
+    assert!(timings.ttft_ns.unwrap_or(0) >= timings.prefill_ns);
     assert_eq!(generated.stop_token, None);
     assert_eq!(generated.completion_tokens, 8);
     assert_eq!(generated.finish_reason, FinishReason::Length);

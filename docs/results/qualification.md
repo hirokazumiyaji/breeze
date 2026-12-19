@@ -73,13 +73,13 @@ diagnostic):
 | Machine | Metric | Status | Exact rerun needed (collect command, uncertainty, sha256 artifact hash, limitations, matching config digest) |
 | --- | --- | --- | --- |
 | m2-pro, m3-max | quality | blocked | `python3 tools/quality/run.py --manifest <ready-manifest.json> --reference <ref> --candidate <candidate>` (blocked: no reference/candidate evidence producer; fixture manifest is blocked, freeze a ready one first) |
-| m2-pro, m3-max | latency | blocked | `stream_chat` against `breeze serve` (`tools/bench/client.py`; no CLI yet; serve needs `--features serve`; blocked: serve buffers output so TTFT equals completion time until incremental streaming lands); CLI `breeze bench --json` is diagnostic only |
-| m2-pro, m3-max | throughput | blocked | `stream_chat` against `breeze serve` (`tools/bench/client.py`; no CLI yet; serve needs `--features serve`; only end-to-end rate measurable, prefill/decode rates blocked until serve streams incrementally or exposes phase timings); CLI `breeze bench --json` is diagnostic only |
-| m2-pro, m3-max | memory | blocked | blocked: no serve peak/footprint/swap/page-fault producer; `coexist.process_tree_rss` is RSS only |
+| m2-pro, m3-max | latency | blocked | `python3 tools/bench/measure.py --engine breeze --endpoint http://127.0.0.1:8080 --model <model> --prompt <prompt> --max-tokens <N> --pid <server-pid>` (incremental streaming and phase timing via `breeze_diagnostics`; blocked: Breeze currently implements Qwen4, not Muse Glimmer 1.5) |
+| m2-pro, m3-max | throughput | blocked | `python3 tools/bench/measure.py --engine breeze ...` (usage-based output rate and server timings; blocked: Breeze currently implements Qwen4, not Muse Glimmer 1.5) |
+| m2-pro, m3-max | memory | blocked | `python3 tools/bench/memory.py --pid <server-pid>` and `measure.py --pid <server-pid>` (process-tree RSS/VSZ/swap; page faults unavailable via `ps` on macOS; blocked: no full-model Breeze measurement until Muse Glimmer port) |
 | m2-pro, m3-max | coexistence | blocked | `python3 tools/bench/coexist.py --scenario <scenario> --command <command> --duration-seconds 1800` (`<command>` must loop for the full 1800 s because duration is only a timeout; build-alone control missing; no per-build duration capture, looped wall_seconds only reflects the timeout, so median build time cannot be evaluated; blocked: `BREEZE_IDLE_RECLAIM` has no consumer and memory fields are unavailable, so even 30 minutes cannot show reclaim yet) |
 | m2-pro, m3-max | agent | blocked | `python3 tools/agent/replay.py --transcript <fixture> --endpoint <url>` (blocked: endpoint mode cannot drive a real multi-turn tool-calling agent yet) |
-| m2-pro, m3-max | controlled_ollama | blocked | `compare(blocks, manifest)` in `tools/bench/compare.py` (blocked: no row builder or engine token-ID capture; needs live Ollama/llama.cpp runs; serve buffers output, so p95 TTFT is invalid until incremental streaming lands; serve rejects `tools`, so the agent workload is blocked) |
-| m2-pro, m3-max | controlled_llama_cpp | blocked | `compare(blocks, manifest)` in `tools/bench/compare.py` (blocked: no row builder or engine token-ID capture; needs live Ollama/llama.cpp runs; serve buffers output, so p95 TTFT is invalid until incremental streaming lands; serve rejects `tools`, so the agent workload is blocked) |
+| m2-pro, m3-max | controlled_ollama | blocked | `tools/bench/measure.py` + `compare(blocks, manifest)` in `tools/bench/compare.py` (blocked: paired compare row builder and Ollama token-ID capture missing; live Ollama Muse Glimmer 1.5 is installed; serve rejects `tools`, so the agent workload is blocked) |
+| m2-pro, m3-max | controlled_llama_cpp | blocked | `tools/bench/measure.py` + `compare(blocks, manifest)` in `tools/bench/compare.py` (blocked: paired compare row builder and llama.cpp token-ID capture missing; live llama.cpp Muse Glimmer 1.5 runs; serve rejects `tools`, so the agent workload is blocked) |
 
 Optional energy diagnostics are not qualification rows. If measured, energy rows
 can use `events.load_power_csv` + `events.summarize_block` or `compare()` rows
@@ -90,4 +90,5 @@ with `meter_samples`; they are displayed as diagnostic and never gate a release.
 ## Checks
 
 - `python3 -m unittest discover -s tools/bench -p test_qualify.py` (50)
+- measurement producer tests: `test_measure.py` (4), `test_memory.py` (3)
 - all tools/bench, tools/quality and tools/agent Python suites

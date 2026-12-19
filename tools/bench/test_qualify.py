@@ -1029,13 +1029,13 @@ class BlockedFirstFailureTests(unittest.TestCase):
 class ProducerGuidanceTests(unittest.TestCase):
     FRAGMENTS = {
         "quality": ("tools/quality/run.py --manifest <ready-manifest.json> --reference <ref> --candidate <candidate>", "no reference/candidate evidence producer", "fixture manifest is blocked"),
-        "latency": ("breeze serve buffers output", "--features serve", "incremental streaming", "tools/bench/client.py"),
-        "throughput": ("tools/bench/client.py", "--features serve", "prefill/decode rates blocked", "end-to-end rate"),
-        "memory": ("no serve peak/footprint/swap/page-fault producer", "coexist.process_tree_rss"),
+        "latency": ("tools/bench/measure.py", "incremental streaming", "phase timing", "Breeze currently implements Qwen4"),
+        "throughput": ("tools/bench/measure.py", "usage-based output rate", "server timings", "Breeze currently implements Qwen4"),
+        "memory": ("tools/bench/memory.py", "process-tree RSS/VSZ/swap", "page faults unavailable via ps on macOS"),
         "coexistence": ("BREEZE_IDLE_RECLAIM", "full 1800 s", "build-alone control missing", "no per-build duration capture", "median build time cannot be evaluated", "tools/bench/coexist.py --scenario <scenario> --command <command> --duration-seconds 1800"),
         "agent": ("tools/agent/replay.py --transcript <fixture> --endpoint <url>", "cannot drive a real multi-turn tool-calling agent"),
-        "controlled_ollama": ("no row builder or engine token-ID capture", "live Ollama/llama.cpp runs", "p95 TTFT is invalid", "serve rejects tools", "tools/bench/compare.py"),
-        "controlled_llama_cpp": ("no row builder or engine token-ID capture", "live Ollama/llama.cpp runs", "p95 TTFT is invalid", "serve rejects tools", "tools/bench/compare.py"),
+        "controlled_ollama": ("tools/bench/measure.py", "paired compare row builder", "Ollama token-ID capture missing", "live Ollama Muse Glimmer 1.5 is installed", "serve rejects tools"),
+        "controlled_llama_cpp": ("tools/bench/measure.py", "paired compare row builder", "llama.cpp token-ID capture missing", "live llama.cpp Muse Glimmer 1.5 runs", "serve rejects tools"),
     }
 
     def test_missing_rows_include_metric_producer_fragments(self):

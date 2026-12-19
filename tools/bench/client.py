@@ -26,6 +26,8 @@ class Timing:
     finish_reason: str | None = None
     choices: int = 0
     usage: dict | None = None
+    diagnostics: dict | None = None
+    server_timings: dict | None = None
     error: str | None = None
     done: bool = False
 
@@ -83,6 +85,10 @@ def _handle_event(timing: Timing, event: dict) -> None:
     if "error" in event:
         timing.error = timing.error or json.dumps(event["error"], sort_keys=True)
         return
+    if "breeze_diagnostics" in event:
+        timing.diagnostics = event["breeze_diagnostics"]
+    if "timings" in event and isinstance(event["timings"], dict):
+        timing.server_timings = event["timings"]
     choices = event.get("choices", [])
     if isinstance(choices, list):
         timing.choices = max(
@@ -207,6 +213,9 @@ def stream_chat(endpoint: str, payload: dict, timeout: float | None = None) -> T
                             timing.tool_calls.extend(message["tool_calls"])
                         timing.finish_reason = choice.get("finish_reason")
                     timing.usage = event.get("usage")
+                    timing.diagnostics = event.get("breeze_diagnostics")
+                    if isinstance(event.get("timings"), dict):
+                        timing.server_timings = event["timings"]
                     timing.done = True
     except Exception as error:  # raw failure is preserved, never raised
         timing.error = timing.error or f"{type(error).__name__}: {error}"
