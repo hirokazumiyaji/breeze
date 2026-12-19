@@ -17,10 +17,12 @@ import math
 import re
 
 MACHINES = ("m2-pro", "m3-max")
-METRICS = (
-    "quality", "latency", "throughput", "energy", "memory", "coexistence",
+REQUIRED_METRICS = (
+    "quality", "latency", "throughput", "memory", "coexistence",
     "agent", "controlled_ollama", "controlled_llama_cpp",
 )
+DIAGNOSTIC_METRICS = ("energy",)
+METRICS = REQUIRED_METRICS + DIAGNOSTIC_METRICS
 PASSING = "pass"
 ARTIFACT_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
 HASH_PATTERN = re.compile(r"^(sha256:[0-9a-f]{64}|fnv1a64:[0-9a-f]{16})$")
@@ -117,7 +119,8 @@ def _matrix(rows: list[dict], overall: str) -> str:
         lines.append(
             "| {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
                 _cell(row.get("machine", "")), _cell(row.get("configuration_id", "")),
-                _cell(row.get("metric", "")), _cell(row.get("status", "")),
+                _cell(row.get("metric", "")),
+                _cell(row.get("status", "")) + (" (diagnostic)" if row.get("diagnostic") else ""),
                 _cell(row.get("uncertainty", "")), _cell(row.get("artifact_hash", "")),
                 _cell(row.get("command", "")), _cell(row.get("limitations", "")),
                 _cell(row.get("first_failure", "")),
@@ -147,7 +150,7 @@ def _blocked_verdict(reason: str) -> Verdict:
     statuses = []
     reruns = []
     for machine in MACHINES:
-        for metric in METRICS:
+        for metric in REQUIRED_METRICS:
             cells.append({
                 "machine": machine, "configuration_id": "", "metric": metric,
                 "status": "blocked", "uncertainty": "", "artifact_hash": "",
@@ -307,7 +310,7 @@ def qualify(evidence) -> Verdict:
                 invalid_ids.add(id(cell))
                 if not identity_valid:
                     identity_invalid_ids.add(id(cell))
-                elif isinstance(cell.get("artifact_hash"), str) and ARTIFACT_PATTERN.fullmatch(cell["artifact_hash"]):
+                elif metric in REQUIRED_METRICS and isinstance(cell.get("artifact_hash"), str) and ARTIFACT_PATTERN.fullmatch(cell["artifact_hash"]):
                     hash_rows.append(cell)
                 by_machine.setdefault(machine, {}).setdefault(metric, []).append(cell)
             else:
@@ -322,7 +325,8 @@ def qualify(evidence) -> Verdict:
                     "limitations": str(row.get("limitations", "")), "first_failure": failure,
                 })
             continue
-        hash_rows.append(row)
+        if metric in REQUIRED_METRICS:
+            hash_rows.append(row)
         by_machine.setdefault(machine, {}).setdefault(metric, []).append(row)
     hashes: dict[str, set] = {}
     for row in hash_rows:
@@ -340,10 +344,11 @@ def qualify(evidence) -> Verdict:
     for machine in MACHINES:
         metrics = by_machine.get(machine, {})
         configurations = {
-            row["configuration_id"] for metric_rows in metrics.values() for row in metric_rows
-            if id(row) not in identity_invalid_ids
+            row["configuration_id"] for metric, metric_rows in metrics.items()
+            if metric in REQUIRED_METRICS
+            for row in metric_rows if id(row) not in identity_invalid_ids
         }
-        for metric in METRICS:
+        for metric in REQUIRED_METRICS:
             metric_rows = metrics.get(metric, [])
             if not metric_rows:
                 if len(configurations) == 1:
@@ -437,6 +442,21 @@ def qualify(evidence) -> Verdict:
                 if status != PASSING:
                     failure_entries.append((status, cell["first_failure"]))
                     reruns.append(rerun)
+
+        for metric in DIAGNOSTIC_METRICS:
+            metric_rows = metrics.get(metric, [])
+            for source in metric_rows:
+                cell = dict(source)
+                cell["diagnostic"] = True
+                status_value = source["status"]
+                failure = str(source.get("first_failure") or "")
+                if len(metric_rows) > 1:
+                    duplicate_failure = f"duplicate rows ({len(metric_rows)})"
+                    failure = f"{failure}; {duplicate_failure}" if failure else duplicate_failure
+                    status_value = "fail"
+                cell["status"] = status_value
+                cell["first_failure"] = failure if status_value != PASSING else ""
+                cells.append(cell)
 
     status = _worst(statuses)
     passed = status == PASSING

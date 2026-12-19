@@ -21,7 +21,7 @@ python3 -m unittest discover -s tools/bench -p test_energy.py
 - manifest: `fixtures/quality/manifest.json`
 - format: `breeze-quality-corpus-v1`
 - status: `blocked`
-- manifest hash: `sha256:68442fd17ced8412101133f447ea5d7d3f15e96390df9860c416b6ed7342d3b0`
+- manifest hash: `sha256:3953f4df5796922a4466710da587dee41fddcc29be2e2af6b84f8be7641dd3af`
 - repository: `Qwen/Qwen4-35B-A3B`
 - revision: `c93e56b88723044caa5fb44d752795e41f7a0cc8`
 - blocked reason: Private held-out and tuning prompts or tasks and the full BF16 reference outputs require the pinned Qwen4-35B-A3B checkpoint and a high-memory host. No private prompts, weights or synthetic quality data are committed.

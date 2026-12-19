@@ -15,9 +15,9 @@
       37,
       41
     ],
-    "quality_manifest_sha256": "d252a3ee1baf843298354cfd249bb3e9fb6fbe2466b757f0201cc15ee0ebb246"
+    "quality_manifest_sha256": "9c63f889db30b3cc5b2d117e2ad3190e86ecf84d3f736b077a04a811423a9633"
   },
-  "digest": "e464d1e33642427b59b4cdcb6ebd1b624c245df190f04c547147a06eba357a29",
+  "digest": "d5068e17205e153cf236641987d06f0553876df1033dc021d83db5e5ed21386c",
   "discrepancies": [
     {
       "design": "docs/design/model.md describes multiplying the GDN normalized output by SiLU of projected z",
@@ -42,7 +42,7 @@
   },
   "format": "breeze-reference-oracle-v1",
   "hashes": {
-    "corpus_sha256": "86e896bd735257815e39a1c02d4e9f7f730d20ba059dba81523cb2675d633bcb",
+    "corpus_sha256": "99b6a3be2a81d3a60745e600646d9fa979b288bec5775c11c9e78ac4d322b99d",
     "logit_sha256": "2ed332d3c11e027fdc294e6b68b3ca07fcf2f36eb1165824861fad5a012655c5",
     "tensor_sha256": "04f3851f714dcd87e3c240ee7ab070e63d0a89a4b6a614f7a6f2af84d606ee15",
     "token_sha256": "58a1f3032a5f4ffeb1be502f374c124988a0e5c77b8de1ac38bc152b09e37e66"

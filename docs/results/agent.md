@@ -62,7 +62,7 @@
 ## Limits and blocked evidence
 
 - No pinned real coding agent, real model/tool-calling endpoint (Breeze serve
-  rejects `tools`/tool roles), 35B checkpoint, calibrated AC meter or hardware
+  rejects `tools`/tool roles), 35B checkpoint, calibrated AC meter (optional diagnostic) or hardware
   is available; fixture uses scripted mock tool responses/delays and a
   disposable sample project. No real-agent redacted event capture, real
   TCP/UDS model round-trip or hardware measurement is claimed.

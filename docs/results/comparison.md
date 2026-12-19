@@ -1,5 +1,9 @@
 # Paired comparison evidence (B27)
 
+> Note: under the current evaluation protocol, energy is an optional diagnostic
+> and does not gate release qualification. `compare` still validates energy rows
+> when they are supplied; speed, quality and memory are the required gates.
+
 ## Implementation
 
 - `tools/bench/client.py`: single stdlib loopback streaming client for HTTP/TCP
