@@ -149,6 +149,19 @@ impl AffineMatrix {
     }
 
     #[cfg(target_os = "macos")]
+    pub fn into_resident(
+        self,
+        executor: &breeze_metal::GemvExecutor,
+    ) -> Result<breeze_metal::ResidentMatrix, BackendError> {
+        let matrix = self.matrix().map_err(|error| {
+            BackendError::Io(format!("affine matrix descriptor failed: {error}"))
+        })?;
+        executor
+            .load_resident(&matrix, &self.source())
+            .map_err(|error| BackendError::Budget(format!("Metal weight upload failed: {error}")))
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn linear(
         &self,
         executor: &mut breeze_metal::GemvExecutor,
@@ -305,6 +318,85 @@ impl AffineMuseWeights {
             lm_head: AffineMatrix::from_muse(&weights.lm_head, vocab, hidden)?,
             final_norm: layer_weights_copy(&weights.final_norm),
             layers,
+        })
+    }
+}
+
+/// Layer weights uploaded to resident Metal buffers.
+#[cfg(target_os = "macos")]
+pub struct ResidentMuseLayerWeights {
+    pub input_layernorm: Vec<f32>,
+    pub post_attention_layernorm: Vec<f32>,
+    pub pre_feedforward_layernorm: Vec<f32>,
+    pub post_feedforward_layernorm: Vec<f32>,
+    pub q_proj: breeze_metal::ResidentMatrix,
+    pub k_proj: breeze_metal::ResidentMatrix,
+    pub v_proj: breeze_metal::ResidentMatrix,
+    pub o_proj: breeze_metal::ResidentMatrix,
+    pub attention_gate: breeze_metal::ResidentMatrix,
+    pub mlp_gate: breeze_metal::ResidentMatrix,
+    pub mlp_up: breeze_metal::ResidentMatrix,
+    pub mlp_down: breeze_metal::ResidentMatrix,
+}
+
+/// Complete Muse weight set uploaded to resident Metal buffers.
+#[cfg(target_os = "macos")]
+pub struct ResidentMuseWeights {
+    pub embed_tokens: AffineMatrix,
+    pub lm_head: breeze_metal::ResidentMatrix,
+    pub final_norm: Vec<f32>,
+    pub layers: Vec<ResidentMuseLayerWeights>,
+}
+
+#[cfg(target_os = "macos")]
+impl ResidentMuseWeights {
+    pub fn from_affine(
+        executor: &breeze_metal::GemvExecutor,
+        affine: AffineMuseWeights,
+    ) -> Result<Self, BackendError> {
+        let AffineMuseWeights {
+            embed_tokens,
+            lm_head,
+            final_norm,
+            layers,
+        } = affine;
+        let lm_head = lm_head.into_resident(executor)?;
+        let mut resident_layers = Vec::with_capacity(layers.len());
+        for layer in layers {
+            let AffineMuseLayerWeights {
+                input_layernorm,
+                post_attention_layernorm,
+                pre_feedforward_layernorm,
+                post_feedforward_layernorm,
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                attention_gate,
+                mlp_gate,
+                mlp_up,
+                mlp_down,
+            } = layer;
+            resident_layers.push(ResidentMuseLayerWeights {
+                input_layernorm,
+                post_attention_layernorm,
+                pre_feedforward_layernorm,
+                post_feedforward_layernorm,
+                q_proj: q_proj.into_resident(executor)?,
+                k_proj: k_proj.into_resident(executor)?,
+                v_proj: v_proj.into_resident(executor)?,
+                o_proj: o_proj.into_resident(executor)?,
+                attention_gate: attention_gate.into_resident(executor)?,
+                mlp_gate: mlp_gate.into_resident(executor)?,
+                mlp_up: mlp_up.into_resident(executor)?,
+                mlp_down: mlp_down.into_resident(executor)?,
+            });
+        }
+        Ok(Self {
+            embed_tokens,
+            lm_head,
+            final_norm,
+            layers: resident_layers,
         })
     }
 }
