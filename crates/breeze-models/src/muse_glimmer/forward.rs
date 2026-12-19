@@ -1,0 +1,449 @@
+//! Portable text-only Muse Glimmer 1.5 forward path.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::qwen4::math::{cos_f32, exp_f32, pow_f64, sigmoid_f32, silu_f32, sin_f32, sqrt_f32};
+use crate::{Checkpoint, Logits, Model, ModelError};
+
+use super::config::{LayerType, MuseGlimmerConfig};
+use super::weights::MuseWeights;
+
+struct MuseLayerCache {
+    keys: Vec<f32>,
+    values: Vec<f32>,
+}
+
+/// Serial recurrent state for one text request (KV caches and position).
+pub struct MuseState {
+    position: usize,
+    caches: Vec<MuseLayerCache>,
+}
+
+impl MuseState {
+    pub fn position(&self) -> usize {
+        self.position
+    }
+}
+
+/// Text-only Muse Glimmer 1.5 model.
+pub struct MuseModel {
+    config: MuseGlimmerConfig,
+    weights: MuseWeights,
+}
+
+fn rms_norm_no_scale(input: &[f32], eps: f32) -> Vec<f32> {
+    let mut total = 0.0_f32;
+    for value in input {
+        total += *value * *value;
+    }
+    let inv = 1.0_f32 / sqrt_f32(total / input.len() as f32 + eps);
+    let mut output = Vec::with_capacity(input.len());
+    for value in input {
+        output.push(*value * inv);
+    }
+    output
+}
+
+fn rms_norm_with_scale(input: &[f32], weight: &[f32], eps: f32, centered: bool) -> Vec<f32> {
+    let mut total = 0.0_f32;
+    for value in input {
+        total += *value * *value;
+    }
+    let inv = 1.0_f32 / sqrt_f32(total / input.len() as f32 + eps);
+    let mut output = Vec::with_capacity(input.len());
+    for (value, scale) in input.iter().zip(weight.iter()) {
+        let factor = if centered { 1.0 + *scale } else { *scale };
+        output.push(*value * inv * factor);
+    }
+    output
+}
+
+fn matvec(weight: &[f32], input: &[f32], output: &mut [f32]) {
+    let input_dim = input.len();
+    for (index, target) in output.iter_mut().enumerate() {
+        let base = index * input_dim;
+        let mut total = 0.0_f32;
+        for (column, value) in input.iter().enumerate() {
+            total += weight[base + column] * *value;
+        }
+        *target = total;
+    }
+}
+
+fn linear(weight: &[f32], input: &[f32], output_dim: usize) -> Vec<f32> {
+    let mut output = vec![0.0_f32; output_dim];
+    matvec(weight, input, &mut output);
+    output
+}
+
+fn head_rms_norm(values: &mut [f32], heads: usize, head_dim: usize, eps: f32, scale: f32) {
+    for head in 0..heads {
+        let start = head * head_dim;
+        let end = start + head_dim;
+        let normed = rms_norm_no_scale(&values[start..end], eps);
+        for index in start..end {
+            values[index] = normed[index - start] * scale;
+        }
+    }
+}
+
+fn apply_rope(values: &mut [f32], heads: usize, head_dim: usize, position: usize, theta: f32) {
+    if theta <= 0.0 {
+        return;
+    }
+    let half = head_dim / 2;
+    let mut cos = vec![0.0_f32; head_dim];
+    let mut sin = vec![0.0_f32; head_dim];
+    for index in 0..head_dim {
+        let frequency_index = index % half;
+        let exponent = (2 * frequency_index) as f32 / head_dim as f32;
+        let inverse = 1.0_f32 / pow_f64(f64::from(theta), f64::from(exponent)) as f32;
+        let angle = position as f32 * inverse;
+        cos[index] = cos_f32(angle);
+        sin[index] = sin_f32(angle);
+    }
+    for head in 0..heads {
+        let start = head * head_dim;
+        for index in 0..half {
+            let first = values[start + index];
+            let second = values[start + index + half];
+            values[start + index] = first * cos[index] - second * sin[index];
+            values[start + index + half] = second * cos[index + half] + first * sin[index + half];
+        }
+    }
+}
+
+fn tanh_f32(value: f32) -> f32 {
+    let magnitude = if value < 0.0 { -value } else { value };
+    let exponential = exp_f32(-2.0 * magnitude);
+    let result = (1.0 - exponential) / (1.0 + exponential);
+    if value < 0.0 { -result } else { result }
+}
+
+fn layer_dimensions(config: &MuseGlimmerConfig) -> (usize, usize) {
+    (
+        config.num_attention_heads() * config.head_dim(),
+        config.num_key_value_heads() * config.head_dim(),
+    )
+}
+
+fn process_token(
+    config: &MuseGlimmerConfig,
+    weights: &MuseWeights,
+    state: &mut MuseState,
+    token: u32,
+) -> Result<Vec<f32>, ModelError> {
+    let hidden_size = config.hidden_size();
+    let vocab = config.vocab_size();
+    let token_index = token as usize;
+    if token_index >= vocab {
+        return Err(ModelError::InvalidInput);
+    }
+    let embedding_start = token_index * hidden_size;
+    let mut embed = Vec::with_capacity(hidden_size);
+    embed.extend_from_slice(&weights.embed_tokens[embedding_start..embedding_start + hidden_size]);
+    let mut hidden = rms_norm_no_scale(&embed, config.rms_norm_eps());
+    let head_dim = config.head_dim();
+    let num_heads = config.num_attention_heads();
+    let num_kv = config.num_key_value_heads();
+    let (q_dim, kv_dim) = layer_dimensions(config);
+    let position = state.position;
+    let layer_count = config.num_hidden_layers();
+    if state.caches.len() != layer_count {
+        return Err(ModelError::InvalidState);
+    }
+    for layer_index in 0..layer_count {
+        let layer = &weights.layers[layer_index];
+        let normed =
+            rms_norm_with_scale(&hidden, &layer.input_layernorm, config.rms_norm_eps(), true);
+        let mut q = linear(&layer.q_proj, &normed, q_dim);
+        let mut k = linear(&layer.k_proj, &normed, kv_dim);
+        let v = linear(&layer.v_proj, &normed, kv_dim);
+        head_rms_norm(
+            &mut q,
+            num_heads,
+            head_dim,
+            config.rms_norm_eps(),
+            config.qk_scale_factor(),
+        );
+        head_rms_norm(&mut k, num_kv, head_dim, config.rms_norm_eps(), 1.0);
+        let theta = config.layer_rope_theta()[layer_index];
+        if theta > 0.0 {
+            apply_rope(&mut q, num_heads, head_dim, position, theta);
+            apply_rope(&mut k, num_kv, head_dim, position, theta);
+        }
+        let cache = &mut state.caches[layer_index];
+        let expected_length = position * kv_dim;
+        if cache.keys.len() != expected_length || cache.values.len() != expected_length {
+            return Err(ModelError::InvalidState);
+        }
+        cache.keys.extend_from_slice(&k);
+        cache.values.extend_from_slice(&v);
+        let mut attention = vec![0.0_f32; q_dim];
+        let group = num_heads / num_kv;
+        let scale = 1.0_f32 / sqrt_f32(head_dim as f32);
+        let window = config.sliding_window();
+        let first = if config.layer_types()[layer_index] == LayerType::Sliding {
+            position.saturating_sub(window - 1)
+        } else {
+            0
+        };
+        let count = position + 1 - first;
+        let mut scores = vec![0.0_f32; count];
+        for head in 0..num_heads {
+            let kv_head = head / group;
+            let query_start = head * head_dim;
+            for (offset, token_index) in (first..=position).enumerate() {
+                let key_start = token_index * kv_dim + kv_head * head_dim;
+                let mut dot = 0.0_f32;
+                for dimension in 0..head_dim {
+                    dot += q[query_start + dimension] * cache.keys[key_start + dimension];
+                }
+                scores[offset] = dot * scale;
+            }
+            let mut maximum = f32::NEG_INFINITY;
+            for score in &scores {
+                if *score > maximum {
+                    maximum = *score;
+                }
+            }
+            let mut total = 0.0_f32;
+            for score in &mut scores {
+                *score = exp_f32(*score - maximum);
+                total += *score;
+            }
+            for value in &mut scores {
+                *value /= total;
+            }
+            for (offset, token_index) in (first..=position).enumerate() {
+                let value_start = token_index * kv_dim + kv_head * head_dim;
+                let weight = scores[offset];
+                for dimension in 0..head_dim {
+                    attention[query_start + dimension] +=
+                        weight * cache.values[value_start + dimension];
+                }
+            }
+        }
+        let gate = linear(&layer.attention_gate, &normed, q_dim);
+        for index in 0..q_dim {
+            attention[index] *= sigmoid_f32(gate[index]);
+        }
+        let projected = linear(&layer.o_proj, &attention, hidden_size);
+        let post_attention = rms_norm_with_scale(
+            &projected,
+            &layer.post_attention_layernorm,
+            config.post_norm_eps(),
+            true,
+        );
+        for index in 0..hidden_size {
+            hidden[index] += post_attention[index];
+        }
+        let pre_mlp = rms_norm_with_scale(
+            &hidden,
+            &layer.pre_feedforward_layernorm,
+            config.rms_norm_eps(),
+            true,
+        );
+        let gate = linear(&layer.mlp_gate, &pre_mlp, config.intermediate_size());
+        let up = linear(&layer.mlp_up, &pre_mlp, config.intermediate_size());
+        let mut activated = gate;
+        for (index, value) in activated.iter_mut().enumerate() {
+            *value = silu_f32(*value) * up[index];
+        }
+        let down = linear(&layer.mlp_down, &activated, hidden_size);
+        let post_mlp = rms_norm_with_scale(
+            &down,
+            &layer.post_feedforward_layernorm,
+            config.post_norm_eps(),
+            true,
+        );
+        for index in 0..hidden_size {
+            hidden[index] += post_mlp[index];
+        }
+    }
+    Ok(hidden)
+}
+
+fn push_u64(bytes: &mut Vec<u8>, value: u64) {
+    bytes.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_f32(bytes: &mut Vec<u8>, value: f32) {
+    bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+}
+
+fn read_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64, ModelError> {
+    let end = cursor.checked_add(8).ok_or(ModelError::InvalidCheckpoint)?;
+    let slice = bytes
+        .get(*cursor..end)
+        .ok_or(ModelError::InvalidCheckpoint)?;
+    let mut array = [0_u8; 8];
+    array.copy_from_slice(slice);
+    *cursor = end;
+    Ok(u64::from_le_bytes(array))
+}
+
+fn read_f32(bytes: &[u8], cursor: &mut usize) -> Result<f32, ModelError> {
+    let end = cursor.checked_add(4).ok_or(ModelError::InvalidCheckpoint)?;
+    let slice = bytes
+        .get(*cursor..end)
+        .ok_or(ModelError::InvalidCheckpoint)?;
+    let mut array = [0_u8; 4];
+    array.copy_from_slice(slice);
+    *cursor = end;
+    Ok(f32::from_bits(u32::from_le_bytes(array)))
+}
+
+impl MuseModel {
+    pub fn new(config: MuseGlimmerConfig, weights: MuseWeights) -> Result<Self, ModelError> {
+        weights.validate(&config)?;
+        Ok(Self { config, weights })
+    }
+
+    pub fn config(&self) -> &MuseGlimmerConfig {
+        &self.config
+    }
+
+    fn new_state(&self) -> MuseState {
+        let mut caches = Vec::with_capacity(self.config.num_hidden_layers());
+        for _ in 0..self.config.num_hidden_layers() {
+            caches.push(MuseLayerCache {
+                keys: Vec::new(),
+                values: Vec::new(),
+            });
+        }
+        MuseState {
+            position: 0,
+            caches,
+        }
+    }
+
+    fn checkpoint_state(&self, state: &MuseState) -> Result<Checkpoint, ModelError> {
+        if state.caches.len() != self.config.num_hidden_layers() {
+            return Err(ModelError::InvalidState);
+        }
+        let mut bytes = Vec::new();
+        push_u64(&mut bytes, state.position as u64);
+        push_u64(&mut bytes, state.caches.len() as u64);
+        for cache in &state.caches {
+            push_u64(&mut bytes, cache.keys.len() as u64);
+            for value in &cache.keys {
+                push_f32(&mut bytes, *value);
+            }
+            push_u64(&mut bytes, cache.values.len() as u64);
+            for value in &cache.values {
+                push_f32(&mut bytes, *value);
+            }
+        }
+        Ok(Checkpoint::new(bytes))
+    }
+
+    fn restore_state(&self, snapshot: &Checkpoint) -> Result<MuseState, ModelError> {
+        let bytes = snapshot.bytes();
+        let mut cursor = 0_usize;
+        let position = usize::try_from(read_u64(bytes, &mut cursor)?)
+            .map_err(|_| ModelError::InvalidCheckpoint)?;
+        let layer_count = usize::try_from(read_u64(bytes, &mut cursor)?)
+            .map_err(|_| ModelError::InvalidCheckpoint)?;
+        if layer_count != self.config.num_hidden_layers() {
+            return Err(ModelError::InvalidCheckpoint);
+        }
+        let kv_dim = self.config.num_key_value_heads() * self.config.head_dim();
+        let expected_length = position
+            .checked_mul(kv_dim)
+            .ok_or(ModelError::InvalidCheckpoint)?;
+        let mut caches = Vec::with_capacity(layer_count);
+        for _ in 0..layer_count {
+            let keys_length = usize::try_from(read_u64(bytes, &mut cursor)?)
+                .map_err(|_| ModelError::InvalidCheckpoint)?;
+            if keys_length != expected_length {
+                return Err(ModelError::InvalidCheckpoint);
+            }
+            let mut keys = Vec::with_capacity(keys_length);
+            for _ in 0..keys_length {
+                keys.push(read_f32(bytes, &mut cursor)?);
+            }
+            let values_length = usize::try_from(read_u64(bytes, &mut cursor)?)
+                .map_err(|_| ModelError::InvalidCheckpoint)?;
+            if values_length != expected_length {
+                return Err(ModelError::InvalidCheckpoint);
+            }
+            let mut values = Vec::with_capacity(values_length);
+            for _ in 0..values_length {
+                values.push(read_f32(bytes, &mut cursor)?);
+            }
+            caches.push(MuseLayerCache { keys, values });
+        }
+        if cursor != bytes.len() || position > self.config.max_position_embeddings() {
+            return Err(ModelError::InvalidCheckpoint);
+        }
+        Ok(MuseState { position, caches })
+    }
+
+    fn advance_inner(&mut self, state: &mut MuseState, ids: &[u32]) -> Result<Logits, ModelError> {
+        if ids.is_empty() {
+            return Err(ModelError::InvalidInput);
+        }
+        if state.caches.len() != self.config.num_hidden_layers() {
+            return Err(ModelError::InvalidState);
+        }
+        let end_position = state
+            .position
+            .checked_add(ids.len())
+            .ok_or(ModelError::ContextOverflow)?;
+        if end_position > self.config.max_position_embeddings() {
+            return Err(ModelError::ContextOverflow);
+        }
+        let mut last = Vec::new();
+        for id in ids {
+            if state.position >= self.config.max_position_embeddings() {
+                return Err(ModelError::ContextOverflow);
+            }
+            last = process_token(&self.config, &self.weights, state, *id)?;
+            state.position += 1;
+        }
+        let hidden = rms_norm_with_scale(
+            &last,
+            &self.weights.final_norm,
+            self.config.rms_norm_eps(),
+            false,
+        );
+        let mut logits = linear(&self.weights.lm_head, &hidden, self.config.vocab_size());
+        let softcap = self.config.final_logit_softcapping();
+        let multiplier = self.config.output_multiplier();
+        for value in &mut logits {
+            let scaled = *value * multiplier / softcap;
+            *value = softcap * tanh_f32(scaled);
+        }
+        Ok(Logits::new(logits))
+    }
+}
+
+impl Model for MuseModel {
+    type State = MuseState;
+
+    fn start(&mut self) -> Result<Self::State, ModelError> {
+        Ok(self.new_state())
+    }
+
+    fn advance(&mut self, state: &mut Self::State, ids: &[u32]) -> Result<Logits, ModelError> {
+        self.advance_inner(state, ids)
+    }
+
+    fn checkpoint(&mut self, state: &Self::State) -> Result<Checkpoint, ModelError> {
+        self.checkpoint_state(state)
+    }
+
+    fn restore(&mut self, snapshot: &Checkpoint) -> Result<Self::State, ModelError> {
+        self.restore_state(snapshot)
+    }
+
+    fn context_limit(&self) -> usize {
+        self.config.max_position_embeddings()
+    }
+
+    fn valid_token_count(&self) -> usize {
+        self.config.vocab_size()
+    }
+}
