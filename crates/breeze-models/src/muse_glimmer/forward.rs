@@ -59,24 +59,6 @@ fn rms_norm_with_scale(input: &[f32], weight: &[f32], eps: f32, centered: bool) 
     output
 }
 
-fn matvec(weight: &[f32], input: &[f32], output: &mut [f32]) {
-    let input_dim = input.len();
-    for (index, target) in output.iter_mut().enumerate() {
-        let base = index * input_dim;
-        let mut total = 0.0_f32;
-        for (column, value) in input.iter().enumerate() {
-            total += weight[base + column] * *value;
-        }
-        *target = total;
-    }
-}
-
-fn linear(weight: &[f32], input: &[f32], output_dim: usize) -> Vec<f32> {
-    let mut output = vec![0.0_f32; output_dim];
-    matvec(weight, input, &mut output);
-    output
-}
-
 fn head_rms_norm(values: &mut [f32], heads: usize, head_dim: usize, eps: f32, scale: f32) {
     for head in 0..heads {
         let start = head * head_dim;
@@ -140,9 +122,7 @@ fn process_token(
     if token_index >= vocab {
         return Err(ModelError::InvalidInput);
     }
-    let embedding_start = token_index * hidden_size;
-    let mut embed = Vec::with_capacity(hidden_size);
-    embed.extend_from_slice(&weights.embed_tokens[embedding_start..embedding_start + hidden_size]);
+    let embed = weights.embed_tokens.row(token_index, hidden_size)?;
     let mut hidden = rms_norm_no_scale(&embed, config.rms_norm_eps());
     let head_dim = config.head_dim();
     let num_heads = config.num_attention_heads();
@@ -157,9 +137,12 @@ fn process_token(
         let layer = &weights.layers[layer_index];
         let normed =
             rms_norm_with_scale(&hidden, &layer.input_layernorm, config.rms_norm_eps(), true);
-        let mut q = linear(&layer.q_proj, &normed, q_dim);
-        let mut k = linear(&layer.k_proj, &normed, kv_dim);
-        let v = linear(&layer.v_proj, &normed, kv_dim);
+        let mut q = vec![0.0_f32; q_dim];
+        layer.q_proj.matvec(&normed, &mut q)?;
+        let mut k = vec![0.0_f32; kv_dim];
+        layer.k_proj.matvec(&normed, &mut k)?;
+        let mut v = vec![0.0_f32; kv_dim];
+        layer.v_proj.matvec(&normed, &mut v)?;
         head_rms_norm(
             &mut q,
             num_heads,
@@ -225,11 +208,13 @@ fn process_token(
                 }
             }
         }
-        let gate = linear(&layer.attention_gate, &normed, q_dim);
+        let mut gate = vec![0.0_f32; q_dim];
+        layer.attention_gate.matvec(&normed, &mut gate)?;
         for index in 0..q_dim {
             attention[index] *= sigmoid_f32(gate[index]);
         }
-        let projected = linear(&layer.o_proj, &attention, hidden_size);
+        let mut projected = vec![0.0_f32; hidden_size];
+        layer.o_proj.matvec(&attention, &mut projected)?;
         let post_attention = rms_norm_with_scale(
             &projected,
             &layer.post_attention_layernorm,
@@ -245,13 +230,16 @@ fn process_token(
             config.rms_norm_eps(),
             true,
         );
-        let gate = linear(&layer.mlp_gate, &pre_mlp, config.intermediate_size());
-        let up = linear(&layer.mlp_up, &pre_mlp, config.intermediate_size());
+        let mut gate = vec![0.0_f32; config.intermediate_size()];
+        layer.mlp_gate.matvec(&pre_mlp, &mut gate)?;
+        let mut up = vec![0.0_f32; config.intermediate_size()];
+        layer.mlp_up.matvec(&pre_mlp, &mut up)?;
         let mut activated = gate;
         for (index, value) in activated.iter_mut().enumerate() {
             *value = silu_f32(*value) * up[index];
         }
-        let down = linear(&layer.mlp_down, &activated, hidden_size);
+        let mut down = vec![0.0_f32; hidden_size];
+        layer.mlp_down.matvec(&activated, &mut down)?;
         let post_mlp = rms_norm_with_scale(
             &down,
             &layer.post_feedforward_layernorm,
@@ -409,7 +397,8 @@ impl MuseModel {
             self.config.rms_norm_eps(),
             false,
         );
-        let mut logits = linear(&self.weights.lm_head, &hidden, self.config.vocab_size());
+        let mut logits = vec![0.0_f32; self.config.vocab_size()];
+        self.weights.lm_head.matvec(&hidden, &mut logits)?;
         let softcap = self.config.final_logit_softcapping();
         let multiplier = self.config.output_multiplier();
         for value in &mut logits {
