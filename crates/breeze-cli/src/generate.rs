@@ -126,6 +126,13 @@ impl StateCursor for MuseState {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl StateCursor for crate::muse_metal_forward::MuseMetalState {
+    fn cursor(&self) -> usize {
+        self.position()
+    }
+}
+
 /// Choose the largest finite logit, breaking ties by smallest token ID.
 pub fn greedy_token(logits: &Logits) -> Result<u32, GenerateError> {
     greedy_token_masked(logits, logits.len())

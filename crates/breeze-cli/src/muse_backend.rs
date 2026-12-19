@@ -21,6 +21,13 @@ pub struct LoadedMuse {
     pub tokenizer: MuseTokenizer,
 }
 
+/// Muse configuration, validated raw weights and tokenizer before model construction.
+pub struct LoadedMuseParts {
+    pub config: MuseGlimmerConfig,
+    pub weights: MuseWeights,
+    pub tokenizer: MuseTokenizer,
+}
+
 fn json_u64(value: &JsonValue, context: &str) -> Result<u64, BackendError> {
     match value {
         JsonValue::Number(text) => text
@@ -480,7 +487,7 @@ fn layer_weights(
     })
 }
 
-pub fn load_muse(directory: &Path) -> Result<LoadedMuse, BackendError> {
+pub fn load_muse_parts(directory: &Path) -> Result<LoadedMuseParts, BackendError> {
     let config = load_config(directory)?;
     let weights = if crate::muse_gguf::is_gguf_model(directory)? {
         crate::muse_gguf::load_weights(directory, &config)?
@@ -519,8 +526,20 @@ pub fn load_muse(directory: &Path) -> Result<LoadedMuse, BackendError> {
             layers,
         }
     };
-    let model = MuseModel::new(config, weights)?;
     let tokenizer = MuseTokenizer::from_file(&directory.join("tokenizer.json"))
         .map_err(|error: MuseTokenizerError| BackendError::Io(error.to_string()))?;
-    Ok(LoadedMuse { model, tokenizer })
+    Ok(LoadedMuseParts {
+        config,
+        weights,
+        tokenizer,
+    })
+}
+
+pub fn load_muse(directory: &Path) -> Result<LoadedMuse, BackendError> {
+    let parts = load_muse_parts(directory)?;
+    let model = MuseModel::new(parts.config, parts.weights)?;
+    Ok(LoadedMuse {
+        model,
+        tokenizer: parts.tokenizer,
+    })
 }

@@ -858,11 +858,39 @@ fn execute(
     };
     let muse = is_muse_model(&arguments.model).map_err(BenchError::Backend)?;
     if muse {
-        let loaded = load_muse(&arguments.model).map_err(BenchError::Backend)?;
         let stops: Vec<u32> = muse_stop_token_ids()
             .iter()
             .map(|token| token.value())
             .collect();
+        #[cfg(target_os = "macos")]
+        {
+            let metal = match std::env::var("BREEZE_MUSE_BACKEND") {
+                Ok(value) => value != "cpu",
+                Err(_) => true,
+            };
+            if metal {
+                match crate::muse_metal_forward::load_muse_metal(&arguments.model) {
+                    Ok(loaded) => {
+                        return run_loaded_model(
+                            loaded.model,
+                            arguments,
+                            hardware_info,
+                            &artifact,
+                            &stops,
+                            stdout,
+                        );
+                    }
+                    Err(error)
+                        if std::env::var("BREEZE_MUSE_BACKEND").ok().as_deref()
+                            == Some("metal") =>
+                    {
+                        return Err(BenchError::Backend(error));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        let loaded = load_muse(&arguments.model).map_err(BenchError::Backend)?;
         return run_loaded_model(
             loaded.model,
             arguments,

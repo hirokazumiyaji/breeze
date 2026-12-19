@@ -12,7 +12,7 @@ use breeze_models::Model;
 use breeze_models::qwen4::forward::Qwen4State;
 
 use crate::backend::{BackendError, load_source_with_budget, load_source_with_hardware};
-use crate::generate::{FinishReason, GenerateError, Worker};
+use crate::generate::{FinishReason, GenerateError, StateCursor, Worker};
 use crate::muse_backend::{is_muse_model, load_muse};
 use crate::muse_tokenizer::{MuseTokenizer, stop_token_ids as muse_stop_token_ids};
 use crate::options::parse_options;
@@ -292,13 +292,26 @@ fn decode_muse(tokenizer: &MuseTokenizer, tokens: &[u32]) -> Result<String, RunE
         .map_err(|error| RunError::Decode(error.to_string()))
 }
 
-fn execute_muse(
+#[cfg(target_os = "macos")]
+fn muse_metal_enabled() -> bool {
+    match std::env::var("BREEZE_MUSE_BACKEND") {
+        Ok(value) => value != "cpu",
+        Err(_) => cfg!(target_os = "macos"),
+    }
+}
+
+fn run_muse_model<M>(
+    model: M,
+    tokenizer: &MuseTokenizer,
     arguments: &RunArguments,
     stdin: &mut dyn BufRead,
     stdout: &mut dyn Write,
-) -> Result<(), RunError> {
-    let loaded = load_muse(&arguments.model)?;
-    let mut worker = Worker::new(loaded.model);
+) -> Result<(), RunError>
+where
+    M: Model,
+    M::State: StateCursor,
+{
+    let mut worker = Worker::new(model);
     let cancel = AtomicBool::new(false);
     let stops: Vec<u32> = muse_stop_token_ids()
         .iter()
@@ -306,9 +319,9 @@ fn execute_muse(
         .collect();
     if let Some(prompt) = &arguments.prompt {
         let messages = [Message::user(prompt.as_str())];
-        let prompt_ids = encode_muse_prompt(&loaded.tokenizer, &messages)?;
+        let prompt_ids = encode_muse_prompt(tokenizer, &messages)?;
         let generated = worker.run(&prompt_ids, arguments.max_tokens, &stops, &cancel)?;
-        let text = decode_muse(&loaded.tokenizer, &generated.tokens)?;
+        let text = decode_muse(tokenizer, &generated.tokens)?;
         if !text.is_empty() {
             writeln!(stdout, "{text}").map_err(|error| RunError::Io(error.to_string()))?;
         }
@@ -332,9 +345,9 @@ fn execute_muse(
             return Err(RunError::InvalidInput("user input must not be empty"));
         }
         messages.push(Message::user(user_text));
-        let prompt_ids = encode_muse_prompt(&loaded.tokenizer, &messages)?;
+        let prompt_ids = encode_muse_prompt(tokenizer, &messages)?;
         let generated = worker.run(&prompt_ids, arguments.max_tokens, &stops, &cancel)?;
-        let response = decode_muse(&loaded.tokenizer, &generated.tokens)?;
+        let response = decode_muse(tokenizer, &generated.tokens)?;
         writeln!(stdout, "{response}").map_err(|error| RunError::Io(error.to_string()))?;
         stdout
             .flush()
@@ -342,6 +355,27 @@ fn execute_muse(
         messages.push(Message::assistant(response));
     }
     Ok(())
+}
+
+fn execute_muse(
+    arguments: &RunArguments,
+    stdin: &mut dyn BufRead,
+    stdout: &mut dyn Write,
+) -> Result<(), RunError> {
+    #[cfg(target_os = "macos")]
+    let strict_metal = std::env::var("BREEZE_MUSE_BACKEND").ok().as_deref() == Some("metal");
+    #[cfg(target_os = "macos")]
+    if muse_metal_enabled() {
+        match crate::muse_metal_forward::load_muse_metal(&arguments.model) {
+            Ok(loaded) => {
+                return run_muse_model(loaded.model, &loaded.tokenizer, arguments, stdin, stdout);
+            }
+            Err(error) if strict_metal => return Err(RunError::Backend(error)),
+            Err(_) => {}
+        }
+    }
+    let loaded = load_muse(&arguments.model)?;
+    run_muse_model(loaded.model, &loaded.tokenizer, arguments, stdin, stdout)
 }
 
 fn execute(

@@ -31,6 +31,15 @@
   BF16 safetensors (single-file or sharded index), Meta packed INT4 and GGUF
   weights, and `breeze run` dispatches to the Muse path when `config.json`
   identifies a Muse model.
+- `crates/breeze-cli/src/muse_metal.rs` packs any Muse matrix (dense/INT4/GGUF
+  Q4_K) into Breeze affine4 rows and exposes it through `MatrixSource` for the
+  existing `breeze-metal` `GemvExecutor`.
+- `crates/breeze-cli/src/muse_metal_forward.rs` implements the full Metal
+  Muse forward with affine4 GEMV, KV cache, norms, RoPE, attention and output
+  softcap. On macOS `run`/`bench`/`serve` default to this path when the Metal
+  device opens; `BREEZE_MUSE_BACKEND=cpu` forces the portable CPU reference,
+  and `BREEZE_MUSE_BACKEND=metal` makes Metal failures fatal. Tiny CPU and
+  Metal runs produce the same first tokens for the dense/INT4/GGUF fixtures.
 - `crates/breeze-cli/src/muse_gguf.rs` parses GGUF v3 metadata/tensor infos,
   validates F32 norms and Q4_K shapes, checks the folded QK-norm weights
   (Unsloth stores `qk_scale_factor` in `attn_q_norm` and 1.0 in
@@ -49,8 +58,10 @@
 - `cargo test -p breeze-cli --test muse_tokenizer` passes 3 tests,
   `cargo test -p breeze-cli --test muse_run` passes 4 tests (dense, INT4 and
   GGUF tiny fixtures), `cargo test -p breeze-cli --test muse_bench` passes 1
-  test, and `cargo test -p breeze-cli --features serve,structured --test
-  muse_serve` passes 1 test.
+  test, `cargo test -p breeze-cli --test muse_metal` passes the macOS Metal
+  GEMV integration test, and `cargo test -p breeze-cli --features
+  serve,structured --test muse_serve` passes 1 test. The tiny run tests pass
+  both with default Metal and `BREEZE_MUSE_BACKEND=cpu`.
 - The tiny config uses 4 layers, hidden 16, 4 Q heads, 2 KV heads, head width 4,
   intermediate 24, vocab 32 and window 3; expected logits are stored in the test
   from the Python reference.
@@ -69,6 +80,14 @@
   - Unsloth `UD-Q4_K_XL` GGUF
     (`/Users/hirokazumiyaji/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL`): 104.29 s
     wall, 15.9 GB RSS.
+- The Metal path was also measured on the same M3 Max with the Unsloth
+  `UD-Q4_K_XL` GGUF (`BREEZE_MUSE_BACKEND=metal breeze bench --prompt-len 2
+  --gen-len 1 --runs 1 --context 64 --json`): 81.57 s total (including affine4
+  conversion), 24.17 s forward prefill for 2 tokens, 31.6 GB peak RSS, versus
+  104.29 s total / 97.76 s prefill / 15.9 GB RSS for the CPU reference. The
+  current Metal path is ~4x faster in prefill but still streams each matrix
+  through host upload slots for every token; keeping weights resident in Metal
+  buffers and implementing native Q4_K GEMV are the next optimizations.
 - A quick same-artifact reference on the M3 Max with llama.cpp's Metal backend
   (`llama-bench -m ...UD-Q4_K_XL.gguf -p 2 -n 1 -r 1 -ngl 99`) reported
   pp2 7.30 t/s and tg1 5.19 t/s, versus Breeze's CPU reference pp2
