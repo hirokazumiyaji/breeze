@@ -79,15 +79,17 @@ The row builder produces latency, throughput and memory rows for
 Rows are self-measurement evidence, not a paired competitor comparison. A paired
 row builder for `tools/bench/compare.py` and engine token-ID capture for
 Ollama/llama.cpp still need to be added before controlled comparison rows can
-qualify. The current Breeze model implementation is Qwen4; Muse Glimmer 1.5
-runs are available through Ollama and llama.cpp, but Breeze must port that
-architecture before Breeze measurements can be made.
+qualify. Breeze now implements Muse Glimmer 1.5 and can load both Meta's packed
+INT4 safetensors and Unsloth's UD-Q4_K_XL GGUF; measurement rows remain
+single-engine until the paired comparison path is completed.
 
 ## Setup performed on the M3 Max
 
 - llama.cpp repository: `/Users/hirokazumiyaji/src/github.com/ggml-org/llama.cpp`
   (built with CMake/Metal; binaries in `build/bin/`)
-- Muse Glimmer 1.5 Q4_K_M GGUF:
-  `/Users/hirokazumiyaji/models/Muse-Glimmer-1.5-30B-Q4_K_M.gguf`
+- Muse Glimmer 1.5 GGUF:
+  - Unsloth `UD-Q4_K_XL`: `/Users/hirokazumiyaji/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`
+  - earlier ggml-org `Q4_K_M`: `/Users/hirokazumiyaji/models/Muse-Glimmer-1.5-30B-Q4_K_M.gguf`
+- Meta packed INT4 safetensors (Breeze): `/Users/hirokazumiyaji/models/Muse-Glimmer-1.5-30B-INT4`
 - Ollama upgraded to `0.40.25-rc0`; `muse-glimmer-1.5:latest` installed (19 GB,
   NVFP4)

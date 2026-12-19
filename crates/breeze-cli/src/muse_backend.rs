@@ -482,7 +482,9 @@ fn layer_weights(
 
 pub fn load_muse(directory: &Path) -> Result<LoadedMuse, BackendError> {
     let config = load_config(directory)?;
-    let weights = if crate::muse_int4::is_int4_model(directory)? {
+    let weights = if crate::muse_gguf::is_gguf_model(directory)? {
+        crate::muse_gguf::load_weights(directory, &config)?
+    } else if crate::muse_int4::is_int4_model(directory)? {
         crate::muse_int4::load_weights(directory, &config)?
     } else {
         let shards = open_shards(directory)?;

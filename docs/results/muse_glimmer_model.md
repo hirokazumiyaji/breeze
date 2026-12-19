@@ -13,31 +13,44 @@
     attention, gated attention output, RoPE on non-NoPE layers, final RMS norm,
     output multiplier and tanh logit softcap;
   - `MuseState` KV caches, checkpoint/restore serialization and the `Model`
-    trait implementation.
+    trait implementation;
+  - `MuseMatrix` weight abstraction supporting dense f32, packed fractional_q4
+    INT4 (U8 low-nibble-even with F16 scale/offset per 256 columns), and GGUF
+    Q4_K/F32 tensors dequantized per row.
 - `tools/reference/muse_glimmer_reference.py` is an independent pure-Python
   reference used to freeze tiny-model expected logits.
 - `crates/breeze-models/tests/muse_glimmer.rs` verifies config validation,
   tiny-model logits against the Python reference across prefill, decode,
-  multi-token and checkpoint/restore paths, sliding-window behavior, and invalid
-  input/context/weight rejection (3 integration tests).
+  multi-token and checkpoint/restore paths, sliding-window behavior, invalid
+  input/context/weight rejection, packed INT4 matvec and GGUF Q4_K block
+  dequantization (5 integration tests).
 - `crates/breeze-cli/src/muse_tokenizer.rs` loads Muse's `tokenizer.json`
   through the host `tokenizers` crate, recognizes the 200k BPE vocabulary plus
   2048 added tokens, and renders the text-only Muse chat markers.
 - `crates/breeze-cli/src/muse_backend.rs` parses Muse `config.json`, loads
-  BF16 safetensors (single-file or sharded index) into validated dense weights,
-  and `breeze run` dispatches to the Muse path when `config.json` identifies a
-  Muse model. `fixtures/muse/` holds a tiny config/weights/tokenizer fixture;
-  `crates/breeze-cli/tests/muse_run.rs` exercises loading and generation
-  through `breeze run`.
+  BF16 safetensors (single-file or sharded index), Meta packed INT4 and GGUF
+  weights, and `breeze run` dispatches to the Muse path when `config.json`
+  identifies a Muse model.
+- `crates/breeze-cli/src/muse_gguf.rs` parses GGUF v3 metadata/tensor infos,
+  validates F32 norms and Q4_K shapes, checks the folded QK-norm weights
+  (Unsloth stores `qk_scale_factor` in `attn_q_norm` and 1.0 in
+  `attn_k_norm`), and maps `blk.N.*` / `token_embd` / `output` tensors to the
+  Muse text weights. The GGUF model directory needs `config.json` and
+  `tokenizer.json` alongside the `.gguf` file.
+- `fixtures/muse/` (dense), `fixtures/muse_int4/` and `fixtures/muse_gguf/`
+  hold tiny config/weights/tokenizer fixtures; `tests/muse_run.rs` exercises
+  all three loaders through `breeze run`. `tests/muse_bench.rs` and
+  `tests/muse_serve.rs` cover bench/serve dispatch, JSONL records and
+  HTTP/SSE diagnostics.
 
 ## Verified
 
-- `cargo test -p breeze-models --test muse_glimmer` passes 3 tests.
+- `cargo test -p breeze-models --test muse_glimmer` passes 5 tests.
 - `cargo test -p breeze-cli --test muse_tokenizer` passes 3 tests,
-  `cargo test -p breeze-cli --test muse_run` passes 3 tests (dense and INT4
-  tiny fixtures), `cargo test -p breeze-cli --test muse_bench` passes 1 test,
-  and `cargo test -p breeze-cli --features serve,structured --test muse_serve`
-  passes 1 test.
+  `cargo test -p breeze-cli --test muse_run` passes 4 tests (dense, INT4 and
+  GGUF tiny fixtures), `cargo test -p breeze-cli --test muse_bench` passes 1
+  test, and `cargo test -p breeze-cli --features serve,structured --test
+  muse_serve` passes 1 test.
 - The tiny config uses 4 layers, hidden 16, 4 Q heads, 2 KV heads, head width 4,
   intermediate 24, vocab 32 and window 3; expected logits are stored in the test
   from the Python reference.
@@ -48,14 +61,17 @@
   `run`/`bench`/`serve` integration. Tool use, images/video and the full
   multimodal projectors are not implemented.
 - The BF16 safetensors path materializes weights as f32 and cannot fit a
-  production Muse checkpoint in 48 GiB. The packed INT4 path does fit: Meta's
-  `Muse-Glimmer-1.5-30B-INT4` (4 shards, ~16 GB) loaded on the M3 Max and ran
-  `breeze bench --prompt-len 2 --gen-len 1 --runs 1 --context 64 --json`:
-  56.72 s wall, 13.9 GB RSS, 1 committed token (CPU reference, f32
-  activations). INT8 activation quantization, Metal kernels and batched
-  prefill are still required for practical speed and quality parity with the
-  trained QAT setup. Tiny fixtures and sharded-index parsing are supported.
-- Muse Glimmer 1.5 production weights are BF16 (~60 GB) and exceed the 48 GiB
-  M3 Max unified-memory budget when materialized as f32; quantized/streamed
-  loading and the Metal kernels remain a separate implementation step.
+  production Muse checkpoint in 48 GiB. Two quantized paths fit and were run on
+  the M3 Max with `breeze bench --prompt-len 2 --gen-len 1 --runs 1
+  --context 64 --json` (CPU reference, f32 activations, 1 committed token):
+  - Meta packed INT4 `Muse-Glimmer-1.5-30B-INT4` (~16 GB): 56.72 s wall,
+    13.9 GB RSS.
+  - Unsloth `UD-Q4_K_XL` GGUF
+    (`/Users/hirokazumiyaji/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL`): 104.29 s
+    wall, 15.9 GB RSS.
+- INT8 activation quantization, Metal kernels and batched prefill are still
+  required for practical speed and quality parity with the trained QAT setup.
+  The GGUF Q4_K path only implements the types present in Unsloth's
+  `UD-Q4_K_XL` (F32 norms, Q4_K matrices) and does not implement k-quants such
+  as Q6_K/Q5_K/Q8_0.
 - Vision input is intentionally out of scope for the first text-only port.
