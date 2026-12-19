@@ -13,6 +13,7 @@ pub mod grammar;
 pub mod hardware;
 pub mod json;
 pub mod linear;
+pub mod muse_tokenizer;
 pub mod options;
 pub mod run;
 #[cfg(feature = "serve")]

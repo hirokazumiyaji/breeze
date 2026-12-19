@@ -27,6 +27,14 @@ breeze-models = { workspace = true }
 tiktoken = { version = "5.9.2", default-features = false, features = [
     "vocab-qwen3_5",
 ] }
+# Host-only Muse Glimmer BPE tokenizer. The pinned tokenizer uses a large
+# byte-level BPE vocabulary, 2048 added tokens and Unicode regex pre-tokenization;
+# the reference protocol is not reproducible with the smaller tiktoken tables.
+tokenizers = { version = "1.0.0", default-features = false, features = [
+    "bpe",
+    "regex",
+    "convert",
+] }
 
 [lints]
 workspace = true

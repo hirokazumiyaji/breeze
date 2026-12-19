@@ -1,0 +1,252 @@
+//! Muse Glimmer 1.5 BPE tokenizer and text-only chat rendering.
+//!
+//! The pinned Muse Glimmer tokenizer is a 200k-token byte-level BPE vocabulary
+//! with 2048 added tokens and Unicode regex pre-tokenization. Ordinary
+//! reference text uses the host `tokenizers` crate; the chat markers are emitted
+//! explicitly and encoded as added tokens.
+
+use std::path::Path;
+
+use tokenizers::{DecodeOptions, EncodeOptions};
+
+use crate::tokenizer::{Message, Role, TokenId, TokenizerError};
+
+pub const MUSE_VOCAB_SIZE: u32 = 202_048;
+pub const MUSE_BOS_ID: u32 = 200_000;
+pub const MUSE_EOS_ID: u32 = 200_001;
+pub const MUSE_EOM_ID: u32 = 200_007;
+pub const MUSE_EOT_ID: u32 = 200_008;
+
+/// Muse tokenizer and chat rendering failures.
+#[derive(Debug)]
+pub enum MuseTokenizerError {
+    Load(String),
+    Encode(String),
+    Decode(String),
+    Unsupported(String),
+}
+
+impl std::fmt::Display for MuseTokenizerError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Load(detail) => write!(formatter, "cannot load Muse tokenizer: {detail}"),
+            Self::Encode(detail) => write!(formatter, "Muse tokenization failed: {detail}"),
+            Self::Decode(detail) => write!(formatter, "Muse detokenization failed: {detail}"),
+            Self::Unsupported(detail) => write!(formatter, "unsupported Muse message: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for MuseTokenizerError {}
+
+/// Loaded Muse Glimmer tokenizer.
+pub struct MuseTokenizer {
+    inner: tokenizers::Tokenizer,
+}
+
+impl MuseTokenizer {
+    /// Load a `tokenizer.json` file from a Muse model directory.
+    pub fn from_file(path: &Path) -> Result<Self, MuseTokenizerError> {
+        let inner = tokenizers::from_file(path)
+            .map_err(|error| MuseTokenizerError::Load(error.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    fn options() -> EncodeOptions {
+        EncodeOptions::default().with_add_special_tokens(false)
+    }
+
+    /// Encode text, recognizing Muse added special tokens without adding BOS.
+    pub fn encode(&self, text: &str) -> Result<Vec<TokenId>, MuseTokenizerError> {
+        let encodings = self
+            .inner
+            .encode(text, &Self::options())
+            .wait()
+            .map_err(|error| MuseTokenizerError::Encode(error.to_string()))?;
+        let encoding = encodings
+            .first()
+            .ok_or_else(|| MuseTokenizerError::Encode(String::from("empty encoding")))?;
+        Ok(encoding.ids().iter().map(|id| TokenId::new(*id)).collect())
+    }
+
+    /// Decode token IDs to UTF-8 text using the model's byte-level decoder.
+    pub fn decode(&self, tokens: &[TokenId]) -> Result<String, MuseTokenizerError> {
+        let ids: Vec<u32> = tokens.iter().map(|token| token.value()).collect();
+        self.inner
+            .decode(&ids, &DecodeOptions::default())
+            .map_err(|error| MuseTokenizerError::Decode(error.to_string()))
+    }
+
+    /// Encode a text-only chat using the Muse Glimmer chat markers.
+    pub fn encode_chat(
+        &self,
+        messages: &[Message],
+        add_generation_prompt: bool,
+        current_date: Option<&str>,
+        reasoning_effort: &str,
+    ) -> Result<Vec<TokenId>, MuseTokenizerError> {
+        let rendered = render_chat(
+            messages,
+            add_generation_prompt,
+            current_date,
+            reasoning_effort,
+        )?;
+        self.encode(&rendered)
+    }
+}
+
+fn escape_content(text: &str) -> String {
+    text.replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+}
+
+fn reasoning_strength(effort: &str) -> Result<&'static str, MuseTokenizerError> {
+    match effort {
+        "low" => Ok("8"),
+        "medium" => Ok("32"),
+        "high" => Ok("256"),
+        "xhigh" => Ok("512"),
+        other => Err(MuseTokenizerError::Unsupported(format!(
+            "unsupported reasoning_effort {other:?}"
+        ))),
+    }
+}
+
+fn message_text(message: &Message) -> Result<String, MuseTokenizerError> {
+    let parts = message
+        .content_text()
+        .map_err(|error| MuseTokenizerError::Unsupported(error.to_string()))?;
+    Ok(parts.join(""))
+}
+
+/// Render the text-only subset of Muse Glimmer 1.5's chat template.
+///
+/// Tools, images and video are rejected by the caller's unsupported-content
+/// checks; this renderer covers system/developer/user/assistant text messages.
+pub fn render_chat(
+    messages: &[Message],
+    add_generation_prompt: bool,
+    current_date: Option<&str>,
+    reasoning_effort: &str,
+) -> Result<String, MuseTokenizerError> {
+    let strength = reasoning_strength(reasoning_effort)?;
+    let mut output = String::from("<|begin_of_text|>");
+    let mut rest = messages;
+    let mut instructions: Option<String> = None;
+    if let Some(first) = messages.first()
+        && matches!(first.role_ref(), Role::System | Role::Developer)
+    {
+        let mut text = escape_content(&message_text(first)?);
+        text = text
+            .replace("Reasoning effort", "Reasoning strength")
+            .replace("Reasoning Effort", "Reasoning Strength")
+            .replace("reasoning effort", "reasoning strength")
+            .replace("REASONING EFFORT", "REASONING STRENGTH");
+        instructions = Some(text);
+        rest = &messages[1..];
+    }
+    let mut system_parts: Vec<String> = Vec::new();
+    system_parts.push(String::from(
+        "You are an open source large language model trained by Meta Superintelligence Labs",
+    ));
+    system_parts.push(String::from("Knowledge cutoff: 2026-02-28."));
+    if let Some(date) = current_date {
+        system_parts.push(format!("Current date: {date}."));
+    }
+    let strength_present = instructions
+        .as_deref()
+        .map(|text| text.to_ascii_lowercase().contains("reasoning strength:"))
+        .unwrap_or(false);
+    if let Some(text) = instructions {
+        system_parts.push(text);
+    }
+    if !strength_present {
+        system_parts.push(format!("Reasoning strength: {strength}."));
+    }
+    system_parts.push(String::from(
+        "Use the appropriate recipient for each message:\n\n\
+- \"self\": private reasoning and tool planning.\n\
+- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n\
+- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n\
+# Valid recipients: \"self\", \"commentary\", \"user\".",
+    ));
+    output.push_str("<|start|>system<|message|>");
+    output.push_str(&system_parts.join("\n\n"));
+    output.push_str("<|eot|>");
+    for message in rest {
+        let body = message_text(message)?;
+        if matches!(message.role_ref(), Role::Tool) {
+            return Err(MuseTokenizerError::Unsupported(String::from(
+                "tool messages are not yet supported in Muse chat",
+            )));
+        }
+        if message.tool_call_count() > 0 {
+            return Err(MuseTokenizerError::Unsupported(String::from(
+                "assistant tool calls are not yet supported in Muse chat",
+            )));
+        }
+        match message.role_ref() {
+            Role::System | Role::Developer => {
+                let role = if matches!(message.role_ref(), Role::System) {
+                    "system"
+                } else {
+                    "developer"
+                };
+                output.push_str("<|start|>");
+                output.push_str(role);
+                output.push_str("<|message|>");
+                output.push_str(&escape_content(&body));
+                output.push_str("<|eot|>");
+            }
+            Role::User => {
+                output.push_str("<|start|>user<|message|>");
+                output.push_str(&escape_content(&body));
+                output.push_str("<|eot|>");
+            }
+            Role::Assistant => {
+                if let Some(reasoning) = message.reasoning_text()
+                    && !reasoning.is_empty()
+                {
+                    output.push_str("<|start|>assistant to=self<|message|>");
+                    output.push_str(&escape_content(reasoning));
+                    output.push_str("<|eom|>");
+                }
+                if !body.is_empty() || message.reasoning_text().is_none() {
+                    output.push_str("<|start|>assistant to=user");
+                    output.push_str("<|message|>");
+                    output.push_str(&escape_content(&body));
+                    output.push_str("<|eot|>");
+                }
+            }
+            Role::Tool => unreachable!(),
+        }
+    }
+    if add_generation_prompt {
+        output.push_str("<|start|>assistant");
+    }
+    Ok(output)
+}
+
+/// Muse stop token IDs from generation_config.json (EOS and EOT).
+pub fn stop_token_ids() -> [TokenId; 2] {
+    [TokenId::new(MUSE_EOS_ID), TokenId::new(MUSE_EOT_ID)]
+}
+
+/// True when an ID is one of the Muse stop IDs.
+pub fn is_stop_token(token: &TokenId) -> bool {
+    token.value() == MUSE_EOS_ID || token.value() == MUSE_EOT_ID
+}
+
+/// True when an ID is inside the Muse vocabulary including added tokens.
+pub fn is_valid_token(token: &TokenId) -> bool {
+    token.value() < MUSE_VOCAB_SIZE
+}
+
+/// Convert a tokenizer error into the shared CLI tokenizer error type.
+pub fn map_error(error: MuseTokenizerError) -> TokenizerError {
+    match error {
+        MuseTokenizerError::Decode(_) => TokenizerError::InvalidUtf8,
+        _ => TokenizerError::UnsupportedMode,
+    }
+}
