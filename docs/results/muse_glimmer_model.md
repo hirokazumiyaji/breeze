@@ -34,9 +34,9 @@
 
 - `cargo test -p breeze-models --test muse_glimmer` passes 3 tests.
 - `cargo test -p breeze-cli --test muse_tokenizer` passes 3 tests,
-  `cargo test -p breeze-cli --test muse_run` passes 2 tests,
-  `cargo test -p breeze-cli --test muse_bench` passes 1 test, and
-  `cargo test -p breeze-cli --features serve,structured --test muse_serve`
+  `cargo test -p breeze-cli --test muse_run` passes 3 tests (dense and INT4
+  tiny fixtures), `cargo test -p breeze-cli --test muse_bench` passes 1 test,
+  and `cargo test -p breeze-cli --features serve,structured --test muse_serve`
   passes 1 test.
 - The tiny config uses 4 layers, hidden 16, 4 Q heads, 2 KV heads, head width 4,
   intermediate 24, vocab 32 and window 3; expected logits are stored in the test
@@ -47,10 +47,14 @@
 - This is the portable text-only model core plus tokenizer, loader and
   `run`/`bench`/`serve` integration. Tool use, images/video and the full
   multimodal projectors are not implemented.
-- The safetensors loader materializes Muse weights as f32. A production BF16
-  Muse checkpoint (~60 GB) cannot fit in the 48 GiB M3 Max this way; quantized
-  or streamed weight loading and Metal kernels are still required for real-size
-  runs. Tiny fixtures and sharded-index parsing are supported.
+- The BF16 safetensors path materializes weights as f32 and cannot fit a
+  production Muse checkpoint in 48 GiB. The packed INT4 path does fit: Meta's
+  `Muse-Glimmer-1.5-30B-INT4` (4 shards, ~16 GB) loaded on the M3 Max and ran
+  `breeze bench --prompt-len 2 --gen-len 1 --runs 1 --context 64 --json`:
+  56.72 s wall, 13.9 GB RSS, 1 committed token (CPU reference, f32
+  activations). INT8 activation quantization, Metal kernels and batched
+  prefill are still required for practical speed and quality parity with the
+  trained QAT setup. Tiny fixtures and sharded-index parsing are supported.
 - Muse Glimmer 1.5 production weights are BF16 (~60 GB) and exceed the 48 GiB
   M3 Max unified-memory budget when materialized as f32; quantized/streamed
   loading and the Metal kernels remain a separate implementation step.

@@ -8,7 +8,7 @@ use breeze_core::quant::bf16_to_f32;
 use breeze_core::tensor::ByteRange;
 use breeze_models::muse_glimmer::config::{ConfigError, MuseGlimmerConfig, RawMuseGlimmerConfig};
 use breeze_models::muse_glimmer::forward::MuseModel;
-use breeze_models::muse_glimmer::weights::{MuseLayerWeights, MuseWeights};
+use breeze_models::muse_glimmer::weights::{MuseLayerWeights, MuseMatrix, MuseWeights};
 
 use crate::backend::{BackendError, read_contained_text};
 use crate::json::JsonValue;
@@ -437,77 +437,85 @@ fn layer_weights(
             &field("post_feedforward_layernorm.weight"),
             hidden,
         )?,
-        q_proj: read_tensor(
+        q_proj: MuseMatrix::dense(read_tensor(
             shards,
             &field("self_attn.q_proj.weight"),
             shape_elements(&[q_dim, hidden])?,
-        )?,
-        k_proj: read_tensor(
+        )?),
+        k_proj: MuseMatrix::dense(read_tensor(
             shards,
             &field("self_attn.k_proj.weight"),
             shape_elements(&[kv_dim, hidden])?,
-        )?,
-        v_proj: read_tensor(
+        )?),
+        v_proj: MuseMatrix::dense(read_tensor(
             shards,
             &field("self_attn.v_proj.weight"),
             shape_elements(&[kv_dim, hidden])?,
-        )?,
-        o_proj: read_tensor(
+        )?),
+        o_proj: MuseMatrix::dense(read_tensor(
             shards,
             &field("self_attn.o_proj.weight"),
             shape_elements(&[hidden, q_dim])?,
-        )?,
-        attention_gate: read_tensor(
+        )?),
+        attention_gate: MuseMatrix::dense(read_tensor(
             shards,
             &field("self_attn.gate_proj.weight"),
             shape_elements(&[q_dim, hidden])?,
-        )?,
-        mlp_gate: read_tensor(
+        )?),
+        mlp_gate: MuseMatrix::dense(read_tensor(
             shards,
             &field("mlp.gate_proj.weight"),
             shape_elements(&[intermediate, hidden])?,
-        )?,
-        mlp_up: read_tensor(
+        )?),
+        mlp_up: MuseMatrix::dense(read_tensor(
             shards,
             &field("mlp.up_proj.weight"),
             shape_elements(&[intermediate, hidden])?,
-        )?,
-        mlp_down: read_tensor(
+        )?),
+        mlp_down: MuseMatrix::dense(read_tensor(
             shards,
             &field("mlp.down_proj.weight"),
             shape_elements(&[hidden, intermediate])?,
-        )?,
+        )?),
     })
 }
 
 pub fn load_muse(directory: &Path) -> Result<LoadedMuse, BackendError> {
     let config = load_config(directory)?;
-    let shards = open_shards(directory)?;
-    let vocab = config.vocab_size();
-    let hidden = config.hidden_size();
-    let intermediate = config.intermediate_size();
-    let q_dim = config.num_attention_heads() * config.head_dim();
-    let kv_dim = config.num_key_value_heads() * config.head_dim();
-    let mut layers = Vec::with_capacity(config.num_hidden_layers());
-    for index in 0..config.num_hidden_layers() {
-        layers.push(layer_weights(
-            &shards,
-            index,
-            hidden,
-            intermediate,
-            q_dim,
-            kv_dim,
-        )?);
-    }
-    let weights = MuseWeights {
-        embed_tokens: read_tensor(
-            &shards,
-            "model.language_model.embed_tokens.weight",
-            shape_elements(&[vocab, hidden])?,
-        )?,
-        lm_head: read_tensor(&shards, "lm_head.weight", shape_elements(&[vocab, hidden])?)?,
-        final_norm: read_tensor(&shards, "model.language_model.norm.weight", hidden)?,
-        layers,
+    let weights = if crate::muse_int4::is_int4_model(directory)? {
+        crate::muse_int4::load_weights(directory, &config)?
+    } else {
+        let shards = open_shards(directory)?;
+        let vocab = config.vocab_size();
+        let hidden = config.hidden_size();
+        let intermediate = config.intermediate_size();
+        let q_dim = config.num_attention_heads() * config.head_dim();
+        let kv_dim = config.num_key_value_heads() * config.head_dim();
+        let mut layers = Vec::with_capacity(config.num_hidden_layers());
+        for index in 0..config.num_hidden_layers() {
+            layers.push(layer_weights(
+                &shards,
+                index,
+                hidden,
+                intermediate,
+                q_dim,
+                kv_dim,
+            )?);
+        }
+        MuseWeights {
+            embed_tokens: MuseMatrix::dense(read_tensor(
+                &shards,
+                "model.language_model.embed_tokens.weight",
+                shape_elements(&[vocab, hidden])?,
+            )?),
+            lm_head: MuseMatrix::dense(read_tensor(
+                &shards,
+                "lm_head.weight",
+                shape_elements(&[vocab, hidden])?,
+            )?),
+            final_norm: read_tensor(&shards, "model.language_model.norm.weight", hidden)?,
+            layers,
+        }
     };
     let model = MuseModel::new(config, weights)?;
     let tokenizer = MuseTokenizer::from_file(&directory.join("tokenizer.json"))

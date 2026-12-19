@@ -1,8 +1,11 @@
+use breeze_core::quant::f32_to_f16;
 use breeze_models::muse_glimmer::config::{
     ConfigError, LayerType, MuseGlimmerConfig, RawMuseGlimmerConfig,
 };
 use breeze_models::muse_glimmer::forward::MuseModel;
-use breeze_models::muse_glimmer::weights::{MuseLayerWeights, MuseWeights};
+use breeze_models::muse_glimmer::weights::{
+    MuseLayerWeights, MuseMatrix, MuseQuantMatrix, MuseWeights,
+};
 use breeze_models::{Model, ModelError};
 
 const VOCAB: usize = 32;
@@ -71,19 +74,19 @@ fn tiny_weights() -> MuseWeights {
             post_attention_layernorm: take(&mut offset, HIDDEN),
             pre_feedforward_layernorm: take(&mut offset, HIDDEN),
             post_feedforward_layernorm: take(&mut offset, HIDDEN),
-            q_proj: take(&mut offset, Q_DIM * HIDDEN),
-            k_proj: take(&mut offset, KV_DIM * HIDDEN),
-            v_proj: take(&mut offset, KV_DIM * HIDDEN),
-            o_proj: take(&mut offset, HIDDEN * Q_DIM),
-            attention_gate: take(&mut offset, Q_DIM * HIDDEN),
-            mlp_gate: take(&mut offset, INTERMEDIATE * HIDDEN),
-            mlp_up: take(&mut offset, INTERMEDIATE * HIDDEN),
-            mlp_down: take(&mut offset, HIDDEN * INTERMEDIATE),
+            q_proj: MuseMatrix::dense(take(&mut offset, Q_DIM * HIDDEN)),
+            k_proj: MuseMatrix::dense(take(&mut offset, KV_DIM * HIDDEN)),
+            v_proj: MuseMatrix::dense(take(&mut offset, KV_DIM * HIDDEN)),
+            o_proj: MuseMatrix::dense(take(&mut offset, HIDDEN * Q_DIM)),
+            attention_gate: MuseMatrix::dense(take(&mut offset, Q_DIM * HIDDEN)),
+            mlp_gate: MuseMatrix::dense(take(&mut offset, INTERMEDIATE * HIDDEN)),
+            mlp_up: MuseMatrix::dense(take(&mut offset, INTERMEDIATE * HIDDEN)),
+            mlp_down: MuseMatrix::dense(take(&mut offset, HIDDEN * INTERMEDIATE)),
         });
     }
     MuseWeights {
-        embed_tokens,
-        lm_head,
+        embed_tokens: MuseMatrix::dense(embed_tokens),
+        lm_head: MuseMatrix::dense(lm_head),
         final_norm,
         layers,
     }
@@ -299,6 +302,35 @@ fn invalid_inputs_context_and_weights_are_rejected() {
     let mut long = model.start().expect("long state");
     assert_eq!(model.advance(&mut long, &[1; 32]).err(), None);
     let mut weights = tiny_weights();
-    weights.layers[0].q_proj.pop();
+    let dense = match weights.layers[0].q_proj {
+        MuseMatrix::Dense(ref mut values) => values,
+        MuseMatrix::Quant(_) => panic!("tiny weights are dense"),
+    };
+    dense.pop();
     assert!(MuseModel::new(tiny_config(), weights).is_err());
+}
+
+#[test]
+fn packed_int4_matrix_dequantizes_and_matmuls() {
+    let columns = 256;
+    let packed = vec![0x21_u8; columns / 2];
+    let scale = f32_to_f16(0.5);
+    let offset = f32_to_f16(1.0);
+    let matrix = MuseQuantMatrix::new(1, columns, packed, vec![scale], vec![offset])
+        .expect("quantized matrix");
+    let input = vec![1.0_f32; columns];
+    let mut output = vec![0.0_f32; 1];
+    let wrapped = MuseMatrix::Quant(matrix);
+    wrapped.matvec(&input, &mut output).expect("matvec");
+    let expected = 128.0_f32 * ((1.0 + 1.0) + (2.0 + 1.0)) * 0.5;
+    assert!(
+        (output[0] - expected).abs() < 1e-4,
+        "{} vs {}",
+        output[0],
+        expected
+    );
+    let row = wrapped.row(0, columns).expect("row");
+    assert_eq!(row.len(), columns);
+    assert!((row[0] - 1.0).abs() < 1e-6);
+    assert!((row[1] - 1.5).abs() < 1e-6);
 }
