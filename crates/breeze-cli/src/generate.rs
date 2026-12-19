@@ -12,6 +12,7 @@ use breeze_core::session::{Command, Session, decide};
 use breeze_models::Logits;
 use breeze_models::Model;
 use breeze_models::ModelError;
+use breeze_models::muse_glimmer::forward::MuseState;
 use breeze_models::qwen4::forward::Qwen4State;
 #[cfg(feature = "structured")]
 use breeze_models::qwen4::mtp::SpeculativeState;
@@ -108,20 +109,41 @@ pub fn greedy_token_masked(logits: &Logits, valid_count: usize) -> Result<u32, G
         .ok_or(GenerateError::InvalidInput)
 }
 
+/// Per-model generation state exposes its committed position.
+pub trait StateCursor {
+    fn cursor(&self) -> usize;
+}
+
+impl StateCursor for Qwen4State {
+    fn cursor(&self) -> usize {
+        Qwen4State::cursor(self)
+    }
+}
+
+impl StateCursor for MuseState {
+    fn cursor(&self) -> usize {
+        self.position()
+    }
+}
+
 /// Choose the largest finite logit, breaking ties by smallest token ID.
 pub fn greedy_token(logits: &Logits) -> Result<u32, GenerateError> {
     greedy_token_masked(logits, logits.len())
 }
 
 /// Generate greedily from token IDs using the pure transition API.
-pub fn generate_greedy<M: Model<State = Qwen4State>>(
+pub fn generate_greedy<M, S>(
     model: &mut M,
-    state: &mut Qwen4State,
+    state: &mut S,
     prompt: &[u32],
     max_tokens: usize,
     stop_ids: &[u32],
     cancel: &AtomicBool,
-) -> Result<Generated, GenerateError> {
+) -> Result<Generated, GenerateError>
+where
+    M: Model<State = S>,
+    S: StateCursor,
+{
     let (generated, _) = generate_greedy_timed(
         model,
         state,
@@ -154,9 +176,9 @@ fn build_timings(
     }
 }
 
-fn generate_greedy_timed<M, F>(
+fn generate_greedy_timed<M, S, F>(
     model: &mut M,
-    state: &mut Qwen4State,
+    state: &mut S,
     prompt: &[u32],
     max_tokens: usize,
     stop_ids: &[u32],
@@ -164,7 +186,8 @@ fn generate_greedy_timed<M, F>(
     on_token: &mut F,
 ) -> Result<(Generated, GenerationTimings), GenerateError>
 where
-    M: Model<State = Qwen4State>,
+    M: Model<State = S>,
+    S: StateCursor,
     F: FnMut(u32) -> bool + ?Sized,
 {
     let start = Instant::now();
@@ -489,11 +512,14 @@ pub fn generate_constrained_verified<M: Model>(
 }
 
 /// Single model-owning worker processing greedy requests sequentially.
-pub struct Worker<M: Model<State = Qwen4State>> {
+pub struct Worker<M: Model> {
     model: M,
 }
 
-impl<M: Model<State = Qwen4State>> Worker<M> {
+impl<M: Model> Worker<M>
+where
+    M::State: StateCursor,
+{
     pub fn new(model: M) -> Self {
         Self { model }
     }

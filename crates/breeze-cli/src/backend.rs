@@ -188,7 +188,11 @@ impl WeightSource for ShardWeightSource {
     }
 }
 
-fn read_contained_text(directory: &Path, name: &str, limit: u64) -> Result<String, BackendError> {
+pub(crate) fn read_contained_text(
+    directory: &Path,
+    name: &str,
+    limit: u64,
+) -> Result<String, BackendError> {
     let root = fs::canonicalize(directory).map_err(|error| BackendError::Io(error.to_string()))?;
     let path = directory.join(name);
     let canonical = fs::canonicalize(&path).map_err(|error| BackendError::Io(error.to_string()))?;

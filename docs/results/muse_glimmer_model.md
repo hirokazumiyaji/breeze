@@ -20,19 +20,33 @@
   tiny-model logits against the Python reference across prefill, decode,
   multi-token and checkpoint/restore paths, sliding-window behavior, and invalid
   input/context/weight rejection (3 integration tests).
+- `crates/breeze-cli/src/muse_tokenizer.rs` loads Muse's `tokenizer.json`
+  through the host `tokenizers` crate, recognizes the 200k BPE vocabulary plus
+  2048 added tokens, and renders the text-only Muse chat markers.
+- `crates/breeze-cli/src/muse_backend.rs` parses Muse `config.json`, loads
+  BF16 safetensors (single-file or sharded index) into validated dense weights,
+  and `breeze run` dispatches to the Muse path when `config.json` identifies a
+  Muse model. `fixtures/muse/` holds a tiny config/weights/tokenizer fixture;
+  `crates/breeze-cli/tests/muse_run.rs` exercises loading and generation
+  through `breeze run`.
 
 ## Verified
 
 - `cargo test -p breeze-models --test muse_glimmer` passes 3 tests.
+- `cargo test -p breeze-cli --test muse_tokenizer` passes 3 tests, and
+  `cargo test -p breeze-cli --test muse_run` passes 2 tests.
 - The tiny config uses 4 layers, hidden 16, 4 Q heads, 2 KV heads, head width 4,
   intermediate 24, vocab 32 and window 3; expected logits are stored in the test
   from the Python reference.
 
 ## Limits / next steps
 
-- This is the portable text-only model core. It is not yet wired into the CLI
-  (`run`, `bench`, `serve`), the tokenizer/chat encoder, or the safetensors /
-  converted-artifact loader.
+- This is the portable text-only model core plus tokenizer and the `breeze run`
+  path. It is not yet wired into `bench` or `serve`; those remain Qwen4-only.
+- The safetensors loader materializes Muse weights as f32. A production BF16
+  Muse checkpoint (~60 GB) cannot fit in the 48 GiB M3 Max this way; quantized
+  or streamed weight loading is still required for real-size runs. Tiny
+  fixtures and sharded-index parsing are supported.
 - Muse Glimmer 1.5 production weights are BF16 (~60 GB) and exceed the 48 GiB
   M3 Max unified-memory budget when materialized as f32; quantized/streamed
   loading and the Metal kernels remain a separate implementation step.
