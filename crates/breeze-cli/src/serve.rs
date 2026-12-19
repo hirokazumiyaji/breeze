@@ -17,11 +17,12 @@ use crate::api::{
     response_stream_headers,
 };
 use crate::backend::LoadedModel;
-use crate::generate::{FinishReason, GenerateError, Worker};
+use crate::generate::{FinishReason, GenerateError, StateCursor, Worker};
 use crate::muse_backend::{is_muse_model, load_muse};
 use crate::muse_tokenizer::{MuseTokenizer, stop_token_ids as muse_stop_token_ids};
 use crate::sse::{render_content_chunk, render_diagnostics_chunk, render_tool_chunk};
 use crate::tokenizer::{Message, TokenId, Utf8Decoder, encode_chat, stop_token_ids};
+use breeze_models::Model;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ServeError {
@@ -838,23 +839,35 @@ impl ChatBackend for WorkerBackend {
 }
 
 /// Streaming backend for a loaded Muse Glimmer text model.
-pub struct MuseBackend {
-    worker: Worker<breeze_models::muse_glimmer::forward::MuseModel>,
+pub struct MuseBackend<M: Model> {
+    worker: Worker<M>,
     tokenizer: MuseTokenizer,
     model_id: String,
 }
 
-impl MuseBackend {
+impl MuseBackend<breeze_models::muse_glimmer::forward::MuseModel> {
     pub fn new(loaded: crate::muse_backend::LoadedMuse, model_id: String) -> Self {
+        Self::new_loaded(loaded.model, loaded.tokenizer, model_id)
+    }
+}
+
+impl<M: Model> MuseBackend<M>
+where
+    M::State: StateCursor,
+{
+    pub fn new_loaded(model: M, tokenizer: MuseTokenizer, model_id: String) -> Self {
         Self {
-            worker: Worker::new(loaded.model),
-            tokenizer: loaded.tokenizer,
+            worker: Worker::new(model),
+            tokenizer,
             model_id,
         }
     }
 }
 
-impl ChatBackend for MuseBackend {
+impl<M: Model + Send> ChatBackend for MuseBackend<M>
+where
+    M::State: StateCursor,
+{
     fn model_id(&self) -> String {
         String::from(self.model_id.as_str())
     }
@@ -946,6 +959,36 @@ impl ChatBackend for MuseBackend {
             finish_reason,
             diagnostics: Some(diagnostics),
         })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn start_muse_server(
+    backend: Box<dyn ChatBackend>,
+    bind: Option<std::net::SocketAddr>,
+    uds: Option<std::path::PathBuf>,
+) -> i32 {
+    let config = ServerConfig {
+        bind,
+        uds,
+        max_queue: MAX_QUEUE,
+    };
+    match start(backend, config) {
+        Ok(server) => {
+            if let Some(address) = server.tcp_addr() {
+                println!("listening on http://{address}");
+            }
+            if let Some(path) = server.uds_path() {
+                println!("listening on unix://{}", path.display());
+            }
+            loop {
+                thread::park();
+            }
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
     }
 }
 
@@ -1076,8 +1119,42 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     };
     let backend: Box<dyn ChatBackend> = if muse {
+        #[cfg(target_os = "macos")]
+        {
+            let metal = match std::env::var("BREEZE_MUSE_BACKEND") {
+                Ok(value) => value != "cpu",
+                Err(_) => true,
+            };
+            if metal {
+                match crate::muse_metal_forward::load_muse_metal(&arguments.model) {
+                    Ok(loaded) => {
+                        return start_muse_server(
+                            Box::new(MuseBackend::new_loaded(
+                                loaded.model,
+                                loaded.tokenizer,
+                                model_id,
+                            )),
+                            bind,
+                            uds,
+                        );
+                    }
+                    Err(error)
+                        if std::env::var("BREEZE_MUSE_BACKEND").ok().as_deref()
+                            == Some("metal") =>
+                    {
+                        eprintln!("{error}");
+                        return 1;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
         match load_muse(&arguments.model) {
-            Ok(loaded) => Box::new(MuseBackend::new(loaded, model_id)),
+            Ok(loaded) => Box::new(MuseBackend::new_loaded(
+                loaded.model,
+                loaded.tokenizer,
+                model_id,
+            )),
             Err(error) => {
                 eprintln!("{error}");
                 return 1;

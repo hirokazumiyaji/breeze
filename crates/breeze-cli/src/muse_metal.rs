@@ -1,8 +1,9 @@
 //! Muse Glimmer weights prepared for Breeze's Metal GEMV contract.
 
 use breeze_core::linear::{LinearError, Matrix, MatrixSource};
-use breeze_core::quant::{Encoding, pack_row};
-use breeze_models::muse_glimmer::weights::MuseMatrix;
+use breeze_core::quant::{Encoding, pack_row, unpack_row};
+use breeze_models::muse_glimmer::config::MuseGlimmerConfig;
+use breeze_models::muse_glimmer::weights::{MuseLayerWeights, MuseMatrix, MuseWeights};
 
 use crate::backend::BackendError;
 
@@ -28,15 +29,68 @@ impl AffineMatrix {
             .checked_mul(row_stride)
             .ok_or_else(|| BackendError::Io(String::from("affine matrix size overflow")))?;
         let mut bytes = vec![0_u8; total];
-        for row in 0..rows {
-            let values = matrix.row(row, columns)?;
-            let start = row * row_stride;
-            pack_row(
-                &values,
-                Encoding::affine4(),
-                &mut bytes[start..start + row_stride],
-            )
-            .map_err(|error| BackendError::Io(format!("affine row packing failed: {error}")))?;
+        let threads = if rows
+            .checked_mul(columns)
+            .is_some_and(|elements| elements >= 1_000_000)
+        {
+            std::thread::available_parallelism()
+                .map(|parallelism| parallelism.get())
+                .unwrap_or(1)
+                .min(rows)
+        } else {
+            1
+        };
+        if threads <= 1 {
+            for row in 0..rows {
+                let values = matrix.row(row, columns)?;
+                let start = row * row_stride;
+                pack_row(
+                    &values,
+                    Encoding::affine4(),
+                    &mut bytes[start..start + row_stride],
+                )
+                .map_err(|error| BackendError::Io(format!("affine row packing failed: {error}")))?;
+            }
+        } else {
+            let rows_per_chunk = rows.div_ceil(threads);
+            let chunk_bytes = rows_per_chunk
+                .checked_mul(row_stride)
+                .ok_or_else(|| BackendError::Io(String::from("affine chunk overflow")))?;
+            let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for (chunk_index, chunk) in bytes.chunks_mut(chunk_bytes).enumerate() {
+                    let first_row = chunk_index * rows_per_chunk;
+                    let rows_in_chunk = rows_in_chunk(rows, first_row, rows_per_chunk);
+                    let handle = scope.spawn(move || -> Result<(), String> {
+                        for local_row in 0..rows_in_chunk {
+                            let row = first_row + local_row;
+                            let values = matrix
+                                .row(row, columns)
+                                .map_err(|error| error.to_string())?;
+                            let start = local_row * row_stride;
+                            pack_row(
+                                &values,
+                                Encoding::affine4(),
+                                &mut chunk[start..start + row_stride],
+                            )
+                            .map_err(|error| format!("affine row packing failed: {error}"))?;
+                        }
+                        Ok(())
+                    });
+                    handles.push(handle);
+                }
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(String::from("affine conversion thread panicked"))
+                        })
+                    })
+                    .collect()
+            });
+            for result in results {
+                result.map_err(BackendError::Io)?;
+            }
         }
         Ok(Self {
             rows,
@@ -64,6 +118,62 @@ impl AffineMatrix {
 
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+
+    pub fn row_values(&self, row: usize) -> Result<Vec<f32>, BackendError> {
+        if row >= self.rows {
+            return Err(BackendError::Io(String::from("affine row out of range")));
+        }
+        let encoding = Encoding::affine4();
+        let row_stride = encoding
+            .row_bytes(self.columns)
+            .map_err(|error| BackendError::Io(format!("affine row stride failed: {error}")))?;
+        let start = row * row_stride;
+        let mut values = vec![0.0_f32; self.columns];
+        unpack_row(
+            &self.bytes[start..start + row_stride],
+            self.columns,
+            Encoding::affine4(),
+            &mut values,
+        )
+        .map_err(|error| BackendError::Io(format!("affine row unpack failed: {error}")))?;
+        Ok(values)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn linear(
+        &self,
+        executor: &mut breeze_metal::GemvExecutor,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), breeze_metal::GemvError> {
+        use breeze_core::linear::Activations;
+        let matrix = self.matrix()?;
+        let mut input_host = Vec::with_capacity(input.len());
+        input_host.extend_from_slice(input);
+        executor.linear(
+            &matrix,
+            &self.source(),
+            &Activations::new(&mut input_host),
+            &mut Activations::new(output),
+        )?;
+        Ok(())
+    }
+}
+
+fn rows_in_chunk(total: usize, first: usize, rows_per_chunk: usize) -> usize {
+    if first >= total {
+        0
+    } else {
+        rows_per_chunk.min(total - first)
     }
 }
 
@@ -111,5 +221,90 @@ impl MatrixSource for AffineMatrixSource<'_> {
             .ok_or(LinearError::InvalidSource)?;
         destination.copy_from_slice(source);
         Ok(())
+    }
+}
+
+/// Converted layer weights for a Metal Muse forward.
+pub struct AffineMuseLayerWeights {
+    pub input_layernorm: Vec<f32>,
+    pub post_attention_layernorm: Vec<f32>,
+    pub pre_feedforward_layernorm: Vec<f32>,
+    pub post_feedforward_layernorm: Vec<f32>,
+    pub q_proj: AffineMatrix,
+    pub k_proj: AffineMatrix,
+    pub v_proj: AffineMatrix,
+    pub o_proj: AffineMatrix,
+    pub attention_gate: AffineMatrix,
+    pub mlp_gate: AffineMatrix,
+    pub mlp_up: AffineMatrix,
+    pub mlp_down: AffineMatrix,
+}
+
+/// Complete Muse weight set converted to affine4 for Metal GEMV.
+pub struct AffineMuseWeights {
+    pub embed_tokens: AffineMatrix,
+    pub lm_head: AffineMatrix,
+    pub final_norm: Vec<f32>,
+    pub layers: Vec<AffineMuseLayerWeights>,
+}
+
+impl AffineMuseLayerWeights {
+    fn from_muse(
+        layer: &MuseLayerWeights,
+        hidden: usize,
+        intermediate: usize,
+        q_dim: usize,
+        kv_dim: usize,
+    ) -> Result<Self, BackendError> {
+        Ok(Self {
+            input_layernorm: layer_weights_copy(&layer.input_layernorm),
+            post_attention_layernorm: layer_weights_copy(&layer.post_attention_layernorm),
+            pre_feedforward_layernorm: layer_weights_copy(&layer.pre_feedforward_layernorm),
+            post_feedforward_layernorm: layer_weights_copy(&layer.post_feedforward_layernorm),
+            q_proj: AffineMatrix::from_muse(&layer.q_proj, q_dim, hidden)?,
+            k_proj: AffineMatrix::from_muse(&layer.k_proj, kv_dim, hidden)?,
+            v_proj: AffineMatrix::from_muse(&layer.v_proj, kv_dim, hidden)?,
+            o_proj: AffineMatrix::from_muse(&layer.o_proj, hidden, q_dim)?,
+            attention_gate: AffineMatrix::from_muse(&layer.attention_gate, q_dim, hidden)?,
+            mlp_gate: AffineMatrix::from_muse(&layer.mlp_gate, intermediate, hidden)?,
+            mlp_up: AffineMatrix::from_muse(&layer.mlp_up, intermediate, hidden)?,
+            mlp_down: AffineMatrix::from_muse(&layer.mlp_down, hidden, intermediate)?,
+        })
+    }
+}
+
+fn layer_weights_copy(values: &[f32]) -> Vec<f32> {
+    let mut copy = Vec::with_capacity(values.len());
+    copy.extend_from_slice(values);
+    copy
+}
+
+impl AffineMuseWeights {
+    pub fn from_muse(
+        config: &MuseGlimmerConfig,
+        weights: &MuseWeights,
+    ) -> Result<Self, BackendError> {
+        weights.validate(config)?;
+        let hidden = config.hidden_size();
+        let intermediate = config.intermediate_size();
+        let vocab = config.vocab_size();
+        let q_dim = config.num_attention_heads() * config.head_dim();
+        let kv_dim = config.num_key_value_heads() * config.head_dim();
+        let mut layers = Vec::with_capacity(config.num_hidden_layers());
+        for layer in &weights.layers {
+            layers.push(AffineMuseLayerWeights::from_muse(
+                layer,
+                hidden,
+                intermediate,
+                q_dim,
+                kv_dim,
+            )?);
+        }
+        Ok(Self {
+            embed_tokens: AffineMatrix::from_muse(&weights.embed_tokens, vocab, hidden)?,
+            lm_head: AffineMatrix::from_muse(&weights.lm_head, vocab, hidden)?,
+            final_norm: layer_weights_copy(&weights.final_norm),
+            layers,
+        })
     }
 }
