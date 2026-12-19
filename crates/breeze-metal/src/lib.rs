@@ -26,7 +26,7 @@ pub mod upload;
 pub use arena::{Arena, ArenaError, ArenaSlice};
 pub use device::Device;
 #[cfg(target_os = "macos")]
-pub use gemv::{GemvError, GemvExecutor};
+pub use gemv::{GemvError, GemvExecutor, ResidentMatrix};
 pub use pipeline::{DeviceCaps, PipelineError, PipelineId, Policy, Shape, select_pipeline};
 pub use queue::{
     Backend, Batch, GemvBatch, GemvDispatch, GemvEncoding, GemvLeases, GemvTicket, Queue, Ticket,

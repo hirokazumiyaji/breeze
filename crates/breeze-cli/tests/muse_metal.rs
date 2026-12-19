@@ -58,4 +58,14 @@ fn affine4_conversion_runs_metal_gemv() {
     for (got, want) in output.iter().zip(expected.iter()) {
         assert!((got - want).abs() < 1e-3, "{got} vs {want}");
     }
+    let mut resident = executor
+        .load_resident(&matrix, &affine.source())
+        .expect("resident upload");
+    let mut resident_output = vec![0.0_f32; rows];
+    executor
+        .linear_resident(&mut resident, &input_host, &mut resident_output)
+        .expect("resident metal linear");
+    for (got, want) in resident_output.iter().zip(expected.iter()) {
+        assert!((got - want).abs() < 1e-3, "{got} vs {want}");
+    }
 }

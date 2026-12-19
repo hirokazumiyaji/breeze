@@ -14,6 +14,7 @@ use breeze_core::quant::Encoding;
 
 const OUTPUT_GUARD_WORDS: usize = 2;
 const OUTPUT_GUARD_BITS: u32 = 0x7fc0_dead;
+const RESIDENT_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
 /// Failures from the linear operator.
 #[derive(Debug, PartialEq, Eq)]
@@ -276,6 +277,36 @@ impl Ticket {
     }
 }
 
+/// A matrix whose packed rows stay resident in a Metal buffer.
+pub struct ResidentMatrix {
+    rows: usize,
+    columns: usize,
+    row_stride: usize,
+    encoding: GemvEncoding,
+    group: u32,
+    chunks: Vec<ResidentChunk>,
+}
+
+struct ResidentChunk {
+    first_row: usize,
+    rows: usize,
+    buffer: Option<MetalBuffer>,
+}
+
+impl ResidentMatrix {
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+
+    pub fn row_stride(&self) -> usize {
+        self.row_stride
+    }
+}
+
 /// Device-backed linear executor with two bounded upload slots.
 pub struct GemvExecutor {
     device: Device,
@@ -416,6 +447,200 @@ impl GemvExecutor {
             transfer_bytes,
             slot_waits,
             max_in_flight,
+        })
+    }
+    /// Upload all rows of a matrix into resident Metal buffers.
+    pub fn load_resident(
+        &self,
+        matrix: &Matrix,
+        source: &dyn MatrixSource,
+    ) -> Result<ResidentMatrix, GemvError> {
+        let rows = matrix.rows();
+        let columns = matrix.columns();
+        let row_stride = matrix.row_stride();
+        let (encoding, group) = match matrix.encoding() {
+            Encoding::Bf16 => (GemvEncoding::Bf16, 0_u32),
+            Encoding::Affine { bits, group } => {
+                let encoding = match bits {
+                    2 => GemvEncoding::Affine2,
+                    3 => GemvEncoding::Affine3,
+                    4 => GemvEncoding::Affine4,
+                    6 => GemvEncoding::Affine6,
+                    _ => return Err(LinearError::UnsupportedEncoding.into()),
+                };
+                (encoding, u32::from(*group))
+            }
+            _ => return Err(LinearError::UnsupportedEncoding.into()),
+        };
+        let max_workgroups = usize::try_from(self.device.max_workgroups())
+            .map_err(|_| LinearError::InvalidTilePlan)?;
+        let max_rows_by_binding = RESIDENT_CHUNK_BYTES
+            .checked_div(row_stride)
+            .filter(|rows| *rows > 0)
+            .ok_or(LinearError::RowTooLarge {
+                row_bytes: row_stride,
+                slot_bytes: RESIDENT_CHUNK_BYTES,
+            })?;
+        let max_rows = max_workgroups.min(max_rows_by_binding);
+        if max_rows == 0 {
+            return Err(LinearError::InvalidTilePlan.into());
+        }
+        let mut chunks = Vec::new();
+        let mut first_row = 0_usize;
+        while first_row < rows {
+            let chunk_rows = max_rows.min(rows - first_row);
+            let bytes = chunk_rows
+                .checked_mul(row_stride)
+                .ok_or(LinearError::InvalidTilePlan)?;
+            let mut host = vec![0_u8; bytes];
+            source
+                .read_rows(matrix, first_row, &mut host)
+                .map_err(GemvError::Linear)?;
+            validate_tile(matrix, &host)?;
+            let buffer = self
+                .device
+                .create_buffer(bytes as u64, &host)
+                .map_err(GemvError::Metal)?;
+            chunks.push(ResidentChunk {
+                first_row,
+                rows: chunk_rows,
+                buffer: Some(buffer),
+            });
+            first_row += chunk_rows;
+        }
+        Ok(ResidentMatrix {
+            rows,
+            columns,
+            row_stride,
+            encoding,
+            group,
+            chunks,
+        })
+    }
+
+    /// Run one matrix-vector product against resident Metal weights.
+    pub fn linear_resident(
+        &mut self,
+        resident: &mut ResidentMatrix,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<Ticket, GemvError> {
+        if input.len() != resident.columns {
+            return Err(LinearError::InvalidActivations {
+                expected: resident.columns,
+                actual: input.len(),
+            }
+            .into());
+        }
+        if output.len() != resident.rows {
+            return Err(LinearError::InvalidActivations {
+                expected: resident.rows,
+                actual: output.len(),
+            }
+            .into());
+        }
+        let input_bytes = serialize_activations(input, resident.columns)?;
+        let mut tiles = 0_usize;
+        let mut transfer_bytes = 0_usize;
+        for chunk in &mut resident.chunks {
+            let Some(weight_buffer) = chunk.buffer.take() else {
+                return Err(LinearError::InvalidTilePlan.into());
+            };
+            let encoding = match resident.encoding {
+                GemvEncoding::Bf16 => Encoding::Bf16,
+                GemvEncoding::Affine2 => Encoding::Affine {
+                    bits: 2,
+                    group: resident.group as u16,
+                },
+                GemvEncoding::Affine3 => Encoding::Affine {
+                    bits: 3,
+                    group: resident.group as u16,
+                },
+                GemvEncoding::Affine4 => Encoding::Affine {
+                    bits: 4,
+                    group: resident.group as u16,
+                },
+                GemvEncoding::Affine6 => Encoding::Affine {
+                    bits: 6,
+                    group: resident.group as u16,
+                },
+            };
+            let matrix = match Matrix::new(chunk.rows, resident.columns, encoding) {
+                Ok(matrix) => matrix,
+                Err(error) => {
+                    chunk.buffer = Some(weight_buffer);
+                    return Err(GemvError::Linear(error));
+                }
+            };
+            let (input_buffer, output_buffer, params, dispatch) =
+                match prepare_tile(&self.device, &input_bytes, &matrix, chunk.rows) {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        chunk.buffer = Some(weight_buffer);
+                        return Err(error);
+                    }
+                };
+            let batch = GemvBatch {
+                weights: weight_buffer,
+                input: input_buffer,
+                output: output_buffer,
+                params,
+                dispatch,
+            };
+            let ticket = match self.device.queue().submit_gemv_recover(batch) {
+                Ok(ticket) => ticket,
+                Err((error, batch)) => {
+                    chunk.buffer = Some(batch.weights);
+                    return Err(GemvError::Metal(error));
+                }
+            };
+            let leases = ticket.wait().map_err(GemvError::Metal)?;
+            chunk.buffer = Some(leases.weights);
+            let output_bytes = self
+                .device
+                .read_buffer(&leases.output)
+                .map_err(GemvError::Metal)?;
+            let expected = (chunk.rows + OUTPUT_GUARD_WORDS)
+                .checked_mul(4)
+                .ok_or(LinearError::InvalidTilePlan)?;
+            if output_bytes.len() != expected {
+                return Err(GemvError::Metal(crate::MetalError::Backend(String::from(
+                    "resident GEMV output readback size mismatch",
+                ))));
+            }
+            for guard in 0..OUTPUT_GUARD_WORDS {
+                let offset = (chunk.rows + guard) * 4;
+                let bits = u32::from_le_bytes([
+                    output_bytes[offset],
+                    output_bytes[offset + 1],
+                    output_bytes[offset + 2],
+                    output_bytes[offset + 3],
+                ]);
+                if bits != OUTPUT_GUARD_BITS {
+                    return Err(GemvError::Metal(crate::MetalError::Backend(String::from(
+                        "resident GEMV output guard was overwritten",
+                    ))));
+                }
+            }
+            for row in 0..chunk.rows {
+                let offset = row * 4;
+                output[chunk.first_row + row] = f32::from_le_bytes([
+                    output_bytes[offset],
+                    output_bytes[offset + 1],
+                    output_bytes[offset + 2],
+                    output_bytes[offset + 3],
+                ]);
+            }
+            transfer_bytes = transfer_bytes
+                .checked_add(chunk.rows * resident.row_stride)
+                .ok_or(LinearError::InvalidTilePlan)?;
+            tiles += 1;
+        }
+        Ok(Ticket {
+            tiles,
+            transfer_bytes,
+            slot_waits: 0,
+            max_in_flight: 1,
         })
     }
 }

@@ -9,7 +9,7 @@ use breeze_models::{Checkpoint, Logits, Model, ModelError};
 
 use crate::backend::BackendError;
 use crate::muse_backend::{LoadedMuseParts, load_muse_parts};
-use crate::muse_metal::{AffineMatrix, AffineMuseWeights};
+use crate::muse_metal::{AffineMuseWeights, ResidentMuseWeights};
 use crate::muse_tokenizer::MuseTokenizer;
 
 struct LayerCache {
@@ -32,7 +32,7 @@ impl MuseMetalState {
 /// Muse model whose linear projections run through Breeze Metal GEMV.
 pub struct MuseMetalModel {
     config: MuseGlimmerConfig,
-    weights: AffineMuseWeights,
+    weights: ResidentMuseWeights,
     executor: GemvExecutor,
 }
 
@@ -115,12 +115,13 @@ fn tanh_f32(value: f32) -> f32 {
 
 fn linear(
     executor: &mut GemvExecutor,
-    matrix: &AffineMatrix,
+    matrix: &mut breeze_metal::ResidentMatrix,
     input: &[f32],
     output: &mut [f32],
 ) -> Result<(), ModelError> {
-    matrix
-        .linear(executor, input, output)
+    executor
+        .linear_resident(matrix, input, output)
+        .map(|_| ())
         .map_err(|error: GemvError| match error {
             GemvError::Linear(_) | GemvError::Metal(_) => ModelError::InvalidTensor,
         })
@@ -128,7 +129,7 @@ fn linear(
 
 fn process_token(
     config: &MuseGlimmerConfig,
-    weights: &AffineMuseWeights,
+    weights: &mut ResidentMuseWeights,
     executor: &mut GemvExecutor,
     state: &mut MuseMetalState,
     token: u32,
@@ -155,15 +156,15 @@ fn process_token(
         return Err(ModelError::InvalidState);
     }
     for layer_index in 0..layer_count {
-        let layer = &weights.layers[layer_index];
+        let layer = &mut weights.layers[layer_index];
         let normed =
             rms_norm_with_scale(&hidden, &layer.input_layernorm, config.rms_norm_eps(), true);
         let mut q = vec![0.0_f32; q_dim];
-        linear(executor, &layer.q_proj, &normed, &mut q)?;
+        linear(executor, &mut layer.q_proj, &normed, &mut q)?;
         let mut k = vec![0.0_f32; kv_dim];
-        linear(executor, &layer.k_proj, &normed, &mut k)?;
+        linear(executor, &mut layer.k_proj, &normed, &mut k)?;
         let mut v = vec![0.0_f32; kv_dim];
-        linear(executor, &layer.v_proj, &normed, &mut v)?;
+        linear(executor, &mut layer.v_proj, &normed, &mut v)?;
         head_rms_norm(
             &mut q,
             num_heads,
@@ -230,12 +231,12 @@ fn process_token(
             }
         }
         let mut gate = vec![0.0_f32; q_dim];
-        linear(executor, &layer.attention_gate, &normed, &mut gate)?;
+        linear(executor, &mut layer.attention_gate, &normed, &mut gate)?;
         for index in 0..q_dim {
             attention[index] *= sigmoid_f32(gate[index]);
         }
         let mut projected = vec![0.0_f32; hidden_size];
-        linear(executor, &layer.o_proj, &attention, &mut projected)?;
+        linear(executor, &mut layer.o_proj, &attention, &mut projected)?;
         let post_attention = rms_norm_with_scale(
             &projected,
             &layer.post_attention_layernorm,
@@ -252,15 +253,15 @@ fn process_token(
             true,
         );
         let mut gate = vec![0.0_f32; config.intermediate_size()];
-        linear(executor, &layer.mlp_gate, &pre_mlp, &mut gate)?;
+        linear(executor, &mut layer.mlp_gate, &pre_mlp, &mut gate)?;
         let mut up = vec![0.0_f32; config.intermediate_size()];
-        linear(executor, &layer.mlp_up, &pre_mlp, &mut up)?;
+        linear(executor, &mut layer.mlp_up, &pre_mlp, &mut up)?;
         let mut activated = gate;
         for (index, value) in activated.iter_mut().enumerate() {
             *value = silu_f32(*value) * up[index];
         }
         let mut down = vec![0.0_f32; hidden_size];
-        linear(executor, &layer.mlp_down, &activated, &mut down)?;
+        linear(executor, &mut layer.mlp_down, &activated, &mut down)?;
         let post_mlp = rms_norm_with_scale(
             &down,
             &layer.post_feedforward_layernorm,
@@ -307,7 +308,7 @@ fn read_f32(bytes: &[u8], cursor: &mut usize) -> Result<f32, ModelError> {
 impl MuseMetalModel {
     pub fn new(
         config: MuseGlimmerConfig,
-        weights: AffineMuseWeights,
+        weights: ResidentMuseWeights,
         executor: GemvExecutor,
     ) -> Self {
         Self {
@@ -416,7 +417,13 @@ impl MuseMetalModel {
             if state.position >= self.config.max_position_embeddings() {
                 return Err(ModelError::ContextOverflow);
             }
-            last = process_token(&self.config, &self.weights, &mut self.executor, state, *id)?;
+            last = process_token(
+                &self.config,
+                &mut self.weights,
+                &mut self.executor,
+                state,
+                *id,
+            )?;
             state.position += 1;
         }
         let hidden = rms_norm_with_scale(
@@ -428,7 +435,7 @@ impl MuseMetalModel {
         let mut logits = vec![0.0_f32; self.config.vocab_size()];
         linear(
             &mut self.executor,
-            &self.weights.lm_head,
+            &mut self.weights.lm_head,
             &hidden,
             &mut logits,
         )?;
@@ -478,10 +485,12 @@ pub fn load_muse_metal(directory: &std::path::Path) -> Result<LoadedMuseMetal, B
         tokenizer,
     } = load_muse_parts(directory)?;
     let affine = AffineMuseWeights::from_muse(&config, &weights)?;
+    drop(weights);
     let executor = GemvExecutor::open(4 * 1024 * 1024)
         .map_err(|error| BackendError::Budget(format!("Metal GEMV setup failed: {error}")))?;
+    let resident = ResidentMuseWeights::from_affine(&executor, affine)?;
     Ok(LoadedMuseMetal {
-        model: MuseMetalModel::new(config, affine, executor),
+        model: MuseMetalModel::new(config, resident, executor),
         tokenizer,
     })
 }
