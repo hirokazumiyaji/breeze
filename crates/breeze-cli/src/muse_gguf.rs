@@ -1,0 +1,454 @@
+//! GGUF reader and Muse Glimmer text-weight loader.
+//!
+//! Supports the GGUF v3 container used by Unsloth's Muse Glimmer 1.5
+//! `UD-Q4_K_XL` export: F32 norms and GGML Q4_K language matrices. The Q4_K
+//! payload is kept packed and dequantized per row during matvec.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+use breeze_models::ModelError;
+use breeze_models::muse_glimmer::config::MuseGlimmerConfig;
+use breeze_models::muse_glimmer::weights::{
+    MuseGgufMatrix, MuseLayerWeights, MuseMatrix, MuseWeights,
+};
+
+use crate::backend::BackendError;
+
+const GGUF_MAGIC: &[u8; 4] = b"GGUF";
+const MAX_HEADER_BYTES: usize = 256 * 1024 * 1024;
+const GGML_TYPE_F32: u32 = 0;
+const GGML_TYPE_Q4_K: u32 = 12;
+const Q4_K_BLOCK_BYTES: u64 = 144;
+const Q4_K_BLOCK_ELEMENTS: u64 = 256;
+
+struct GgufTensor {
+    dims: Vec<u64>,
+    kind: u32,
+    offset: u64,
+    size: u64,
+}
+
+struct GgufFile {
+    file: File,
+    data_start: u64,
+    tensors: BTreeMap<String, GgufTensor>,
+}
+
+struct HeaderReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> HeaderReader<'a> {
+    fn read(&mut self, count: usize) -> Result<&'a [u8], BackendError> {
+        let end = self
+            .pos
+            .checked_add(count)
+            .ok_or_else(|| BackendError::Json(String::from("GGUF header overflow")))?;
+        if end > self.bytes.len() {
+            return Err(BackendError::Json(String::from(
+                "GGUF header exceeds the supported header read limit",
+            )));
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u32(&mut self) -> Result<u32, BackendError> {
+        let bytes = self.read(4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, BackendError> {
+        let bytes = self.read(8)?;
+        Ok(u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    fn string(&mut self) -> Result<String, BackendError> {
+        let len = self.u64()?;
+        let len = usize::try_from(len)
+            .map_err(|_| BackendError::Json(String::from("GGUF string is too large")))?;
+        let bytes = self.read(len)?;
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    fn skip_string(&mut self) -> Result<(), BackendError> {
+        let len = self.u64()?;
+        let len = usize::try_from(len)
+            .map_err(|_| BackendError::Json(String::from("GGUF string is too large")))?;
+        let _ = self.read(len)?;
+        Ok(())
+    }
+
+    fn skip_scalar(kind: u32) -> Option<usize> {
+        match kind {
+            0 | 1 | 7 => Some(1),
+            2 | 3 => Some(2),
+            4..=6 => Some(4),
+            10..=12 => Some(8),
+            _ => None,
+        }
+    }
+
+    fn skip_value(&mut self, kind: u32) -> Result<(), BackendError> {
+        if let Some(size) = Self::skip_scalar(kind) {
+            let _ = self.read(size)?;
+            return Ok(());
+        }
+        match kind {
+            8 => self.skip_string(),
+            9 => {
+                let element_kind = self.u32()?;
+                let count = self.u64()?;
+                if element_kind == 8 {
+                    for _ in 0..count {
+                        self.skip_string()?;
+                    }
+                } else if let Some(size) = Self::skip_scalar(element_kind) {
+                    let total = count
+                        .checked_mul(size as u64)
+                        .ok_or_else(|| BackendError::Json(String::from("GGUF array overflow")))?;
+                    let total = usize::try_from(total)
+                        .map_err(|_| BackendError::Json(String::from("GGUF array is too large")))?;
+                    let _ = self.read(total)?;
+                } else {
+                    return Err(BackendError::Json(format!(
+                        "unsupported GGUF array element type {element_kind}"
+                    )));
+                }
+                Ok(())
+            }
+            other => Err(BackendError::Json(format!(
+                "unsupported GGUF metadata type {other}"
+            ))),
+        }
+    }
+}
+
+fn tensor_element_count(dims: &[u64]) -> Result<u64, BackendError> {
+    let mut total = 1_u64;
+    for dim in dims {
+        if *dim == 0 {
+            return Err(BackendError::Json(String::from(
+                "GGUF tensor has a zero dimension",
+            )));
+        }
+        total = total
+            .checked_mul(*dim)
+            .ok_or_else(|| BackendError::Json(String::from("GGUF tensor dimension overflow")))?;
+    }
+    Ok(total)
+}
+
+fn parse_header(
+    file: &File,
+    len: u64,
+) -> Result<(BTreeMap<String, GgufTensor>, u64), BackendError> {
+    let read_len = usize::try_from(len.min(MAX_HEADER_BYTES as u64))
+        .map_err(|_| BackendError::Json(String::from("GGUF file is too large")))?;
+    let mut bytes = vec![0_u8; read_len];
+    file.read_exact_at(&mut bytes, 0)
+        .map_err(|error| BackendError::Io(error.to_string()))?;
+    let mut reader = HeaderReader {
+        bytes: &bytes,
+        pos: 0,
+    };
+    if reader.read(4)? != GGUF_MAGIC {
+        return Err(BackendError::Json(String::from("not a GGUF file")));
+    }
+    let version = reader.u32()?;
+    if version != 3 {
+        return Err(BackendError::Json(format!(
+            "unsupported GGUF version {version}"
+        )));
+    }
+    let tensor_count = reader.u64()?;
+    let metadata_count = reader.u64()?;
+    let mut alignment = 32_u64;
+    for _ in 0..metadata_count {
+        let key = reader.string()?;
+        let kind = reader.u32()?;
+        if key == "general.alignment" && kind == 4 {
+            alignment = u64::from(reader.u32()?);
+        } else {
+            reader.skip_value(kind)?;
+        }
+    }
+    if alignment == 0 || !alignment.is_power_of_two() {
+        return Err(BackendError::Json(String::from(
+            "GGUF alignment must be a nonzero power of two",
+        )));
+    }
+    let mut tensors = BTreeMap::new();
+    for _ in 0..tensor_count {
+        let name = reader.string()?;
+        let dimensions = reader.u32()?;
+        let mut dims = Vec::with_capacity(dimensions as usize);
+        for _ in 0..dimensions {
+            dims.push(reader.u64()?);
+        }
+        let kind = reader.u32()?;
+        let offset = reader.u64()?;
+        let elements = tensor_element_count(&dims)?;
+        let size = match kind {
+            GGML_TYPE_F32 => elements
+                .checked_mul(4)
+                .ok_or_else(|| BackendError::Json(String::from("GGUF tensor size overflow")))?,
+            GGML_TYPE_Q4_K => {
+                if elements % Q4_K_BLOCK_ELEMENTS != 0 {
+                    return Err(BackendError::Json(String::from(
+                        "GGUF Q4_K tensor dimension is not a multiple of 256",
+                    )));
+                }
+                (elements / Q4_K_BLOCK_ELEMENTS)
+                    .checked_mul(Q4_K_BLOCK_BYTES)
+                    .ok_or_else(|| BackendError::Json(String::from("GGUF tensor size overflow")))?
+            }
+            other => {
+                return Err(BackendError::Json(format!(
+                    "unsupported GGUF tensor type {other} in {name}"
+                )));
+            }
+        };
+        if tensors
+            .insert(
+                name,
+                GgufTensor {
+                    dims,
+                    kind,
+                    offset,
+                    size,
+                },
+            )
+            .is_some()
+        {
+            return Err(BackendError::Json(String::from(
+                "duplicate GGUF tensor name",
+            )));
+        }
+    }
+    let header_end = reader.pos as u64;
+    let data_start = header_end
+        .checked_add(alignment - 1)
+        .map(|value| value & !(alignment - 1))
+        .ok_or_else(|| BackendError::Json(String::from("GGUF data offset overflow")))?;
+    if data_start > len {
+        return Err(BackendError::Json(String::from("GGUF header is truncated")));
+    }
+    let data_len = len - data_start;
+    for tensor in tensors.values() {
+        let end = tensor
+            .offset
+            .checked_add(tensor.size)
+            .ok_or_else(|| BackendError::Json(String::from("GGUF tensor range overflow")))?;
+        if end > data_len {
+            return Err(BackendError::Json(String::from(
+                "GGUF tensor range exceeds the data section",
+            )));
+        }
+    }
+    Ok((tensors, data_start))
+}
+
+pub(crate) fn find_gguf(directory: &Path) -> Result<Option<PathBuf>, BackendError> {
+    let entries = fs::read_dir(directory).map_err(|error| BackendError::Io(error.to_string()))?;
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| BackendError::Io(error.to_string()))?;
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|value| value.to_str()) != Some("gguf") {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("model.gguf");
+        if name.starts_with("mmproj") || name.starts_with("dflash") {
+            continue;
+        }
+        candidates.push(path);
+    }
+    candidates.sort();
+    match candidates.len() {
+        0 => Ok(None),
+        1 => Ok(candidates.into_iter().next()),
+        _ => Err(BackendError::Io(String::from(
+            "multiple GGUF model files in directory",
+        ))),
+    }
+}
+
+/// True when the directory contains a Muse GGUF model file.
+pub fn is_gguf_model(directory: &Path) -> Result<bool, BackendError> {
+    Ok(find_gguf(directory)?.is_some())
+}
+
+impl GgufFile {
+    fn read_tensor(&self, name: &str, expected_kind: u32) -> Result<Vec<u8>, BackendError> {
+        let tensor = self
+            .tensors
+            .get(name)
+            .ok_or(BackendError::Model(ModelError::MissingTensor))?;
+        if tensor.kind != expected_kind {
+            return Err(BackendError::Model(ModelError::InvalidTensor));
+        }
+        let length = usize::try_from(tensor.size)
+            .map_err(|_| BackendError::Model(ModelError::InvalidTensor))?;
+        let mut bytes = vec![0_u8; length];
+        let offset = self
+            .data_start
+            .checked_add(tensor.offset)
+            .ok_or(BackendError::Model(ModelError::InvalidTensor))?;
+        self.file
+            .read_exact_at(&mut bytes, offset)
+            .map_err(|error| BackendError::Io(error.to_string()))?;
+        Ok(bytes)
+    }
+
+    fn f32_values(&self, name: &str, expected: usize) -> Result<Vec<f32>, BackendError> {
+        let bytes = self.read_tensor(name, GGML_TYPE_F32)?;
+        if bytes.len() != expected * 4 {
+            return Err(BackendError::Model(ModelError::InvalidTensor));
+        }
+        let mut values = Vec::with_capacity(expected);
+        for index in (0..bytes.len()).step_by(4) {
+            let value = f32::from_le_bytes([
+                bytes[index],
+                bytes[index + 1],
+                bytes[index + 2],
+                bytes[index + 3],
+            ]);
+            if !value.is_finite() {
+                return Err(BackendError::Model(ModelError::NonFinite));
+            }
+            values.push(value);
+        }
+        Ok(values)
+    }
+
+    fn matrix(&self, name: &str, rows: usize, columns: usize) -> Result<MuseMatrix, BackendError> {
+        let tensor = self
+            .tensors
+            .get(name)
+            .ok_or(BackendError::Model(ModelError::MissingTensor))?;
+        if tensor.dims.len() != 2
+            || tensor.dims[0] != columns as u64
+            || tensor.dims[1] != rows as u64
+        {
+            return Err(BackendError::Model(ModelError::InvalidTensor));
+        }
+        match tensor.kind {
+            GGML_TYPE_Q4_K => {
+                let bytes = self.read_tensor(name, GGML_TYPE_Q4_K)?;
+                let matrix =
+                    MuseGgufMatrix::from_q4k(rows, columns, bytes).map_err(BackendError::Model)?;
+                Ok(MuseMatrix::Gguf(matrix))
+            }
+            GGML_TYPE_F32 => {
+                let values = self.f32_values(name, rows * columns)?;
+                let matrix =
+                    MuseGgufMatrix::from_f32(rows, columns, values).map_err(BackendError::Model)?;
+                Ok(MuseMatrix::Gguf(matrix))
+            }
+            _ => Err(BackendError::Model(ModelError::InvalidTensor)),
+        }
+    }
+
+    fn validate_qk_norm(
+        &self,
+        name: &str,
+        head_dim: usize,
+        allow_scale: Option<f32>,
+    ) -> Result<(), BackendError> {
+        let Some(tensor) = self.tensors.get(name) else {
+            return Ok(());
+        };
+        if tensor.dims.len() != 1 || tensor.dims[0] != head_dim as u64 {
+            return Err(BackendError::Model(ModelError::InvalidTensor));
+        }
+        let values = self.f32_values(name, head_dim)?;
+        let valid = values.iter().all(|value| {
+            (*value - 1.0).abs() <= 1e-5
+                || allow_scale.is_some_and(|scale| (*value - scale).abs() <= 1e-5)
+        });
+        if !valid {
+            return Err(BackendError::Model(ModelError::InvalidTensor));
+        }
+        Ok(())
+    }
+
+    fn layer_weights(
+        &self,
+        index: usize,
+        config: &MuseGlimmerConfig,
+    ) -> Result<MuseLayerWeights, BackendError> {
+        let hidden = config.hidden_size();
+        let intermediate = config.intermediate_size();
+        let q_dim = config.num_attention_heads() * config.head_dim();
+        let kv_dim = config.num_key_value_heads() * config.head_dim();
+        let head_dim = config.head_dim();
+        let qk_scale_factor = config.qk_scale_factor();
+        let prefix = format!("blk.{index}");
+        self.validate_qk_norm(
+            &format!("{prefix}.attn_q_norm.weight"),
+            head_dim,
+            Some(qk_scale_factor),
+        )?;
+        self.validate_qk_norm(&format!("{prefix}.attn_k_norm.weight"), head_dim, None)?;
+        Ok(MuseLayerWeights {
+            input_layernorm: self.f32_values(&format!("{prefix}.attn_norm.weight"), hidden)?,
+            post_attention_layernorm: self
+                .f32_values(&format!("{prefix}.post_attention_norm.weight"), hidden)?,
+            pre_feedforward_layernorm: self
+                .f32_values(&format!("{prefix}.ffn_norm.weight"), hidden)?,
+            post_feedforward_layernorm: self
+                .f32_values(&format!("{prefix}.post_ffw_norm.weight"), hidden)?,
+            q_proj: self.matrix(&format!("{prefix}.attn_q.weight"), q_dim, hidden)?,
+            k_proj: self.matrix(&format!("{prefix}.attn_k.weight"), kv_dim, hidden)?,
+            v_proj: self.matrix(&format!("{prefix}.attn_v.weight"), kv_dim, hidden)?,
+            o_proj: self.matrix(&format!("{prefix}.attn_output.weight"), hidden, q_dim)?,
+            attention_gate: self.matrix(&format!("{prefix}.attn_gate.weight"), q_dim, hidden)?,
+            mlp_gate: self.matrix(&format!("{prefix}.ffn_gate.weight"), intermediate, hidden)?,
+            mlp_up: self.matrix(&format!("{prefix}.ffn_up.weight"), intermediate, hidden)?,
+            mlp_down: self.matrix(&format!("{prefix}.ffn_down.weight"), hidden, intermediate)?,
+        })
+    }
+}
+
+/// Load Muse Glimmer text weights from the directory's GGUF model file.
+pub fn load_weights(
+    directory: &Path,
+    config: &MuseGlimmerConfig,
+) -> Result<MuseWeights, BackendError> {
+    let path = find_gguf(directory)?
+        .ok_or_else(|| BackendError::Io(String::from("no GGUF model file")))?;
+    let file = File::open(&path).map_err(|error| BackendError::Io(error.to_string()))?;
+    let len = file
+        .metadata()
+        .map_err(|error| BackendError::Io(error.to_string()))?
+        .len();
+    let (tensors, data_start) = parse_header(&file, len)?;
+    let gguf = GgufFile {
+        file,
+        data_start,
+        tensors,
+    };
+    let hidden = config.hidden_size();
+    let vocab = config.vocab_size();
+    let mut layers = Vec::with_capacity(config.num_hidden_layers());
+    for index in 0..config.num_hidden_layers() {
+        layers.push(gguf.layer_weights(index, config)?);
+    }
+    Ok(MuseWeights {
+        embed_tokens: gguf.matrix("token_embd.weight", vocab, hidden)?,
+        lm_head: gguf.matrix("output.weight", vocab, hidden)?,
+        final_norm: gguf.f32_values("output_norm.weight", hidden)?,
+        layers,
+    })
+}

@@ -327,6 +327,7 @@ fn inspect_artifact(directory: &Path) -> Result<ArtifactInfo, BenchError> {
         std::fs::canonicalize(directory).map_err(|error| BenchError::Io(error.to_string()))?;
     let manifest_path = directory.join("breeze.json");
     let converted = manifest_path.exists();
+    let mut gguf_size = 0_u64;
     let (kind, recipe, lossy, manifest_bytes, manifest_name) = if converted {
         let bytes = read_bounded_bytes(&manifest_path, &root, 16 * 1024 * 1024)?;
         let text = std::str::from_utf8(&bytes)
@@ -348,28 +349,40 @@ fn inspect_artifact(directory: &Path) -> Result<ArtifactInfo, BenchError> {
         ("converted", recipe, lossy, bytes, "breeze.json")
     } else {
         let index_path = directory.join("model.safetensors.index.json");
-        let (manifest_name, bytes) = if index_path.is_file() {
+        if let Some(gguf_path) =
+            crate::muse_gguf::find_gguf(directory).map_err(BenchError::Backend)?
+        {
+            let metadata =
+                std::fs::metadata(&gguf_path).map_err(|error| BenchError::Io(error.to_string()))?;
+            gguf_size = metadata.len();
+            let mut bytes = Vec::new();
+            File::open(&gguf_path)
+                .map_err(|error| BenchError::Io(error.to_string()))?
+                .take(64 * 1024 * 1024)
+                .read_to_end(&mut bytes)
+                .map_err(|error| BenchError::Io(error.to_string()))?;
+            ("source", String::from("source"), false, bytes, "model.gguf")
+        } else if index_path.is_file() {
             (
-                "model.safetensors.index.json",
+                "source",
+                String::from("source"),
+                false,
                 read_bounded_bytes(&index_path, &root, 64 * 1024 * 1024)?,
+                "model.safetensors.index.json",
             )
         } else {
             (
-                "model.safetensors",
+                "source",
+                String::from("source"),
+                false,
                 read_bounded_bytes(
                     &directory.join("model.safetensors"),
                     &root,
                     64 * 1024 * 1024,
                 )?,
+                "model.safetensors",
             )
-        };
-        (
-            "source",
-            String::from("source"),
-            false,
-            bytes,
-            manifest_name,
-        )
+        }
     };
     let config_bytes = read_bounded_bytes(&directory.join("config.json"), &root, 1024 * 1024)?;
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
@@ -380,6 +393,10 @@ fn inspect_artifact(directory: &Path) -> Result<ArtifactInfo, BenchError> {
     hash_bytes(&mut hash, &manifest_bytes);
     hash_label(&mut hash, "config.json");
     hash_bytes(&mut hash, &config_bytes);
+    if gguf_size != 0 {
+        hash_label(&mut hash, "gguf_size");
+        hash_bytes(&mut hash, &gguf_size.to_le_bytes());
+    }
     Ok(ArtifactInfo {
         path: directory.display().to_string(),
         kind,

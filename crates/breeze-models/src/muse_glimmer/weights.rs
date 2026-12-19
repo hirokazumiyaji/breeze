@@ -125,10 +125,152 @@ impl MuseQuantMatrix {
     }
 }
 
-/// One text weight matrix, either dense f32 or packed INT4.
+/// One text weight matrix, backed by dense f32, packed INT4 or GGUF data.
 pub enum MuseMatrix {
     Dense(Vec<f32>),
     Quant(MuseQuantMatrix),
+    Gguf(MuseGgufMatrix),
+}
+/// Raw GGUF tensor data for a Muse matrix (F32 or GGML Q4_K).
+pub enum MuseGgufData {
+    F32(Vec<f32>),
+    Q4K(Vec<u8>),
+}
+
+/// GGUF-backed matrix that dequantizes rows on demand.
+pub struct MuseGgufMatrix {
+    rows: usize,
+    columns: usize,
+    data: MuseGgufData,
+}
+
+impl MuseGgufMatrix {
+    pub fn from_f32(rows: usize, columns: usize, values: Vec<f32>) -> Result<Self, ModelError> {
+        if rows == 0
+            || columns == 0
+            || values.len()
+                != rows
+                    .checked_mul(columns)
+                    .ok_or(ModelError::InvalidWeights)?
+        {
+            return Err(ModelError::InvalidWeights);
+        }
+        Ok(Self {
+            rows,
+            columns,
+            data: MuseGgufData::F32(values),
+        })
+    }
+
+    pub fn from_q4k(rows: usize, columns: usize, raw: Vec<u8>) -> Result<Self, ModelError> {
+        if rows == 0 || columns == 0 || columns % 256 != 0 {
+            return Err(ModelError::InvalidWeights);
+        }
+        let blocks = columns / 256;
+        let expected = rows
+            .checked_mul(blocks)
+            .and_then(|value| value.checked_mul(144))
+            .ok_or(ModelError::InvalidWeights)?;
+        if raw.len() != expected {
+            return Err(ModelError::InvalidWeights);
+        }
+        Ok(Self {
+            rows,
+            columns,
+            data: MuseGgufData::Q4K(raw),
+        })
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+
+    fn q4k_scale_min(scales: &[u8], j: usize) -> (u8, u8) {
+        if j < 4 {
+            (scales[j] & 63, scales[j + 4] & 63)
+        } else {
+            (
+                (scales[j + 4] & 0x0f) | ((scales[j - 4] >> 6) << 4),
+                (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
+            )
+        }
+    }
+
+    fn q4k_block(block: &[u8]) -> Result<[f32; 256], ModelError> {
+        if block.len() != 144 {
+            return Err(ModelError::InvalidTensor);
+        }
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+        if !d.is_finite() || !dmin.is_finite() {
+            return Err(ModelError::NonFinite);
+        }
+        let scales = &block[4..16];
+        let qs = &block[16..144];
+        let mut values = [0.0_f32; 256];
+        let mut output = 0_usize;
+        for group in 0..4 {
+            let (sc1, m1) = Self::q4k_scale_min(scales, group * 2);
+            let (sc2, m2) = Self::q4k_scale_min(scales, group * 2 + 1);
+            let d1 = d * f32::from(sc1);
+            let d2 = d * f32::from(sc2);
+            let min1 = dmin * f32::from(m1);
+            let min2 = dmin * f32::from(m2);
+            let q = &qs[group * 32..group * 32 + 32];
+            for byte in q {
+                values[output] = d1 * f32::from(byte & 0x0f) - min1;
+                output += 1;
+            }
+            for byte in q {
+                values[output] = d2 * f32::from(byte >> 4) - min2;
+                output += 1;
+            }
+        }
+        Ok(values)
+    }
+
+    fn row_values(&self, row: usize) -> Result<Vec<f32>, ModelError> {
+        if row >= self.rows {
+            return Err(ModelError::InvalidInput);
+        }
+        match &self.data {
+            MuseGgufData::F32(values) => {
+                let start = row * self.columns;
+                let mut output = Vec::with_capacity(self.columns);
+                output.extend_from_slice(&values[start..start + self.columns]);
+                Ok(output)
+            }
+            MuseGgufData::Q4K(raw) => {
+                let blocks = self.columns / 256;
+                let mut output = Vec::with_capacity(self.columns);
+                for block_index in 0..blocks {
+                    let start = (row * blocks + block_index) * 144;
+                    let block = Self::q4k_block(&raw[start..start + 144])?;
+                    output.extend_from_slice(&block);
+                }
+                Ok(output)
+            }
+        }
+    }
+
+    fn matvec(&self, input: &[f32], output: &mut [f32]) -> Result<(), ModelError> {
+        if input.len() != self.columns || output.len() != self.rows {
+            return Err(ModelError::InvalidInput);
+        }
+        for (row, target) in output.iter_mut().enumerate() {
+            let values = self.row_values(row)?;
+            let mut total = 0.0_f32;
+            for (weight, activation) in values.iter().zip(input.iter()) {
+                total += weight * activation;
+            }
+            *target = total;
+        }
+        Ok(())
+    }
 }
 
 impl MuseMatrix {
@@ -156,6 +298,13 @@ impl MuseMatrix {
                     Err(ModelError::InvalidWeights)
                 }
             }
+            Self::Gguf(matrix) => {
+                if matrix.rows() == rows && matrix.columns() == columns {
+                    Ok(())
+                } else {
+                    Err(ModelError::InvalidWeights)
+                }
+            }
         }
     }
 
@@ -175,6 +324,7 @@ impl MuseMatrix {
                 Ok(output)
             }
             Self::Quant(matrix) => matrix.row_values(row),
+            Self::Gguf(matrix) => matrix.row_values(row),
         }
     }
 
@@ -188,6 +338,13 @@ impl MuseMatrix {
                 }
             }
             Self::Quant(matrix) => {
+                if matrix.columns() != columns {
+                    Err(ModelError::InvalidWeights)
+                } else {
+                    Ok(matrix.rows())
+                }
+            }
+            Self::Gguf(matrix) => {
                 if matrix.columns() != columns {
                     Err(ModelError::InvalidWeights)
                 } else {
@@ -215,6 +372,7 @@ impl MuseMatrix {
                 Ok(())
             }
             Self::Quant(matrix) => matrix.matvec(input, output),
+            Self::Gguf(matrix) => matrix.matvec(input, output),
         }
     }
 
@@ -222,6 +380,10 @@ impl MuseMatrix {
         match self {
             Self::Dense(values) => values.len(),
             Self::Quant(matrix) => matrix.packed.len() + matrix.scales.len() + matrix.offsets.len(),
+            Self::Gguf(matrix) => match &matrix.data {
+                MuseGgufData::F32(values) => values.len(),
+                MuseGgufData::Q4K(raw) => raw.len(),
+            },
         }
     }
 }

@@ -4,7 +4,7 @@ use breeze_models::muse_glimmer::config::{
 };
 use breeze_models::muse_glimmer::forward::MuseModel;
 use breeze_models::muse_glimmer::weights::{
-    MuseLayerWeights, MuseMatrix, MuseQuantMatrix, MuseWeights,
+    MuseGgufMatrix, MuseLayerWeights, MuseMatrix, MuseQuantMatrix, MuseWeights,
 };
 use breeze_models::{Model, ModelError};
 
@@ -304,7 +304,7 @@ fn invalid_inputs_context_and_weights_are_rejected() {
     let mut weights = tiny_weights();
     let dense = match weights.layers[0].q_proj {
         MuseMatrix::Dense(ref mut values) => values,
-        MuseMatrix::Quant(_) => panic!("tiny weights are dense"),
+        MuseMatrix::Quant(_) | MuseMatrix::Gguf(_) => panic!("tiny weights are dense"),
     };
     dense.pop();
     assert!(MuseModel::new(tiny_config(), weights).is_err());
@@ -333,4 +333,25 @@ fn packed_int4_matrix_dequantizes_and_matmuls() {
     assert_eq!(row.len(), columns);
     assert!((row[0] - 1.0).abs() < 1e-6);
     assert!((row[1] - 1.5).abs() < 1e-6);
+}
+
+#[test]
+fn gguf_q4k_block_dequantizes_and_matmuls() {
+    let mut block = vec![0_u8; 144];
+    block[0..2].copy_from_slice(&f32_to_f16(1.0).to_le_bytes());
+    block[4..16].copy_from_slice(&[1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1]);
+    for byte in &mut block[16..144] {
+        *byte = 0x21;
+    }
+    let matrix = MuseGgufMatrix::from_q4k(1, 256, block).expect("gguf matrix");
+    let wrapped = MuseMatrix::Gguf(matrix);
+    let row = wrapped.row(0, 256).expect("row");
+    assert_eq!(row.len(), 256);
+    assert!((row[0] - 1.0).abs() < 1e-6);
+    assert!((row[32] - 2.0).abs() < 1e-6);
+    assert!((row[255] - 2.0).abs() < 1e-6);
+    let input = vec![1.0_f32; 256];
+    let mut output = vec![0.0_f32; 1];
+    wrapped.matvec(&input, &mut output).expect("matvec");
+    assert!((output[0] - 384.0).abs() < 1e-3);
 }
