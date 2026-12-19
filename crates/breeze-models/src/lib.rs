@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use breeze_core::budget::MemoryPlan;
 use qwen4::weights::{ValidatedIndex, ValidatedTensor};
 
+pub mod muse_glimmer;
 pub mod qwen4;
 pub mod radix;
 
