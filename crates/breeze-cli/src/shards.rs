@@ -440,10 +440,10 @@ fn parse_index(model_dir: &Path, model_root: &Path) -> Result<Vec<(String, Strin
     Ok(entries)
 }
 
-struct HeaderTensor {
-    encoding: Encoding,
-    shape: Shape,
-    range: ByteRange,
+pub(crate) struct HeaderTensor {
+    pub(crate) encoding: Encoding,
+    pub(crate) shape: Shape,
+    pub(crate) range: ByteRange,
 }
 
 struct ShardData {
@@ -525,7 +525,7 @@ fn validate_shard_path(
     Ok(canonical)
 }
 
-fn parse_header(
+pub(crate) fn parse_header(
     bytes: &[u8],
     data_len: u64,
     shard_name: &str,
@@ -1097,6 +1097,30 @@ impl Shard {
             data_start,
             data_len: file_len - data_start,
         })
+    }
+
+    /// Parse the shard header into tensor metadata.
+    pub(crate) fn headers(&self) -> Result<BTreeMap<String, HeaderTensor>, ImportError> {
+        let header_len = self
+            .data_start
+            .checked_sub(8)
+            .ok_or_else(|| ImportError::new(ImportErrorKind::Header, "invalid data start"))?;
+        let mut bytes = vec![
+            0_u8;
+            usize::try_from(header_len).map_err(|_| {
+                ImportError::new(
+                    ImportErrorKind::Header,
+                    "shard header does not fit in memory",
+                )
+            })?
+        ];
+        self.file.read_exact_at(&mut bytes, 8).map_err(|error| {
+            ImportError::new(
+                ImportErrorKind::Truncated,
+                format!("shard header is truncated: {error}"),
+            )
+        })?;
+        parse_header(&bytes, self.data_len, "shard")
     }
 
     /// Read one validated byte range into a caller-provided buffer.
