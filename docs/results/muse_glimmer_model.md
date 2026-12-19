@@ -69,6 +69,12 @@
   - Unsloth `UD-Q4_K_XL` GGUF
     (`/Users/hirokazumiyaji/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL`): 104.29 s
     wall, 15.9 GB RSS.
+- A quick same-artifact reference on the M3 Max with llama.cpp's Metal backend
+  (`llama-bench -m ...UD-Q4_K_XL.gguf -p 2 -n 1 -r 1 -ngl 99`) reported
+  pp2 7.30 t/s and tg1 5.19 t/s, versus Breeze's CPU reference pp2
+  ~0.020 t/s (97.8 s for the 2-token prefill). This is not a controlled
+  comparison (different backends and protocol), but it quantifies the Metal
+  kernel gap.
 - INT8 activation quantization, Metal kernels and batched prefill are still
   required for practical speed and quality parity with the trained QAT setup.
   The GGUF Q4_K path only implements the types present in Unsloth's
