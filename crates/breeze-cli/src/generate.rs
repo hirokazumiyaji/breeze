@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 #[cfg(feature = "structured")]
 use crate::grammar::{Constraint, ConstraintError, TokenMask, forced_span_with_mask};
@@ -20,6 +21,14 @@ use breeze_models::qwen4::mtp::SpeculativeState;
 pub enum FinishReason {
     Stop,
     Length,
+}
+
+/// Measured phase timings for one generation request.
+pub struct GenerationTimings {
+    pub prefill_ns: u64,
+    pub ttft_ns: Option<u64>,
+    pub decode_ns: u64,
+    pub total_ns: u64,
 }
 
 /// Committed generation result.
@@ -113,6 +122,52 @@ pub fn generate_greedy<M: Model<State = Qwen4State>>(
     stop_ids: &[u32],
     cancel: &AtomicBool,
 ) -> Result<Generated, GenerateError> {
+    let (generated, _) = generate_greedy_timed(
+        model,
+        state,
+        prompt,
+        max_tokens,
+        stop_ids,
+        cancel,
+        &mut |_| true,
+    )?;
+    Ok(generated)
+}
+
+fn elapsed_ns(start: Instant, end: Instant) -> u64 {
+    end.saturating_duration_since(start)
+        .as_nanos()
+        .min(u64::MAX as u128) as u64
+}
+
+fn build_timings(
+    start: Instant,
+    prefill_end: Instant,
+    first_token: Option<Instant>,
+    end: Instant,
+) -> GenerationTimings {
+    GenerationTimings {
+        prefill_ns: elapsed_ns(start, prefill_end),
+        ttft_ns: first_token.map(|at| elapsed_ns(start, at)),
+        decode_ns: first_token.map(|at| elapsed_ns(at, end)).unwrap_or(0),
+        total_ns: elapsed_ns(start, end),
+    }
+}
+
+fn generate_greedy_timed<M, F>(
+    model: &mut M,
+    state: &mut Qwen4State,
+    prompt: &[u32],
+    max_tokens: usize,
+    stop_ids: &[u32],
+    cancel: &AtomicBool,
+    on_token: &mut F,
+) -> Result<(Generated, GenerationTimings), GenerateError>
+where
+    M: Model<State = Qwen4State>,
+    F: FnMut(u32) -> bool + ?Sized,
+{
+    let start = Instant::now();
     if prompt.is_empty() || max_tokens == 0 {
         return Err(GenerateError::InvalidInput);
     }
@@ -131,9 +186,11 @@ pub fn generate_greedy<M: Model<State = Qwen4State>>(
         }
         logits = Some(model.advance(state, chunk)?);
     }
+    let prefill_end = Instant::now();
     let mut logits = logits.ok_or(GenerateError::InvalidInput)?;
     let valid_count = model.valid_token_count();
     let mut tokens = Vec::with_capacity(max_tokens);
+    let mut first_token = None;
     loop {
         if cancel.load(Ordering::SeqCst) {
             return Err(GenerateError::Cancelled);
@@ -148,12 +205,17 @@ pub fn generate_greedy<M: Model<State = Qwen4State>>(
                 return Err(GenerateError::Cancelled);
             }
             let completion_tokens = tokens.len() + 1;
-            return Ok(Generated {
-                tokens,
-                stop_token: Some(next),
-                completion_tokens,
-                finish_reason: FinishReason::Stop,
-            });
+            let end = Instant::now();
+            let timings = build_timings(start, prefill_end, first_token, end);
+            return Ok((
+                Generated {
+                    tokens,
+                    stop_token: Some(next),
+                    completion_tokens,
+                    finish_reason: FinishReason::Stop,
+                },
+                timings,
+            ));
         }
         if cancel.load(Ordering::SeqCst) {
             return Err(GenerateError::Cancelled);
@@ -163,14 +225,25 @@ pub fn generate_greedy<M: Model<State = Qwen4State>>(
             return Err(GenerateError::Cancelled);
         }
         tokens.push(next);
+        if first_token.is_none() {
+            first_token = Some(Instant::now());
+        }
+        if !on_token(next) {
+            return Err(GenerateError::Cancelled);
+        }
         if tokens.len() == max_tokens {
             let completion_tokens = tokens.len();
-            return Ok(Generated {
-                tokens,
-                stop_token: None,
-                completion_tokens,
-                finish_reason: FinishReason::Length,
-            });
+            let end = Instant::now();
+            let timings = build_timings(start, prefill_end, first_token, end);
+            return Ok((
+                Generated {
+                    tokens,
+                    stop_token: None,
+                    completion_tokens,
+                    finish_reason: FinishReason::Length,
+                },
+                timings,
+            ));
         }
         logits = next_logits;
     }
@@ -445,6 +518,37 @@ impl<M: Model<State = Qwen4State>> Worker<M> {
                 max_tokens,
                 stop_ids,
                 cancel,
+            )
+        })();
+        if let Ok(transition) = decide(&session, Command::Cancel) {
+            session = transition.into_next();
+            let _ = decide(&session, Command::Release);
+        }
+        result
+    }
+
+    pub fn run_stream(
+        &mut self,
+        prompt: &[u32],
+        max_tokens: usize,
+        stop_ids: &[u32],
+        cancel: &AtomicBool,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Generated, GenerationTimings), GenerateError> {
+        let mut session = match decide(&Session::new(), Command::Cold) {
+            Ok(transition) => transition.into_next(),
+            Err(_) => return Err(GenerateError::Model(ModelError::InvalidState)),
+        };
+        let result = (|| {
+            let mut state = self.model.start()?;
+            generate_greedy_timed(
+                &mut self.model,
+                &mut state,
+                prompt,
+                max_tokens,
+                stop_ids,
+                cancel,
+                on_token,
             )
         })();
         if let Ok(transition) = decide(&session, Command::Cancel) {

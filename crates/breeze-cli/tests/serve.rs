@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use breeze_cli::api::{ApiError, parse_chat_request, parse_request};
-use breeze_cli::api::{ChatRequest, ResponseToolCall, Usage};
+use breeze_cli::api::{ChatRequest, CompletionDiagnostics, ResponseToolCall, Usage};
 use breeze_cli::serve::{
     ChatBackend, Completion, OutputEvent, ServeError, ServeWorker, ServerConfig, start,
 };
@@ -127,6 +127,14 @@ impl ChatBackend for MockBackend {
             } else {
                 String::from("stop")
             },
+            diagnostics: Some(CompletionDiagnostics {
+                prompt_ids: vec![1, 2],
+                output_ids: vec![3, 4],
+                prefill_ns: 10,
+                ttft_ns: Some(20),
+                decode_ns: 30,
+                total_ns: 60,
+            }),
         })
     }
 }
@@ -182,6 +190,57 @@ fn socket_path(name: &str) -> PathBuf {
         name,
         id
     ))
+}
+
+#[test]
+fn breeze_diagnostics_capture_token_ids_and_phase_timings() {
+    let server = start(
+        Box::new(MockBackend::new("ok")),
+        ServerConfig::tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+    )
+    .expect("server");
+    let address = server.tcp_addr().expect("addr");
+    for stream in [false, true] {
+        let body = format!(
+            "{{\"model\":\"test-model\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"max_tokens\":8,\"stream\":{stream},\"breeze_diagnostics\":true}}"
+        );
+        let request = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let response = read_response_tcp(address, &request);
+        let (headers, response_body) = split_response(&response);
+        assert_eq!(status(&headers), 200);
+        let text = String::from_utf8(response_body).expect("response utf8");
+        assert!(
+            text.contains("\"breeze_diagnostics\""),
+            "stream={stream}: {text}"
+        );
+        assert!(
+            text.contains("\"prompt_ids\":[1,2]"),
+            "stream={stream}: {text}"
+        );
+        assert!(
+            text.contains("\"output_ids\":[3,4]"),
+            "stream={stream}: {text}"
+        );
+        assert!(
+            text.contains("\"prefill_ns\":10"),
+            "stream={stream}: {text}"
+        );
+        assert!(text.contains("\"ttft_ns\":20"), "stream={stream}: {text}");
+        assert!(text.contains("\"decode_ns\":30"), "stream={stream}: {text}");
+        assert!(text.contains("\"total_ns\":60"), "stream={stream}: {text}");
+    }
+    let error = parse_chat_request(
+        br#"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"breeze_diagnostics":"yes"}"#,
+        "test-model",
+    )
+    .expect_err("non-boolean diagnostics must fail");
+    assert_eq!(error.code, "invalid_request_error");
+    assert_eq!(error.param.as_deref(), Some("breeze_diagnostics"));
+    server.shutdown();
 }
 
 #[test]
@@ -521,6 +580,7 @@ fn full_queue_returns_429_and_cancel_releases_worker() {
         max_tokens: 8,
         stream: true,
         token_limit_field: "max_tokens",
+        diagnostics: false,
     };
     let result = worker.run(&request, &cancel, &mut |_event| {
         cancel.store(true, Ordering::SeqCst);

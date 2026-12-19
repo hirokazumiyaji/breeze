@@ -30,7 +30,12 @@
   and pre-header/post-header error handling, loopback Host/Origin/Content-Type
   checks; `run_cli` parses `--listen`/`--uds`/run options and loads the model.
   `main.rs` wires the `serve` subcommand.
-- Tests in `crates/breeze-cli/tests/serve.rs` (9 feature tests) use a mock
+- `breeze_diagnostics: true` is accepted in chat requests; non-streaming JSON
+  and the final SSE chunk carry `breeze_diagnostics` with `prompt_ids`,
+  `output_ids`, `prefill_ns`, `ttft_ns`, `decode_ns` and `total_ns`. The flag
+  is rejected unless boolean. These diagnostics are outside timing and are used
+  by `tools/bench/measure.py` for token-ID capture and phase timing.
+- Tests in `crates/breeze-cli/tests/serve.rs` (10 feature tests) use a mock
   `ChatBackend`; the HTTP/API/SSE/worker paths are real. Stale-socket reuse,
   live-socket refusal and symlink refusal are tested; streams assert role
   appears once in the first data frame; shutdown waits without a timeout and
@@ -74,11 +79,11 @@ Run `cargo test -p breeze-cli --features serve,structured --test serve`:
 
 - Slow receiver/disconnect over a real socket is exercised at the worker sink
   closure level (`emit` returning false sets cancellation) rather than with a
-  wall-clock slow TCP reader. Real-backend streaming (`WorkerBackend`) currently
-  buffers generation and emits a single Content event after generation
-  completes, so real-model streaming is buffered and a client disconnect cannot
-  cancel real-model generation yet. `run_cli` has no signal handling/shutdown
-  path and runs forever; shutdown drain/unlink is exercised in tests only.
+  wall-clock slow TCP reader. `WorkerBackend` streams decoded content increments
+  per committed token, but the underlying model implementation is still the
+  Qwen4 architecture; Muse Glimmer 1.5 support requires a model port. `run_cli`
+  has no signal handling/shutdown path and runs forever; shutdown drain/unlink
+  is exercised in tests only.
 - No channel, thread pool, connection limit or overall request deadline; one
   unbounded thread is spawned per connection; accept loops poll a nonblocking
   listener every 5ms (idle wakeups, not blocking-accept energy optimal);

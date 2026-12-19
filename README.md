@@ -13,7 +13,7 @@ For each target Mac, one configuration must finish equivalent jobs **faster than
 | M2 Pro · 32 GiB | 18 GiB | 20 GiB | 12–14 GiB |
 | M3 Max · 48 GiB | 28 GiB | 32 GiB | 16–20 GiB |
 
-The initial model is Qwen4-35B-A3B, text only. Its raw weights exceed both budgets. The design streams the required rows, reuses prompt state and verifies speculative tokens with the target model. Lower precision stays experimental. The [evaluation protocol](docs/design/evaluation.md) defines the quality tests, timing/memory measurements, comparison rules and optional energy diagnostics.
+The evaluation target direction is **Muse Glimmer 1.5 30B** (Apache-2.0): Ollama and llama.cpp measurements use that model, and the planned model port replaces the earlier Qwen4-35B-A3B target. The current portable model implementation and tiny fixtures still implement the Qwen4 contract; porting Muse Glimmer 1.5 is required before Breeze itself can be measured against it. The [evaluation protocol](docs/design/evaluation.md) defines the quality tests, timing/memory measurements, comparison rules and optional energy diagnostics.
 
 ## Implementation rules
 

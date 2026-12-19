@@ -12,13 +12,14 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::api::{
-    ApiError, ChatRequest, ChatResponse, MAX_QUEUE, Request, ResponseToolCall, Usage,
-    parse_chat_request, parse_request, response_error, response_ok, response_stream_headers,
+    ApiError, ChatRequest, ChatResponse, CompletionDiagnostics, MAX_QUEUE, Request,
+    ResponseToolCall, Usage, parse_chat_request, parse_request, response_error, response_ok,
+    response_stream_headers,
 };
 use crate::backend::LoadedModel;
 use crate::generate::{FinishReason, GenerateError, Worker};
-use crate::sse::{render_content_chunk, render_tool_chunk};
-use crate::tokenizer::{Message, encode_chat, stop_token_ids};
+use crate::sse::{render_content_chunk, render_diagnostics_chunk, render_tool_chunk};
+use crate::tokenizer::{Message, TokenId, Utf8Decoder, encode_chat, stop_token_ids};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ServeError {
@@ -49,6 +50,7 @@ pub enum OutputEvent {
 pub struct Completion {
     pub usage: Usage,
     pub finish_reason: String,
+    pub diagnostics: Option<CompletionDiagnostics>,
 }
 
 pub trait ChatBackend: Send {
@@ -452,6 +454,12 @@ fn handle_connection(mut stream: Box<dyn ReadWrite>, worker: &ServeWorker, tcp: 
                     Some(&completion.usage),
                 );
                 if stream.write_all(finish.as_bytes()).is_ok() {
+                    if chat.diagnostics
+                        && let Some(diagnostics) = &completion.diagnostics
+                    {
+                        let frame = render_diagnostics_chunk(diagnostics);
+                        let _ = stream.write_all(frame.as_bytes());
+                    }
                     let _ = stream.write_all(b"data: [DONE]\n\n");
                 }
                 let _ = stream.flush();
@@ -495,6 +503,11 @@ fn handle_connection(mut stream: Box<dyn ReadWrite>, worker: &ServeWorker, tcp: 
         });
         match result {
             Ok(completion) => {
+                let diagnostics = if chat.diagnostics {
+                    completion.diagnostics
+                } else {
+                    None
+                };
                 let response = ChatResponse {
                     id,
                     created,
@@ -503,6 +516,7 @@ fn handle_connection(mut stream: Box<dyn ReadWrite>, worker: &ServeWorker, tcp: 
                     tool_calls,
                     finish_reason: completion.finish_reason,
                     usage: completion.usage,
+                    diagnostics,
                 };
                 let _ = stream.write_all(&response_ok(&response.render(), "application/json"));
                 let _ = stream.flush();
@@ -765,30 +779,50 @@ impl ChatBackend for WorkerBackend {
             prompt.push(token.value());
         }
         let stops: Vec<u32> = stop_token_ids().iter().map(|token| token.value()).collect();
-        let generated = self
-            .worker
-            .run(&prompt, request.max_tokens, &stops, cancel)
-            .map_err(|error| match error {
-                GenerateError::Cancelled => ApiError::new(499, "cancelled", "generation cancelled"),
-                GenerateError::ContextOverflow => ApiError::new(
-                    400,
-                    "context_length_exceeded",
-                    "request exceeds model context",
-                )
-                .with_param(request.token_limit_field),
-                other => ApiError::new(500, "internal_error", other.to_string()),
-            })?;
+        let mut decoder = Utf8Decoder::new();
+        let mut decode_error = None;
+        let result =
+            self.worker
+                .run_stream(&prompt, request.max_tokens, &stops, cancel, &mut |token| {
+                    let mut delta = String::new();
+                    if let Err(error) = decoder.push_token(TokenId::new(token), &mut delta) {
+                        decode_error = Some(error);
+                        return false;
+                    }
+                    delta.is_empty() || emit(OutputEvent::Content(delta))
+                });
+        if let Some(error) = decode_error {
+            return Err(ApiError::new(500, "internal_error", error.to_string()));
+        }
+        let (generated, timings) = result.map_err(|error| match error {
+            GenerateError::Cancelled => ApiError::new(499, "cancelled", "generation cancelled"),
+            GenerateError::ContextOverflow => ApiError::new(
+                400,
+                "context_length_exceeded",
+                "request exceeds model context",
+            )
+            .with_param(request.token_limit_field),
+            other => ApiError::new(500, "internal_error", other.to_string()),
+        })?;
         let finish_reason = match generated.finish_reason {
             FinishReason::Stop => String::from("stop"),
             FinishReason::Length => String::from("length"),
         };
-        let text = crate::run::decode_visible(&generated.tokens, generated.finish_reason)
-            .map_err(|error| ApiError::new(500, "internal_error", error.to_string()))?;
-        if !emit(OutputEvent::Content(text)) {
-            return Err(ApiError::new(499, "cancelled", "sink closed"));
+        if matches!(generated.finish_reason, FinishReason::Stop) {
+            decoder
+                .finish()
+                .map_err(|error| ApiError::new(500, "internal_error", error.to_string()))?;
         }
         let prompt_tokens = prompt.len();
         let completion_tokens = generated.completion_tokens;
+        let diagnostics = CompletionDiagnostics {
+            prompt_ids: prompt,
+            output_ids: generated.tokens,
+            prefill_ns: timings.prefill_ns,
+            ttft_ns: timings.ttft_ns,
+            decode_ns: timings.decode_ns,
+            total_ns: timings.total_ns,
+        };
         Ok(Completion {
             usage: Usage {
                 prompt_tokens,
@@ -796,6 +830,7 @@ impl ChatBackend for WorkerBackend {
                 total_tokens: prompt_tokens + completion_tokens,
             },
             finish_reason,
+            diagnostics: Some(diagnostics),
         })
     }
 }
