@@ -38,3 +38,29 @@
   of a 4,480-byte multilingual text took 14.46 us (1,664 tokens, 309.8 MB/s);
   20,000 warmed simple-chat encodes averaged 1.00 us/op (27 tokens, about
   26.9M tokens/s).
+
+
+## `tokenizers` 1.0.0
+
+- **Owner**: `breeze-cli` only (host build); portable crates remain dependency-free.
+- **Features**: `default-features = false`, `bpe`, `regex`, `convert`. This loads
+  the pinned Muse Glimmer tokenizer.json through the reference Hugging Face
+  tokenizer stack (Unicode regex pre-tokenizer, BPE model, added tokens and
+  byte-level decoding) without compiling unrelated model families or training
+  support. `convert` upgrades the legacy `tokenizer.json` format on load.
+- **Capability**: exact Muse Glimmer 1.5 BPE encoding/decoding and special-token
+  recognition for the 200k vocabulary plus 2048 added tokens; Breeze's own
+  `muse_tokenizer` module owns the text-only Muse chat markers.
+- **Why std is insufficient**: the pinned tokenizer uses 439,802 BPE merges, a
+  large byte-level vocabulary and a Unicode-category regex pre-tokenizer. The
+  existing `tiktoken` dependency embeds only Qwen vocabularies and exposes no
+  public constructor for a custom Muse rank table. Reimplementing the Unicode
+  splitting and BPE merge order would be larger and risk token-ID drift.
+- **Internals**: `tokenizers` and its `tk-*`, `fancy-regex`, `bitcannon` and
+  `serde_json` dependencies are third-party host crates; workspace
+  `#![forbid(unsafe_code)]` remains enforced for first-party code and the safe
+  API is used. No portable crate links this dependency.
+- **Tree**: adds a deep host dependency tree (about 110 unique normal packages
+  for `breeze-cli` in the current lockfile, including the existing wgpu/Metal
+  stack). This is intentionally limited to the host CLI and should be reviewed
+  against binary size and build time before release.

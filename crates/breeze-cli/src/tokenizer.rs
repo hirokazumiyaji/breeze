@@ -384,6 +384,22 @@ impl Message {
         self.tool_call_id = Some(tool_call_id.into());
         self
     }
+
+    pub(crate) fn role_ref(&self) -> &Role {
+        &self.role
+    }
+
+    pub(crate) fn content_text(&self) -> Result<Vec<&str>, TokenizerError> {
+        collect_text_parts(self.content.as_ref())
+    }
+
+    pub(crate) fn reasoning_text(&self) -> Option<&str> {
+        self.reasoning_content.as_deref()
+    }
+
+    pub(crate) fn tool_call_count(&self) -> usize {
+        self.tool_calls.len()
+    }
 }
 
 /// One supported reasoning mode. Only `NonThinking` is implemented.
