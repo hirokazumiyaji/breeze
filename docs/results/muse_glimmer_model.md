@@ -33,20 +33,24 @@
 ## Verified
 
 - `cargo test -p breeze-models --test muse_glimmer` passes 3 tests.
-- `cargo test -p breeze-cli --test muse_tokenizer` passes 3 tests, and
-  `cargo test -p breeze-cli --test muse_run` passes 2 tests.
+- `cargo test -p breeze-cli --test muse_tokenizer` passes 3 tests,
+  `cargo test -p breeze-cli --test muse_run` passes 2 tests,
+  `cargo test -p breeze-cli --test muse_bench` passes 1 test, and
+  `cargo test -p breeze-cli --features serve,structured --test muse_serve`
+  passes 1 test.
 - The tiny config uses 4 layers, hidden 16, 4 Q heads, 2 KV heads, head width 4,
   intermediate 24, vocab 32 and window 3; expected logits are stored in the test
   from the Python reference.
 
 ## Limits / next steps
 
-- This is the portable text-only model core plus tokenizer and the `breeze run`
-  path. It is not yet wired into `bench` or `serve`; those remain Qwen4-only.
+- This is the portable text-only model core plus tokenizer, loader and
+  `run`/`bench`/`serve` integration. Tool use, images/video and the full
+  multimodal projectors are not implemented.
 - The safetensors loader materializes Muse weights as f32. A production BF16
   Muse checkpoint (~60 GB) cannot fit in the 48 GiB M3 Max this way; quantized
-  or streamed weight loading is still required for real-size runs. Tiny
-  fixtures and sharded-index parsing are supported.
+  or streamed weight loading and Metal kernels are still required for real-size
+  runs. Tiny fixtures and sharded-index parsing are supported.
 - Muse Glimmer 1.5 production weights are BF16 (~60 GB) and exceed the 48 GiB
   M3 Max unified-memory budget when materialized as f32; quantized/streamed
   loading and the Metal kernels remain a separate implementation step.

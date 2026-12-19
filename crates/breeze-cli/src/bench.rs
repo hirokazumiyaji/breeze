@@ -10,12 +10,14 @@ use std::time::Instant;
 
 use breeze_core::budget::{Hardware, Options};
 use breeze_metal as _;
-use breeze_models::qwen4::forward::Qwen4State;
+
 use breeze_models::{Model, ModelError};
 
 use crate::backend::{BackendError, load_source_with_budget, load_source_with_hardware};
 use crate::generate::greedy_token_masked;
 use crate::json::{JsonValue, OrderedJson};
+use crate::muse_backend::{is_muse_model, load_muse};
+use crate::muse_tokenizer::stop_token_ids as muse_stop_token_ids;
 use crate::options::parse_options;
 use crate::tokenizer::stop_token_ids;
 
@@ -345,17 +347,28 @@ fn inspect_artifact(directory: &Path) -> Result<ArtifactInfo, BenchError> {
         let lossy = lossy_flag || recipe != "source";
         ("converted", recipe, lossy, bytes, "breeze.json")
     } else {
-        let bytes = read_bounded_bytes(
-            &directory.join("model.safetensors.index.json"),
-            &root,
-            64 * 1024 * 1024,
-        )?;
+        let index_path = directory.join("model.safetensors.index.json");
+        let (manifest_name, bytes) = if index_path.is_file() {
+            (
+                "model.safetensors.index.json",
+                read_bounded_bytes(&index_path, &root, 64 * 1024 * 1024)?,
+            )
+        } else {
+            (
+                "model.safetensors",
+                read_bounded_bytes(
+                    &directory.join("model.safetensors"),
+                    &root,
+                    64 * 1024 * 1024,
+                )?,
+            )
+        };
         (
             "source",
             String::from("source"),
             false,
             bytes,
-            "model.safetensors.index.json",
+            manifest_name,
         )
     };
     let config_bytes = read_bounded_bytes(&directory.join("config.json"), &root, 1024 * 1024)?;
@@ -506,15 +519,25 @@ fn empty_draft() -> OrderedJson {
     ])
 }
 
-fn run_iteration<M: Model<State = Qwen4State>>(
+struct IterationSettings<'a> {
+    arguments: &'a BenchArguments,
+    hardware: &'a Hardware,
+    artifact: &'a ArtifactInfo,
+    stops: &'a [u32],
+    block_start: Instant,
+}
+
+fn run_iteration<M: Model>(
     model: &mut M,
-    arguments: &BenchArguments,
-    hardware: &Hardware,
-    artifact: &ArtifactInfo,
+    settings: &IterationSettings<'_>,
     repetition: usize,
     cancel: &AtomicBool,
-    block_start: Instant,
 ) -> Result<(OrderedJson, &'static str), BenchError> {
+    let arguments = settings.arguments;
+    let hardware = settings.hardware;
+    let artifact = settings.artifact;
+    let stops = settings.stops;
+    let block_start = settings.block_start;
     let start_ns = elapsed_ns(block_start);
     let prompt = vec![2_u32; arguments.prompt_len];
     let mut state = model.start()?;
@@ -532,7 +555,6 @@ fn run_iteration<M: Model<State = Qwen4State>>(
         prefill_tokens += chunk.len();
     }
     let prefill_end_ns = elapsed_ns(block_start);
-    let stops: Vec<u32> = stop_token_ids().iter().map(|token| token.value()).collect();
     let mut token_times: Vec<u64> = Vec::new();
     let mut committed = 0_usize;
     if status != "cancelled" && prefill_tokens == arguments.prompt_len {
@@ -772,11 +794,67 @@ fn run_iteration<M: Model<State = Qwen4State>>(
     Ok((record, status))
 }
 
+fn run_loaded_model<M: Model>(
+    mut model: M,
+    arguments: &BenchArguments,
+    hardware_info: &Hardware,
+    artifact: &ArtifactInfo,
+    stops: &[u32],
+    stdout: &mut dyn Write,
+) -> Result<(), BenchError> {
+    let block_start = Instant::now();
+    for repetition in 0..arguments.runs {
+        let cancel = AtomicBool::new(false);
+        let settings = IterationSettings {
+            arguments,
+            hardware: hardware_info,
+            artifact,
+            stops,
+            block_start,
+        };
+        let (record, status) = run_iteration(&mut model, &settings, repetition, &cancel)?;
+        if arguments.json {
+            let mut text = String::new();
+            record.render_json(&mut text);
+            writeln!(stdout, "{text}").map_err(|error| BenchError::Io(error.to_string()))?;
+        } else {
+            writeln!(
+                stdout,
+                "bench repetition={repetition} artifact={} status={status}",
+                artifact.path
+            )
+            .map_err(|error| BenchError::Io(error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
 fn execute(
     arguments: &BenchArguments,
     hardware: Option<&Hardware>,
     stdout: &mut dyn Write,
 ) -> Result<(), BenchError> {
+    let artifact = inspect_artifact(&arguments.model)?;
+    let hardware_info: &Hardware = match hardware {
+        Some(hardware) => hardware,
+        None => crate::backend::host_hardware().map_err(BenchError::Backend)?,
+    };
+    let muse = is_muse_model(&arguments.model).map_err(BenchError::Backend)?;
+    if muse {
+        let loaded = load_muse(&arguments.model).map_err(BenchError::Backend)?;
+        let stops: Vec<u32> = muse_stop_token_ids()
+            .iter()
+            .map(|token| token.value())
+            .collect();
+        return run_loaded_model(
+            loaded.model,
+            arguments,
+            hardware_info,
+            &artifact,
+            &stops,
+            stdout,
+        );
+    }
     let loaded = match hardware {
         Some(hardware) => load_source_with_hardware(
             &arguments.model,
@@ -792,38 +870,8 @@ fn execute(
             &arguments.budget,
         )?,
     };
-    let artifact = inspect_artifact(&arguments.model)?;
-    let hardware_info: &Hardware = match hardware {
-        Some(hardware) => hardware,
-        None => crate::backend::host_hardware().map_err(BenchError::Backend)?,
-    };
-    let mut model = loaded;
-    let block_start = Instant::now();
-    for repetition in 0..arguments.runs {
-        let cancel = AtomicBool::new(false);
-        let (record, status) = run_iteration(
-            &mut model,
-            arguments,
-            hardware_info,
-            &artifact,
-            repetition,
-            &cancel,
-            block_start,
-        )?;
-        if arguments.json {
-            let mut text = String::new();
-            record.render_json(&mut text);
-            writeln!(stdout, "{text}").map_err(|error| BenchError::Io(error.to_string()))?;
-        } else {
-            writeln!(
-                stdout,
-                "bench repetition={repetition} artifact={} status={status}",
-                artifact.path
-            )
-            .map_err(|error| BenchError::Io(error.to_string()))?;
-        }
-    }
-    Ok(())
+    let stops: Vec<u32> = stop_token_ids().iter().map(|token| token.value()).collect();
+    run_loaded_model(loaded, arguments, hardware_info, &artifact, &stops, stdout)
 }
 
 fn run_inner(

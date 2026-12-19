@@ -18,6 +18,8 @@ use crate::api::{
 };
 use crate::backend::LoadedModel;
 use crate::generate::{FinishReason, GenerateError, Worker};
+use crate::muse_backend::{is_muse_model, load_muse};
+use crate::muse_tokenizer::{MuseTokenizer, stop_token_ids as muse_stop_token_ids};
 use crate::sse::{render_content_chunk, render_diagnostics_chunk, render_tool_chunk};
 use crate::tokenizer::{Message, TokenId, Utf8Decoder, encode_chat, stop_token_ids};
 
@@ -835,6 +837,118 @@ impl ChatBackend for WorkerBackend {
     }
 }
 
+/// Streaming backend for a loaded Muse Glimmer text model.
+pub struct MuseBackend {
+    worker: Worker<breeze_models::muse_glimmer::forward::MuseModel>,
+    tokenizer: MuseTokenizer,
+    model_id: String,
+}
+
+impl MuseBackend {
+    pub fn new(loaded: crate::muse_backend::LoadedMuse, model_id: String) -> Self {
+        Self {
+            worker: Worker::new(loaded.model),
+            tokenizer: loaded.tokenizer,
+            model_id,
+        }
+    }
+}
+
+impl ChatBackend for MuseBackend {
+    fn model_id(&self) -> String {
+        String::from(self.model_id.as_str())
+    }
+
+    fn generate(
+        &mut self,
+        request: &ChatRequest,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(OutputEvent) -> bool,
+    ) -> Result<Completion, ApiError> {
+        let mut messages = Vec::with_capacity(request.messages.len());
+        for (role, content) in &request.messages {
+            messages.push(match role.as_str() {
+                "system" => Message::system(content.as_str()),
+                "developer" => Message::developer(content.as_str()),
+                "user" => Message::user(content.as_str()),
+                "assistant" => Message::assistant(content.as_str()),
+                _ => return Err(ApiError::new(400, "invalid_request_error", "invalid role")),
+            });
+        }
+        let encoded = self
+            .tokenizer
+            .encode_chat(&messages, true, None, "xhigh")
+            .map_err(|error| ApiError::new(400, "invalid_request_error", error.to_string()))?;
+        let prompt: Vec<u32> = encoded.iter().map(|token| token.value()).collect();
+        let stops: Vec<u32> = muse_stop_token_ids()
+            .iter()
+            .map(|token| token.value())
+            .collect();
+        let mut output = Vec::new();
+        let mut decoded = String::new();
+        let mut decode_error = None;
+        let result =
+            self.worker
+                .run_stream(&prompt, request.max_tokens, &stops, cancel, &mut |token| {
+                    output.push(token);
+                    let ids: Vec<TokenId> =
+                        output.iter().map(|value| TokenId::new(*value)).collect();
+                    match self.tokenizer.decode(&ids) {
+                        Ok(current) => {
+                            if current.starts_with(decoded.as_str()) {
+                                let delta = String::from(&current[decoded.len()..]);
+                                decoded = current;
+                                delta.is_empty() || emit(OutputEvent::Content(delta))
+                            } else {
+                                decode_error = Some(String::from("non-prefix decode result"));
+                                false
+                            }
+                        }
+                        Err(error) => {
+                            decode_error = Some(error.to_string());
+                            false
+                        }
+                    }
+                });
+        if let Some(error) = decode_error {
+            return Err(ApiError::new(500, "internal_error", error));
+        }
+        let (generated, timings) = result.map_err(|error| match error {
+            GenerateError::Cancelled => ApiError::new(499, "cancelled", "generation cancelled"),
+            GenerateError::ContextOverflow => ApiError::new(
+                400,
+                "context_length_exceeded",
+                "request exceeds model context",
+            )
+            .with_param(request.token_limit_field),
+            other => ApiError::new(500, "internal_error", other.to_string()),
+        })?;
+        let finish_reason = match generated.finish_reason {
+            FinishReason::Stop => String::from("stop"),
+            FinishReason::Length => String::from("length"),
+        };
+        let prompt_tokens = prompt.len();
+        let completion_tokens = generated.completion_tokens;
+        let diagnostics = CompletionDiagnostics {
+            prompt_ids: prompt,
+            output_ids: generated.tokens,
+            prefill_ns: timings.prefill_ns,
+            ttft_ns: timings.ttft_ns,
+            decode_ns: timings.decode_ns,
+            total_ns: timings.total_ns,
+        };
+        Ok(Completion {
+            usage: Usage {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens: prompt_tokens + completion_tokens,
+            },
+            finish_reason,
+            diagnostics: Some(diagnostics),
+        })
+    }
+}
+
 pub fn run_cli(args: &[String]) -> i32 {
     let mut filtered = Vec::new();
     let mut uds: Option<PathBuf> = None;
@@ -953,26 +1067,43 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
         }
     }
-    let loaded = match crate::backend::load_source_with_budget(
-        &arguments.model,
-        arguments.context,
-        arguments.allow_lossy,
-        &arguments.budget,
-    ) {
-        Ok(loaded) => loaded,
+    let model_id = model_id_for_path(&arguments.model);
+    let muse = match is_muse_model(&arguments.model) {
+        Ok(value) => value,
         Err(error) => {
             eprintln!("{error}");
             return 1;
         }
     };
-    let model_id = model_id_for_path(&arguments.model);
-    let backend = WorkerBackend::new(Worker::new(loaded), model_id);
+    let backend: Box<dyn ChatBackend> = if muse {
+        match load_muse(&arguments.model) {
+            Ok(loaded) => Box::new(MuseBackend::new(loaded, model_id)),
+            Err(error) => {
+                eprintln!("{error}");
+                return 1;
+            }
+        }
+    } else {
+        let loaded = match crate::backend::load_source_with_budget(
+            &arguments.model,
+            arguments.context,
+            arguments.allow_lossy,
+            &arguments.budget,
+        ) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                eprintln!("{error}");
+                return 1;
+            }
+        };
+        Box::new(WorkerBackend::new(Worker::new(loaded), model_id))
+    };
     let config = ServerConfig {
         bind,
         uds,
         max_queue: MAX_QUEUE,
     };
-    match start(Box::new(backend), config) {
+    match start(backend, config) {
         Ok(server) => {
             if let Some(address) = server.tcp_addr() {
                 println!("listening on http://{address}");
