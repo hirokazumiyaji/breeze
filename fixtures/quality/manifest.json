@@ -14,7 +14,7 @@
   },
   "protocol": {
     "document": "docs/design/evaluation.md",
-    "sha256": "6cc8583727b4bfda2ad533c17859e8e4ba79fa43363936944f1627e019ce3bf0"
+    "sha256": "af461e2d337c17b16410a873032884ab9fba4a06e44f53eb3bc1934b30479171"
   },
   "splits": {
     "held_out": {
