@@ -480,7 +480,7 @@ fn layer_weights(
     })
 }
 
-pub(crate) fn load_muse(directory: &Path) -> Result<LoadedMuse, BackendError> {
+pub fn load_muse(directory: &Path) -> Result<LoadedMuse, BackendError> {
     let config = load_config(directory)?;
     let shards = open_shards(directory)?;
     let vocab = config.vocab_size();
