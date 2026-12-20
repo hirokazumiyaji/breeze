@@ -371,6 +371,6 @@ fn workspace_package_edges_follow_ownership() {
             .get("breeze-cli")
             .expect("breeze-cli package is present")
             .join(","),
-        "breeze-core,breeze-metal,breeze-models,tiktoken,tokenizers"
+        "breeze-core,breeze-metal,breeze-models,tiktoken,tokenizers,wgpu"
     );
 }

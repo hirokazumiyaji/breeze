@@ -64,3 +64,17 @@
   for `breeze-cli` in the current lockfile, including the existing wgpu/Metal
   stack). This is intentionally limited to the host CLI and should be reviewed
   against binary size and build time before release.
+
+
+## `wgpu` 26.0.1 (direct macOS host dependency)
+
+- **Owner**: `breeze-cli` on macOS only; `breeze-metal` remains the safe wrapper
+  for the shared wgpu device/GEMV path.
+- **Why direct**: the full Muse GPU-resident forward records all per-layer
+  dispatches (norm, GEMV, QK/RoPE, attention, SwiGLU) into one command encoder
+  per token, keeping activations and KV caches on the GPU. This needs raw
+  compute-pipeline/buffer control; the pre-existing `breeze-metal` high-level
+  API only exposes the tiled resident GEMV path.
+- **Same version/features** as `breeze-metal`: wgpu 26.0.1 with
+  `std`, `metal`, `wgsl` and no default features; no new crate version is
+  added to the workspace. The portable crates remain wgpu-free.

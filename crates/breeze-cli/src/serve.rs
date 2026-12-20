@@ -1126,7 +1126,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 Err(_) => true,
             };
             if metal {
-                match crate::muse_metal_forward::load_muse_metal(&arguments.model) {
+                match crate::muse_gpu::load_muse_gpu(&arguments.model, arguments.context) {
                     Ok(loaded) => {
                         return start_muse_server(
                             Box::new(MuseBackend::new_loaded(

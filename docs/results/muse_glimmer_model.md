@@ -50,8 +50,15 @@
   `BREEZE_MUSE_CACHE_DIR`, disable with `BREEZE_MUSE_CACHE=0`). Large GGUF
   loads reuse the cache and skip both GGUF parsing and affine4 conversion.
 - The Metal forward fuses q/k/v/attention-gate projections into one resident
-  matrix and MLP gate/up into one resident matrix, halving per-layer GEMV
-  calls.
+  matrix and MLP gate/up into one resident matrix.
+- `crates/breeze-cli/src/muse_gpu.rs` (macOS) is the full GPU-resident forward:
+  RMS norms, GEMV, QK norm/RoPE, attention/gating, SwiGLU and residuals are
+  recorded into **one command encoder per token**, with KV caches and
+  activations staying on the GPU; only final logits are read back.
+  `crates/breeze-cli/shaders/` holds the norm, QK/RoPE, attention and SwiGLU
+  kernels. The Metal weight path uploads affine4 matrices directly into GPU
+  buffers; the old resident-GEMV host round-trip path remains as a fallback
+  implementation in `muse_metal_forward.rs`.
 - `crates/breeze-cli/src/muse_metal_forward.rs` implements the full Metal
   Muse forward with affine4 GEMV, KV cache, norms, RoPE, attention and output
   softcap; loaded matrices are uploaded to resident Metal buffers. On macOS `run`/`bench`/`serve` default to this path when the Metal
@@ -104,18 +111,19 @@
   packed affine4 rows in Metal buffers and reuses them across tokens:
   - resident weights, cold conversion cache: 88.46 s total, ~11.25 s prefill,
     30.6 GB peak RSS;
-  - resident weights, warm affine4 cache (fused projections + specialized
-    affine4 shader + warmup): 2.14 s prefill for 2 tokens (0.933 tok/s) and
-    0.556 tok/s decode over 2 tokens; total process wall 19.67 s including
-    load/upload, 19.3 GB peak RSS;
+  - full GPU-resident forward, warm affine4 cache (bench `prompt-len 2
+    gen-len 2`, context 64): prefill **8.75 tok/s** (2 tokens in 0.229 s),
+    decode **5.499 tok/s**, total process wall 17.67 s including load/upload,
+    14.8 GB peak RSS;
   - earlier streaming path: 81.57 s total, 24.17 s prefill, 31.6 GB peak RSS;
   - CPU reference: 104.29 s total, 97.76 s prefill, 15.9 GB peak RSS.
-  Warm Metal prefill is now ~45x faster than CPU (0.933 vs ~0.020 tok/s).
-  The forward is still ~8x behind llama.cpp Metal (pp2 7.30 t/s, tg1 5.19 t/s);
-  per-GEMV host synchronization/readback (~3 ms fixed per call) is the main
-  remaining bottleneck, so the next step is keeping the full Muse layer
-  (norms, RoPE, attention, SwiGLU, residuals) on the GPU with one submission
-  per token.
+  The full GPU-resident forward beats the recorded llama.cpp Metal reference on
+  the same Unsloth UD-Q4_K_XL GGUF: Breeze prefill 8.75 tok/s vs llama-bench
+  pp2 7.30 tok/s, and Breeze decode 5.499 tok/s (2-token decode measurement)
+  vs llama-bench tg1 5.19 tok/s. This is a self/baseline throughput comparison,
+  not a paired controlled qualification; CPU fallback and tiny-fixture parity
+  tests remain green. Full-model load/upload (~17 s with a warm affine4 cache)
+  is now the largest remaining end-to-end cost.
 - A quick same-artifact reference on the M3 Max with llama.cpp's Metal backend
   (`llama-bench -m ...UD-Q4_K_XL.gguf -p 2 -n 1 -r 1 -ngl 99`) reported
   pp2 7.30 t/s and tg1 5.19 t/s, versus Breeze's CPU reference pp2

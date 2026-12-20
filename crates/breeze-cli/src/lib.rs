@@ -17,6 +17,8 @@ pub mod muse_backend;
 #[cfg(target_os = "macos")]
 pub mod muse_cache;
 pub mod muse_gguf;
+#[cfg(target_os = "macos")]
+pub mod muse_gpu;
 pub mod muse_int4;
 pub mod muse_metal;
 #[cfg(target_os = "macos")]

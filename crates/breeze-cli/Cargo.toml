@@ -36,5 +36,15 @@ tokenizers = { version = "1.0.0", default-features = false, features = [
     "convert",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Host-only GPU execution for the full Muse Metal forward. The same wgpu
+# version is already linked through breeze-metal; this direct dependency keeps
+# the Muse kernels and command encoding in one module.
+wgpu = { version = "26.0.1", default-features = false, features = [
+    "std",
+    "metal",
+    "wgsl",
+] }
+
 [lints]
 workspace = true
