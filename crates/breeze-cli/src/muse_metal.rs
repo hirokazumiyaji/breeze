@@ -99,6 +99,62 @@ impl AffineMatrix {
         })
     }
 
+    pub fn from_parts(rows: usize, columns: usize, bytes: Vec<u8>) -> Result<Self, BackendError> {
+        let encoding = Encoding::affine4();
+        let row_stride = encoding
+            .row_bytes(columns)
+            .map_err(|error| BackendError::Io(format!("affine row packing failed: {error}")))?;
+        let expected = rows
+            .checked_mul(row_stride)
+            .ok_or_else(|| BackendError::Io(String::from("affine matrix size overflow")))?;
+        if bytes.len() != expected {
+            return Err(BackendError::Io(String::from(
+                "affine matrix cache has the wrong size",
+            )));
+        }
+        Ok(Self {
+            rows,
+            columns,
+            bytes,
+        })
+    }
+
+    pub fn concat_rows(parts: &[&Self]) -> Result<Self, BackendError> {
+        let Some(first) = parts.first() else {
+            return Err(BackendError::Io(String::from(
+                "cannot concatenate an empty matrix list",
+            )));
+        };
+        let columns = first.columns;
+        let encoding = Encoding::affine4();
+        let row_stride = encoding
+            .row_bytes(columns)
+            .map_err(|error| BackendError::Io(format!("affine row packing failed: {error}")))?;
+        let mut rows = 0_usize;
+        for part in parts {
+            if part.columns != columns {
+                return Err(BackendError::Io(String::from(
+                    "cannot concatenate matrices with different columns",
+                )));
+            }
+            rows = rows
+                .checked_add(part.rows)
+                .ok_or_else(|| BackendError::Io(String::from("affine concatenation overflow")))?;
+        }
+        let total = rows
+            .checked_mul(row_stride)
+            .ok_or_else(|| BackendError::Io(String::from("affine matrix size overflow")))?;
+        let mut bytes = Vec::with_capacity(total);
+        for part in parts {
+            bytes.extend_from_slice(&part.bytes);
+        }
+        Ok(Self {
+            rows,
+            columns,
+            bytes,
+        })
+    }
+
     pub fn matrix(&self) -> Result<Matrix, LinearError> {
         Matrix::new(self.rows, self.columns, Encoding::affine4())
     }
@@ -329,13 +385,9 @@ pub struct ResidentMuseLayerWeights {
     pub post_attention_layernorm: Vec<f32>,
     pub pre_feedforward_layernorm: Vec<f32>,
     pub post_feedforward_layernorm: Vec<f32>,
-    pub q_proj: breeze_metal::ResidentMatrix,
-    pub k_proj: breeze_metal::ResidentMatrix,
-    pub v_proj: breeze_metal::ResidentMatrix,
+    pub qkv_gate: breeze_metal::ResidentMatrix,
     pub o_proj: breeze_metal::ResidentMatrix,
-    pub attention_gate: breeze_metal::ResidentMatrix,
-    pub mlp_gate: breeze_metal::ResidentMatrix,
-    pub mlp_up: breeze_metal::ResidentMatrix,
+    pub mlp_gate_up: breeze_metal::ResidentMatrix,
     pub mlp_down: breeze_metal::ResidentMatrix,
 }
 
@@ -377,18 +429,17 @@ impl ResidentMuseWeights {
                 mlp_up,
                 mlp_down,
             } = layer;
+            let qkv_gate_host =
+                AffineMatrix::concat_rows(&[&q_proj, &k_proj, &v_proj, &attention_gate])?;
+            let mlp_gate_up_host = AffineMatrix::concat_rows(&[&mlp_gate, &mlp_up])?;
             resident_layers.push(ResidentMuseLayerWeights {
                 input_layernorm,
                 post_attention_layernorm,
                 pre_feedforward_layernorm,
                 post_feedforward_layernorm,
-                q_proj: q_proj.into_resident(executor)?,
-                k_proj: k_proj.into_resident(executor)?,
-                v_proj: v_proj.into_resident(executor)?,
+                qkv_gate: qkv_gate_host.into_resident(executor)?,
                 o_proj: o_proj.into_resident(executor)?,
-                attention_gate: attention_gate.into_resident(executor)?,
-                mlp_gate: mlp_gate.into_resident(executor)?,
-                mlp_up: mlp_up.into_resident(executor)?,
+                mlp_gate_up: mlp_gate_up_host.into_resident(executor)?,
                 mlp_down: mlp_down.into_resident(executor)?,
             });
         }

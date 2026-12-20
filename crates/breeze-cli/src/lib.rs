@@ -14,6 +14,8 @@ pub mod hardware;
 pub mod json;
 pub mod linear;
 pub mod muse_backend;
+#[cfg(target_os = "macos")]
+pub mod muse_cache;
 pub mod muse_gguf;
 pub mod muse_int4;
 pub mod muse_metal;

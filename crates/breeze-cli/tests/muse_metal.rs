@@ -1,6 +1,6 @@
 #![cfg(target_os = "macos")]
 
-use breeze_cli::muse_metal::AffineMatrix;
+use breeze_cli::muse_metal::{AffineMatrix, AffineMuseWeights};
 use breeze_core::linear::Activations;
 use breeze_core::quant::{Encoding, unpack_row};
 use breeze_metal::GemvExecutor;
@@ -68,4 +68,27 @@ fn affine4_conversion_runs_metal_gemv() {
     for (got, want) in resident_output.iter().zip(expected.iter()) {
         assert!((got - want).abs() < 1e-3, "{got} vs {want}");
     }
+}
+
+#[test]
+fn affine4_cache_round_trips_tiny_muse_weights() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
+    let parts = breeze_cli::muse_backend::load_muse_parts(&fixture).expect("load parts");
+    let affine = AffineMuseWeights::from_muse(&parts.config, &parts.weights).expect("affine");
+    let directory =
+        std::env::temp_dir().join(format!("breeze-muse-cache-test-{}", std::process::id()));
+    let path = directory.join("cache.bin");
+    let key = 0x0123_4567_89ab_cdef;
+    breeze_cli::muse_cache::save(&path, key, &parts.config, &affine).expect("save cache");
+    let loaded = breeze_cli::muse_cache::load(&path, key, &parts.config).expect("load cache");
+    assert_eq!(loaded.embed_tokens.bytes(), affine.embed_tokens.bytes());
+    assert_eq!(loaded.lm_head.bytes(), affine.lm_head.bytes());
+    assert_eq!(loaded.final_norm, affine.final_norm);
+    assert_eq!(loaded.layers.len(), affine.layers.len());
+    for (got, want) in loaded.layers.iter().zip(affine.layers.iter()) {
+        assert_eq!(got.q_proj.bytes(), want.q_proj.bytes());
+        assert_eq!(got.mlp_down.bytes(), want.mlp_down.bytes());
+        assert_eq!(got.input_layernorm, want.input_layernorm);
+    }
+    let _ = std::fs::remove_dir_all(directory);
 }
