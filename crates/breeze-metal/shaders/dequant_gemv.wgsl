@@ -11,7 +11,8 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> outputs: array<f32>;
 @group(0) @binding(3) var<uniform> params: Params;
 
-var<workgroup> partials: array<f32, 64>;
+var<workgroup> partials: array<f32, 256>;
+var<workgroup> act_group: array<f32, 64>;
 
 fn f32_from_bf16(bits: u32) -> f32 {
     return bitcast<f32>((bits & 0xffffu) << 16u);
@@ -150,46 +151,57 @@ fn gemv_affine(
     reduce_row(row, sum, lane);
 }
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(256)
 fn gemv_affine4_group64(
     @builtin(workgroup_id) workgroup: vec3<u32>,
     @builtin(local_invocation_id) local: vec3<u32>,
 ) {
     let row_in_block = local.x >> 3u;
     let lane = local.x & 7u;
-    let row = workgroup.x * 8u + row_in_block;
+    let row = workgroup.x * 32u + row_in_block;
     let row_base = row * params.row_stride;
+    let groups = params.columns / 64u;
     var sum = 0.0;
     if (row < params.rows) {
         var group_index = 0u;
         loop {
-            let column_base = group_index * 64u;
-            if (column_base >= params.columns) {
+            if (group_index >= groups) {
                 break;
             }
             let group_base = row_base + group_index * 36u;
-            let header = load_weight(group_base / 4u);
-            let scale = f32_from_f16(header & 0xffffu);
-            let minimum = f32_from_f16(header >> 16u);
-            var local_sum = 0.0;
-            var k = 0u;
-            loop {
-                if (k >= 8u) {
-                    break;
-                }
-                let within = lane + k * 8u;
-                let column = column_base + within;
-                if (column < params.columns) {
-                    let byte_offset = group_base + 4u + (within >> 1u);
-                    let word = load_weight(byte_offset / 4u);
-                    let shift = (byte_offset % 4u) * 8u + (within & 1u) * 4u;
-                    let code = (word >> shift) & 15u;
-                    local_sum = local_sum
-                        + (f32(code) * scale + minimum) * load_activation(column);
-                }
-                k = k + 1u;
-            }
-            sum = sum + local_sum;
+            let header = weights[group_base / 4u];
+            let scale_min = unpack2x16float(header);
+            let scale = vec4<f32>(scale_min.x);
+            let minimum = vec4<f32>(scale_min.y);
+            let word = weights[(group_base + 4u) / 4u + lane];
+            let base = group_index * 64u + lane * 8u;
+            let act0 = vec4<f32>(
+                activations[base],
+                activations[base + 1u],
+                activations[base + 2u],
+                activations[base + 3u],
+            );
+            let act1 = vec4<f32>(
+                activations[base + 4u],
+                activations[base + 5u],
+                activations[base + 6u],
+                activations[base + 7u],
+            );
+            let codes0 = vec4<f32>(
+                f32(word & 15u),
+                f32((word >> 4u) & 15u),
+                f32((word >> 8u) & 15u),
+                f32((word >> 12u) & 15u),
+            );
+            let codes1 = vec4<f32>(
+                f32((word >> 16u) & 15u),
+                f32((word >> 20u) & 15u),
+                f32((word >> 24u) & 15u),
+                f32((word >> 28u) & 15u),
+            );
+            sum = sum
+                + dot(codes0 * scale + minimum, act0)
+                + dot(codes1 * scale + minimum, act1);
             group_index = group_index + 1u;
         }
     }
