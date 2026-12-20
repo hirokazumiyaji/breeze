@@ -198,7 +198,9 @@ impl GemvPipelines {
         }
         let (pipeline, rows_per_workgroup) = match dispatch.encoding {
             GemvEncoding::Bf16 => (&self.bf16, 1u32),
-            GemvEncoding::Affine4 if dispatch.group == 64 => (&self.affine4_group64, 8u32),
+            GemvEncoding::Affine4 if dispatch.group == 64 && dispatch.columns % 64 == 0 => {
+                (&self.affine4_group64, 32u32)
+            }
             GemvEncoding::Affine2
             | GemvEncoding::Affine3
             | GemvEncoding::Affine4
@@ -302,6 +304,9 @@ struct ResidentChunk {
     first_row: usize,
     rows: usize,
     buffer: Option<MetalBuffer>,
+    input: Option<MetalBuffer>,
+    output: Option<MetalBuffer>,
+    params: Option<MetalBuffer>,
 }
 
 impl ResidentMatrix {
@@ -515,10 +520,43 @@ impl GemvExecutor {
                 .device
                 .create_buffer(bytes as u64, &host)
                 .map_err(GemvError::Metal)?;
+            let input = self
+                .device
+                .create_buffer((columns * 4) as u64, &[])
+                .map_err(GemvError::Metal)?;
+            let output_size = (chunk_rows + OUTPUT_GUARD_WORDS)
+                .checked_mul(4)
+                .ok_or(LinearError::InvalidTilePlan)?;
+            let output_buffer = self
+                .device
+                .create_buffer(output_size as u64, &[])
+                .map_err(GemvError::Metal)?;
+            let mut guard_bytes = [0_u8; OUTPUT_GUARD_WORDS * 4];
+            for guard in 0..OUTPUT_GUARD_WORDS {
+                guard_bytes[guard * 4..guard * 4 + 4]
+                    .copy_from_slice(&OUTPUT_GUARD_BITS.to_le_bytes());
+            }
+            self.device
+                .write_buffer(&output_buffer, (chunk_rows * 4) as u64, &guard_bytes)
+                .map_err(GemvError::Metal)?;
+            let mut params_bytes = Vec::with_capacity(20);
+            let rows_u32 = u32::try_from(chunk_rows).map_err(|_| LinearError::InvalidDimensions)?;
+            let columns_u32 = u32::try_from(columns).map_err(|_| LinearError::InvalidDimensions)?;
+            let stride_u32 = u32::try_from(row_stride).map_err(|_| LinearError::InvalidTilePlan)?;
+            for value in [rows_u32, columns_u32, stride_u32, group, encoding.bits()] {
+                params_bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            let params = self
+                .device
+                .create_buffer(20, &params_bytes)
+                .map_err(GemvError::Metal)?;
             chunks.push(ResidentChunk {
                 first_row,
                 rows: chunk_rows,
                 buffer: Some(buffer),
+                input: Some(input),
+                output: Some(output_buffer),
+                params: Some(params),
             });
             first_row += chunk_rows;
         }
@@ -560,40 +598,44 @@ impl GemvExecutor {
             let Some(weight_buffer) = chunk.buffer.take() else {
                 return Err(LinearError::InvalidTilePlan.into());
             };
-            let encoding = match resident.encoding {
-                GemvEncoding::Bf16 => Encoding::Bf16,
-                GemvEncoding::Affine2 => Encoding::Affine {
-                    bits: 2,
-                    group: resident.group as u16,
-                },
-                GemvEncoding::Affine3 => Encoding::Affine {
-                    bits: 3,
-                    group: resident.group as u16,
-                },
-                GemvEncoding::Affine4 => Encoding::Affine {
-                    bits: 4,
-                    group: resident.group as u16,
-                },
-                GemvEncoding::Affine6 => Encoding::Affine {
-                    bits: 6,
-                    group: resident.group as u16,
-                },
+            let Some(input_buffer) = chunk.input.take() else {
+                chunk.buffer = Some(weight_buffer);
+                return Err(LinearError::InvalidTilePlan.into());
             };
-            let matrix = match Matrix::new(chunk.rows, resident.columns, encoding) {
-                Ok(matrix) => matrix,
-                Err(error) => {
-                    chunk.buffer = Some(weight_buffer);
-                    return Err(GemvError::Linear(error));
-                }
+            let Some(output_buffer) = chunk.output.take() else {
+                chunk.buffer = Some(weight_buffer);
+                chunk.input = Some(input_buffer);
+                return Err(LinearError::InvalidTilePlan.into());
             };
-            let (input_buffer, output_buffer, params, dispatch) =
-                match prepare_tile(&self.device, &input_bytes, &matrix, chunk.rows) {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        chunk.buffer = Some(weight_buffer);
-                        return Err(error);
-                    }
-                };
+            let Some(params) = chunk.params.take() else {
+                chunk.buffer = Some(weight_buffer);
+                chunk.input = Some(input_buffer);
+                chunk.output = Some(output_buffer);
+                return Err(LinearError::InvalidTilePlan.into());
+            };
+            if let Err(error) = self.device.write_buffer(&input_buffer, 0, &input_bytes) {
+                chunk.buffer = Some(weight_buffer);
+                chunk.input = Some(input_buffer);
+                chunk.output = Some(output_buffer);
+                chunk.params = Some(params);
+                return Err(GemvError::Metal(error));
+            }
+            let encoding = match &resident.encoding {
+                GemvEncoding::Bf16 => GemvEncoding::Bf16,
+                GemvEncoding::Affine2 => GemvEncoding::Affine2,
+                GemvEncoding::Affine3 => GemvEncoding::Affine3,
+                GemvEncoding::Affine4 => GemvEncoding::Affine4,
+                GemvEncoding::Affine6 => GemvEncoding::Affine6,
+            };
+            let dispatch = GemvDispatch {
+                rows: u32::try_from(chunk.rows).map_err(|_| LinearError::InvalidDimensions)?,
+                columns: u32::try_from(resident.columns)
+                    .map_err(|_| LinearError::InvalidDimensions)?,
+                row_stride: u32::try_from(resident.row_stride)
+                    .map_err(|_| LinearError::InvalidTilePlan)?,
+                group: resident.group,
+                encoding,
+            };
             let batch = GemvBatch {
                 weights: weight_buffer,
                 input: input_buffer,
@@ -605,16 +647,26 @@ impl GemvExecutor {
                 Ok(ticket) => ticket,
                 Err((error, batch)) => {
                     chunk.buffer = Some(batch.weights);
+                    chunk.input = Some(batch.input);
+                    chunk.output = Some(batch.output);
+                    chunk.params = Some(batch.params);
                     return Err(GemvError::Metal(error));
                 }
             };
-            let leases = ticket.wait().map_err(GemvError::Metal)?;
+            let leases = match ticket.wait() {
+                Ok(leases) => leases,
+                Err(error) => return Err(GemvError::Metal(error)),
+            };
+            let chunk_rows = chunk.rows;
             chunk.buffer = Some(leases.weights);
+            chunk.input = Some(leases.input);
+            chunk.params = Some(leases.params);
             let output_bytes = self
                 .device
                 .read_buffer(&leases.output)
                 .map_err(GemvError::Metal)?;
-            let expected = (chunk.rows + OUTPUT_GUARD_WORDS)
+            chunk.output = Some(leases.output);
+            let expected = (chunk_rows + OUTPUT_GUARD_WORDS)
                 .checked_mul(4)
                 .ok_or(LinearError::InvalidTilePlan)?;
             if output_bytes.len() != expected {
@@ -623,7 +675,7 @@ impl GemvExecutor {
                 ))));
             }
             for guard in 0..OUTPUT_GUARD_WORDS {
-                let offset = (chunk.rows + guard) * 4;
+                let offset = (chunk_rows + guard) * 4;
                 let bits = u32::from_le_bytes([
                     output_bytes[offset],
                     output_bytes[offset + 1],
@@ -636,7 +688,7 @@ impl GemvExecutor {
                     ))));
                 }
             }
-            for row in 0..chunk.rows {
+            for row in 0..chunk_rows {
                 let offset = row * 4;
                 output[chunk.first_row + row] = f32::from_le_bytes([
                     output_bytes[offset],
@@ -646,7 +698,7 @@ impl GemvExecutor {
                 ]);
             }
             transfer_bytes = transfer_bytes
-                .checked_add(chunk.rows * resident.row_stride)
+                .checked_add(chunk_rows * resident.row_stride)
                 .ok_or(LinearError::InvalidTilePlan)?;
             tiles += 1;
         }

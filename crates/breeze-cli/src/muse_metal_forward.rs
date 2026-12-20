@@ -321,6 +321,18 @@ impl MuseMetalModel {
         }
     }
 
+    /// Trigger Metal pipeline compilation and a first resident GEMV before use.
+    pub fn warmup(&mut self) -> Result<(), ModelError> {
+        if let Some(layer) = self.weights.layers.first_mut() {
+            let input = vec![0.0_f32; self.config.hidden_size()];
+            let rows = self.config.num_attention_heads() * self.config.head_dim() * 2
+                + self.config.num_key_value_heads() * self.config.head_dim() * 2;
+            let mut output = vec![0.0_f32; rows];
+            linear(&mut self.executor, &mut layer.qkv_gate, &input, &mut output)?;
+        }
+        Ok(())
+    }
+
     fn new_state(&self) -> MuseMetalState {
         let mut caches = Vec::with_capacity(self.config.num_hidden_layers());
         for _ in 0..self.config.num_hidden_layers() {
@@ -518,8 +530,7 @@ pub fn load_muse_metal(directory: &std::path::Path) -> Result<LoadedMuseMetal, B
     let executor = GemvExecutor::open(4 * 1024 * 1024)
         .map_err(|error| BackendError::Budget(format!("Metal GEMV setup failed: {error}")))?;
     let resident = ResidentMuseWeights::from_affine(&executor, affine)?;
-    Ok(LoadedMuseMetal {
-        model: MuseMetalModel::new(config, resident, executor),
-        tokenizer,
-    })
+    let mut model = MuseMetalModel::new(config, resident, executor);
+    model.warmup()?;
+    Ok(LoadedMuseMetal { model, tokenizer })
 }

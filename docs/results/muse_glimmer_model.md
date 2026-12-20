@@ -40,7 +40,11 @@
   for every token. Resident chunks use the adapter's storage-buffer binding
   limit (capped at 256 MiB).
 - `crates/breeze-metal/shaders/dequant_gemv.wgsl` has a specialized affine4
-  group-64 path processing 8 rows per 64-thread workgroup.
+  group-64 path processing 32 rows per 256-thread workgroup with unrolled
+  8-nibble word decoding and `vec4` dot products.
+- The first resident GEMV is run as a warmup during model load so Metal
+  pipeline compilation is outside the first measured prefill; resident
+  input/output/params buffers are reused across calls.
 - `crates/breeze-cli/src/muse_cache.rs` caches the converted affine4 weight set
   (default macOS `~/Library/Caches/breeze`, override
   `BREEZE_MUSE_CACHE_DIR`, disable with `BREEZE_MUSE_CACHE=0`). Large GGUF
@@ -101,14 +105,17 @@
   - resident weights, cold conversion cache: 88.46 s total, ~11.25 s prefill,
     30.6 GB peak RSS;
   - resident weights, warm affine4 cache (fused projections + specialized
-    affine4 shader): 17.18 s total, 8.16 s forward prefill for 2 tokens,
-    19.7 GB peak RSS;
+    affine4 shader + warmup): 2.14 s prefill for 2 tokens (0.933 tok/s) and
+    0.556 tok/s decode over 2 tokens; total process wall 19.67 s including
+    load/upload, 19.3 GB peak RSS;
   - earlier streaming path: 81.57 s total, 24.17 s prefill, 31.6 GB peak RSS;
   - CPU reference: 104.29 s total, 97.76 s prefill, 15.9 GB peak RSS.
-  Warm Metal prefill is ~12x faster than CPU and total wall time is ~6x lower.
-  The forward itself is still far behind llama.cpp Metal (pp2 7.30 t/s);
-  native Q4_K GEMV, GPU-resident activations/fused layer kernels and deeper
-  batching are the next optimizations.
+  Warm Metal prefill is now ~45x faster than CPU (0.933 vs ~0.020 tok/s).
+  The forward is still ~8x behind llama.cpp Metal (pp2 7.30 t/s, tg1 5.19 t/s);
+  per-GEMV host synchronization/readback (~3 ms fixed per call) is the main
+  remaining bottleneck, so the next step is keeping the full Muse layer
+  (norms, RoPE, attention, SwiGLU, residuals) on the GPU with one submission
+  per token.
 - A quick same-artifact reference on the M3 Max with llama.cpp's Metal backend
   (`llama-bench -m ...UD-Q4_K_XL.gguf -p 2 -n 1 -r 1 -ngl 99`) reported
   pp2 7.30 t/s and tg1 5.19 t/s, versus Breeze's CPU reference pp2
