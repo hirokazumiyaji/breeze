@@ -869,7 +869,7 @@ fn execute(
                 Err(_) => true,
             };
             if metal {
-                match crate::muse_metal_forward::load_muse_metal(&arguments.model) {
+                match crate::muse_gpu::load_muse_gpu(&arguments.model, arguments.context) {
                     Ok(loaded) => {
                         return run_loaded_model(
                             loaded.model,

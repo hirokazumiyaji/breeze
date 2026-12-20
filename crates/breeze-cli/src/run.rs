@@ -366,7 +366,7 @@ fn execute_muse(
     let strict_metal = std::env::var("BREEZE_MUSE_BACKEND").ok().as_deref() == Some("metal");
     #[cfg(target_os = "macos")]
     if muse_metal_enabled() {
-        match crate::muse_metal_forward::load_muse_metal(&arguments.model) {
+        match crate::muse_gpu::load_muse_gpu(&arguments.model, arguments.context) {
             Ok(loaded) => {
                 return run_muse_model(loaded.model, &loaded.tokenizer, arguments, stdin, stdout);
             }
