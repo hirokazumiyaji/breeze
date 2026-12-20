@@ -14,7 +14,7 @@ use breeze_core::quant::Encoding;
 
 const OUTPUT_GUARD_WORDS: usize = 2;
 const OUTPUT_GUARD_BITS: u32 = 0x7fc0_dead;
-const RESIDENT_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+const RESIDENT_CHUNK_BYTES: usize = 256 * 1024 * 1024;
 
 /// Failures from the linear operator.
 #[derive(Debug, PartialEq, Eq)]
@@ -61,6 +61,7 @@ pub(crate) struct GemvPipelines {
     layout: wgpu::BindGroupLayout,
     bf16: wgpu::ComputePipeline,
     affine: wgpu::ComputePipeline,
+    affine4_group64: wgpu::ComputePipeline,
 }
 
 impl GemvPipelines {
@@ -136,6 +137,14 @@ impl GemvPipelines {
             compilation_options: Default::default(),
             cache: None,
         });
+        let affine4_group64 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("breeze-dequant-gemv-affine4-group64"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("gemv_affine4_group64"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
         let _norm = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("breeze-dequant-gemv-norm"),
             layout: None,
@@ -151,6 +160,7 @@ impl GemvPipelines {
             layout,
             bf16,
             affine,
+            affine4_group64,
         })
     }
 
@@ -186,12 +196,13 @@ impl GemvPipelines {
         if 20 > u64::from(device.limits().max_uniform_buffer_binding_size) {
             return Err(MetalError::InvalidDispatch);
         }
-        let pipeline = match dispatch.encoding {
-            GemvEncoding::Bf16 => &self.bf16,
+        let (pipeline, rows_per_workgroup) = match dispatch.encoding {
+            GemvEncoding::Bf16 => (&self.bf16, 1u32),
+            GemvEncoding::Affine4 if dispatch.group == 64 => (&self.affine4_group64, 8u32),
             GemvEncoding::Affine2
             | GemvEncoding::Affine3
             | GemvEncoding::Affine4
-            | GemvEncoding::Affine6 => &self.affine,
+            | GemvEncoding::Affine6 => (&self.affine, 1u32),
         };
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("breeze-dequant-gemv"),
@@ -233,7 +244,7 @@ impl GemvPipelines {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(dispatch.rows, 1, 1);
+            pass.dispatch_workgroups(dispatch.rows.div_ceil(rows_per_workgroup), 1, 1);
         }
         let _submission = queue.submit(Some(encoder.finish()));
         let (sender, receiver) = mpsc::channel();
@@ -474,12 +485,15 @@ impl GemvExecutor {
         };
         let max_workgroups = usize::try_from(self.device.max_workgroups())
             .map_err(|_| LinearError::InvalidTilePlan)?;
-        let max_rows_by_binding = RESIDENT_CHUNK_BYTES
+        let binding_budget = usize::try_from(self.device.max_buffer_binding_size())
+            .unwrap_or(RESIDENT_CHUNK_BYTES)
+            .min(RESIDENT_CHUNK_BYTES);
+        let max_rows_by_binding = binding_budget
             .checked_div(row_stride)
             .filter(|rows| *rows > 0)
             .ok_or(LinearError::RowTooLarge {
                 row_bytes: row_stride,
-                slot_bytes: RESIDENT_CHUNK_BYTES,
+                slot_bytes: binding_budget,
             })?;
         let max_rows = max_workgroups.min(max_rows_by_binding);
         if max_rows == 0 {

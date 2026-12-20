@@ -159,12 +159,18 @@ fn process_token(
         let layer = &mut weights.layers[layer_index];
         let normed =
             rms_norm_with_scale(&hidden, &layer.input_layernorm, config.rms_norm_eps(), true);
-        let mut q = vec![0.0_f32; q_dim];
-        linear(executor, &mut layer.q_proj, &normed, &mut q)?;
-        let mut k = vec![0.0_f32; kv_dim];
-        linear(executor, &mut layer.k_proj, &normed, &mut k)?;
-        let mut v = vec![0.0_f32; kv_dim];
-        linear(executor, &mut layer.v_proj, &normed, &mut v)?;
+        let mut qkv_gate_values = vec![0.0_f32; q_dim * 2 + kv_dim * 2];
+        linear(executor, &mut layer.qkv_gate, &normed, &mut qkv_gate_values)?;
+        let q_end = q_dim;
+        let k_end = q_end + kv_dim;
+        let v_end = k_end + kv_dim;
+        let gate_start = v_end;
+        let mut q = Vec::with_capacity(q_dim);
+        q.extend_from_slice(&qkv_gate_values[..q_end]);
+        let mut k = Vec::with_capacity(kv_dim);
+        k.extend_from_slice(&qkv_gate_values[q_end..k_end]);
+        let mut v = Vec::with_capacity(kv_dim);
+        v.extend_from_slice(&qkv_gate_values[k_end..v_end]);
         head_rms_norm(
             &mut q,
             num_heads,
@@ -230,10 +236,8 @@ fn process_token(
                 }
             }
         }
-        let mut gate = vec![0.0_f32; q_dim];
-        linear(executor, &mut layer.attention_gate, &normed, &mut gate)?;
         for index in 0..q_dim {
-            attention[index] *= sigmoid_f32(gate[index]);
+            attention[index] *= sigmoid_f32(qkv_gate_values[gate_start + index]);
         }
         let mut projected = vec![0.0_f32; hidden_size];
         linear(executor, &mut layer.o_proj, &attention, &mut projected)?;
@@ -252,13 +256,12 @@ fn process_token(
             config.rms_norm_eps(),
             true,
         );
-        let mut gate = vec![0.0_f32; config.intermediate_size()];
-        linear(executor, &mut layer.mlp_gate, &pre_mlp, &mut gate)?;
-        let mut up = vec![0.0_f32; config.intermediate_size()];
-        linear(executor, &mut layer.mlp_up, &pre_mlp, &mut up)?;
-        let mut activated = gate;
+        let intermediate = config.intermediate_size();
+        let mut gate_up = vec![0.0_f32; intermediate * 2];
+        linear(executor, &mut layer.mlp_gate_up, &pre_mlp, &mut gate_up)?;
+        let mut activated = vec![0.0_f32; intermediate];
         for (index, value) in activated.iter_mut().enumerate() {
-            *value = silu_f32(*value) * up[index];
+            *value = silu_f32(gate_up[index]) * gate_up[intermediate + index];
         }
         let mut down = vec![0.0_f32; hidden_size];
         linear(executor, &mut layer.mlp_down, &activated, &mut down)?;
@@ -479,13 +482,39 @@ impl Model for MuseMetalModel {
 
 /// Load Muse weights and convert them to affine4 for Metal execution.
 pub fn load_muse_metal(directory: &std::path::Path) -> Result<LoadedMuseMetal, BackendError> {
-    let LoadedMuseParts {
-        config,
-        weights,
-        tokenizer,
-    } = load_muse_parts(directory)?;
-    let affine = AffineMuseWeights::from_muse(&config, &weights)?;
-    drop(weights);
+    let loaded_config = crate::muse_backend::load_config(directory)?;
+    let gguf_path = crate::muse_gguf::find_gguf(directory)?;
+    let cache = gguf_path
+        .as_ref()
+        .filter(|path| {
+            std::fs::metadata(path)
+                .map(|metadata| metadata.len() >= 1024 * 1024 * 1024)
+                .unwrap_or(false)
+        })
+        .and_then(|path| {
+            let key = crate::muse_cache::cache_key(path, &loaded_config);
+            crate::muse_cache::cache_file(key).map(|file| (file, key))
+        });
+    let cached = cache
+        .as_ref()
+        .and_then(|(file, key)| crate::muse_cache::load(file, *key, &loaded_config));
+    let (config, tokenizer, affine) = if let Some(affine) = cached {
+        let tokenizer = MuseTokenizer::from_file(&directory.join("tokenizer.json"))
+            .map_err(|error| BackendError::Io(error.to_string()))?;
+        (loaded_config, tokenizer, affine)
+    } else {
+        let LoadedMuseParts {
+            config,
+            weights,
+            tokenizer,
+        } = load_muse_parts(directory)?;
+        let affine = AffineMuseWeights::from_muse(&config, &weights)?;
+        drop(weights);
+        if let Some((file, key)) = cache.as_ref() {
+            let _ = crate::muse_cache::save(file, *key, &config, &affine);
+        }
+        (config, tokenizer, affine)
+    };
     let executor = GemvExecutor::open(4 * 1024 * 1024)
         .map_err(|error| BackendError::Budget(format!("Metal GEMV setup failed: {error}")))?;
     let resident = ResidentMuseWeights::from_affine(&executor, affine)?;

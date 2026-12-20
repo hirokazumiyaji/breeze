@@ -150,6 +150,67 @@ fn gemv_affine(
     reduce_row(row, sum, lane);
 }
 
+@compute @workgroup_size(64)
+fn gemv_affine4_group64(
+    @builtin(workgroup_id) workgroup: vec3<u32>,
+    @builtin(local_invocation_id) local: vec3<u32>,
+) {
+    let row_in_block = local.x >> 3u;
+    let lane = local.x & 7u;
+    let row = workgroup.x * 8u + row_in_block;
+    let row_base = row * params.row_stride;
+    var sum = 0.0;
+    if (row < params.rows) {
+        var group_index = 0u;
+        loop {
+            let column_base = group_index * 64u;
+            if (column_base >= params.columns) {
+                break;
+            }
+            let group_base = row_base + group_index * 36u;
+            let header = load_weight(group_base / 4u);
+            let scale = f32_from_f16(header & 0xffffu);
+            let minimum = f32_from_f16(header >> 16u);
+            var local_sum = 0.0;
+            var k = 0u;
+            loop {
+                if (k >= 8u) {
+                    break;
+                }
+                let within = lane + k * 8u;
+                let column = column_base + within;
+                if (column < params.columns) {
+                    let byte_offset = group_base + 4u + (within >> 1u);
+                    let word = load_weight(byte_offset / 4u);
+                    let shift = (byte_offset % 4u) * 8u + (within & 1u) * 4u;
+                    let code = (word >> shift) & 15u;
+                    local_sum = local_sum
+                        + (f32(code) * scale + minimum) * load_activation(column);
+                }
+                k = k + 1u;
+            }
+            sum = sum + local_sum;
+            group_index = group_index + 1u;
+        }
+    }
+    partials[local.x] = sum;
+    workgroupBarrier();
+    var stride = 4u;
+    loop {
+        if (lane < stride) {
+            partials[local.x] = partials[local.x] + partials[local.x + stride];
+        }
+        workgroupBarrier();
+        if (stride == 1u) {
+            break;
+        }
+        stride = stride / 2u;
+    }
+    if (lane == 0u && row < params.rows) {
+        outputs[row] = partials[local.x];
+    }
+}
+
 struct NormParams {
     rows: u32,
     columns: u32,

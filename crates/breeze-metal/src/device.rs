@@ -293,6 +293,17 @@ impl Device {
         &self.queue
     }
 
+    /// Maximum storage-buffer binding size reported by the adapter.
+    pub fn max_buffer_binding_size(&self) -> u64 {
+        u64::from(
+            self.queue
+                .backend()
+                .device
+                .limits()
+                .max_storage_buffer_binding_size,
+        )
+    }
+
     /// Maximum compute workgroups in one dispatch dimension.
     pub fn max_workgroups(&self) -> u32 {
         self.queue.backend().max_workgroups

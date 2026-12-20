@@ -37,7 +37,17 @@
 - `crates/breeze-metal/src/gemv.rs` adds a `ResidentMatrix` and
   `GemvExecutor::load_resident`/`linear_resident` API that keeps packed rows
   in Metal buffers instead of re-uploading them through the two transfer slots
-  for every token.
+  for every token. Resident chunks use the adapter's storage-buffer binding
+  limit (capped at 256 MiB).
+- `crates/breeze-metal/shaders/dequant_gemv.wgsl` has a specialized affine4
+  group-64 path processing 8 rows per 64-thread workgroup.
+- `crates/breeze-cli/src/muse_cache.rs` caches the converted affine4 weight set
+  (default macOS `~/Library/Caches/breeze`, override
+  `BREEZE_MUSE_CACHE_DIR`, disable with `BREEZE_MUSE_CACHE=0`). Large GGUF
+  loads reuse the cache and skip both GGUF parsing and affine4 conversion.
+- The Metal forward fuses q/k/v/attention-gate projections into one resident
+  matrix and MLP gate/up into one resident matrix, halving per-layer GEMV
+  calls.
 - `crates/breeze-cli/src/muse_metal_forward.rs` implements the full Metal
   Muse forward with affine4 GEMV, KV cache, norms, RoPE, attention and output
   softcap; loaded matrices are uploaded to resident Metal buffers. On macOS `run`/`bench`/`serve` default to this path when the Metal
@@ -88,15 +98,17 @@
   `UD-Q4_K_XL` GGUF (`BREEZE_MUSE_BACKEND=metal breeze bench --prompt-len 2
   --gen-len 1 --runs 1 --context 64 --json`). The resident-weight path keeps
   packed affine4 rows in Metal buffers and reuses them across tokens:
-  - resident weights: 105.34 s total (conversion/upload dominates), 13.41 s
-    forward prefill for 2 tokens, 22.3 GB peak RSS;
+  - resident weights, cold conversion cache: 88.46 s total, ~11.25 s prefill,
+    30.6 GB peak RSS;
+  - resident weights, warm affine4 cache (fused projections + specialized
+    affine4 shader): 17.18 s total, 8.16 s forward prefill for 2 tokens,
+    19.7 GB peak RSS;
   - earlier streaming path: 81.57 s total, 24.17 s prefill, 31.6 GB peak RSS;
   - CPU reference: 104.29 s total, 97.76 s prefill, 15.9 GB peak RSS.
-  Resident Metal is ~7x faster than CPU in prefill, but total wall time is
-  currently dominated by affine4 conversion and upload. The forward itself is
-  still far behind llama.cpp Metal (pp2 7.30 t/s); native Q4_K GEMV, fused
-  layer kernels, GPU-resident activations and a cached converted artifact are
-  the next optimizations.
+  Warm Metal prefill is ~12x faster than CPU and total wall time is ~6x lower.
+  The forward itself is still far behind llama.cpp Metal (pp2 7.30 t/s);
+  native Q4_K GEMV, GPU-resident activations/fused layer kernels and deeper
+  batching are the next optimizations.
 - A quick same-artifact reference on the M3 Max with llama.cpp's Metal backend
   (`llama-bench -m ...UD-Q4_K_XL.gguf -p 2 -n 1 -r 1 -ngl 99`) reported
   pp2 7.30 t/s and tg1 5.19 t/s, versus Breeze's CPU reference pp2
