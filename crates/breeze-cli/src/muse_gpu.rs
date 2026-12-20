@@ -839,28 +839,24 @@ impl GpuRunner {
 }
 
 fn record_pass(
-    encoder: &mut wgpu::CommandEncoder,
+    pass: &mut wgpu::ComputePass<'_>,
     pipeline: &wgpu::ComputePipeline,
     bind: &wgpu::BindGroup,
     workgroups: u32,
 ) {
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some("breeze-muse-gpu-pass"),
-        timestamp_writes: None,
-    });
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, bind, &[]);
     pass.dispatch_workgroups(workgroups.max(1), 1, 1);
 }
 
-fn record_op(encoder: &mut wgpu::CommandEncoder, pipelines: &Pipelines, op: &GemvOp) {
+fn record_op(pass: &mut wgpu::ComputePass<'_>, pipelines: &Pipelines, op: &GemvOp) {
     let pipeline = if op.specialized {
         &pipelines.gemv
     } else {
         &pipelines.gemv_generic
     };
     for (bind, workgroups) in op.binds.iter().zip(op.workgroups.iter()) {
-        record_pass(encoder, pipeline, bind, *workgroups);
+        record_pass(pass, pipeline, bind, *workgroups);
     }
 }
 
@@ -889,31 +885,37 @@ impl GpuRunner {
         let qk_groups = self.pipelines_qk_workgroups();
         let attn_groups = self.num_heads as u32;
         let silu_groups = self.pipelines_silu_workgroups();
-        for layer in &self.layers {
-            record_pass(&mut encoder, &self.pipelines.norm, &layer.input_norm, 1);
-            record_op(&mut encoder, &self.pipelines, &layer.qkv);
-            record_pass(&mut encoder, &self.pipelines.qk, &layer.qk, qk_groups);
-            record_pass(
-                &mut encoder,
-                &self.pipelines.attn,
-                &layer.attention,
-                attn_groups,
-            );
-            record_op(&mut encoder, &self.pipelines, &layer.o_proj);
-            record_pass(&mut encoder, &self.pipelines.norm, &layer.post_attn_norm, 1);
-            record_pass(&mut encoder, &self.pipelines.norm, &layer.pre_ffn_norm, 1);
-            record_op(&mut encoder, &self.pipelines, &layer.mlp_gate_up);
-            record_pass(
-                &mut encoder,
-                &self.pipelines.silu,
-                self.silu_bind_group(),
-                silu_groups,
-            );
-            record_op(&mut encoder, &self.pipelines, &layer.mlp_down);
-            record_pass(&mut encoder, &self.pipelines.norm, &layer.post_ffn_norm, 1);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("breeze-muse-gpu-token"),
+                timestamp_writes: None,
+            });
+            for layer in &self.layers {
+                record_pass(&mut pass, &self.pipelines.norm, &layer.input_norm, 1);
+                record_op(&mut pass, &self.pipelines, &layer.qkv);
+                record_pass(&mut pass, &self.pipelines.qk, &layer.qk, qk_groups);
+                record_pass(
+                    &mut pass,
+                    &self.pipelines.attn,
+                    &layer.attention,
+                    attn_groups,
+                );
+                record_op(&mut pass, &self.pipelines, &layer.o_proj);
+                record_pass(&mut pass, &self.pipelines.norm, &layer.post_attn_norm, 1);
+                record_pass(&mut pass, &self.pipelines.norm, &layer.pre_ffn_norm, 1);
+                record_op(&mut pass, &self.pipelines, &layer.mlp_gate_up);
+                record_pass(
+                    &mut pass,
+                    &self.pipelines.silu,
+                    self.silu_bind_group(),
+                    silu_groups,
+                );
+                record_op(&mut pass, &self.pipelines, &layer.mlp_down);
+                record_pass(&mut pass, &self.pipelines.norm, &layer.post_ffn_norm, 1);
+            }
+            record_pass(&mut pass, &self.pipelines.norm, &self.final_norm, 1);
+            record_op(&mut pass, &self.pipelines, &self.lm_head);
         }
-        record_pass(&mut encoder, &self.pipelines.norm, &self.final_norm, 1);
-        record_op(&mut encoder, &self.pipelines, &self.lm_head);
         if want_logits {
             let size = self.shared.logits.size();
             encoder.copy_buffer_to_buffer(&self.shared.logits, 0, &self.logits_staging, 0, size);

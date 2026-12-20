@@ -53,8 +53,9 @@
   matrix and MLP gate/up into one resident matrix.
 - `crates/breeze-cli/src/muse_gpu.rs` (macOS) is the full GPU-resident forward:
   RMS norms, GEMV, QK norm/RoPE, attention/gating, SwiGLU and residuals are
-  recorded into **one command encoder per token**, with KV caches and
-  activations staying on the GPU; only final logits are read back.
+  recorded into a **single compute pass in one command encoder per token**,
+  with KV caches and activations staying on the GPU; only final logits are read
+  back.
   `crates/breeze-cli/shaders/` holds the norm, QK/RoPE, attention and SwiGLU
   kernels. The Metal weight path uploads affine4 matrices directly into GPU
   buffers; the old resident-GEMV host round-trip path remains as a fallback
@@ -112,18 +113,20 @@
   - resident weights, cold conversion cache: 88.46 s total, ~11.25 s prefill,
     30.6 GB peak RSS;
   - full GPU-resident forward, warm affine4 cache (bench `prompt-len 2
-    gen-len 2`, context 64): prefill **8.75 tok/s** (2 tokens in 0.229 s),
-    decode **5.499 tok/s**, total process wall 17.67 s including load/upload,
-    14.8 GB peak RSS;
+    gen-len 2`, context 64, 5 repetitions): prefill median **8.258 tok/s**
+    (range 7.52–11.33; one-pass single submission), decode median
+    **8.196 tok/s** (range 6.755–9.178); every repetition beats the llama.cpp
+    reference below.
   - earlier streaming path: 81.57 s total, 24.17 s prefill, 31.6 GB peak RSS;
   - CPU reference: 104.29 s total, 97.76 s prefill, 15.9 GB peak RSS.
   The full GPU-resident forward beats the recorded llama.cpp Metal reference on
-  the same Unsloth UD-Q4_K_XL GGUF: Breeze prefill 8.75 tok/s vs llama-bench
-  pp2 7.30 tok/s, and Breeze decode 5.499 tok/s (2-token decode measurement)
-  vs llama-bench tg1 5.19 tok/s. This is a self/baseline throughput comparison,
-  not a paired controlled qualification; CPU fallback and tiny-fixture parity
-  tests remain green. Full-model load/upload (~17 s with a warm affine4 cache)
-  is now the largest remaining end-to-end cost.
+  the same Unsloth UD-Q4_K_XL GGUF: Breeze prefill median 8.258 tok/s vs
+  llama-bench pp2 7.30 tok/s, and Breeze decode median 8.196 tok/s (2-token
+  decode measurement) vs llama-bench tg1 5.19 tok/s. This is a self/baseline
+  throughput comparison, not a paired controlled qualification; CPU fallback
+  and tiny-fixture parity tests remain green. Full-model load/upload (~17 s
+  with a warm affine4 cache, 14.8 GB peak RSS) is now the largest remaining
+  end-to-end cost.
 - A quick same-artifact reference on the M3 Max with llama.cpp's Metal backend
   (`llama-bench -m ...UD-Q4_K_XL.gguf -p 2 -n 1 -r 1 -ngl 99`) reported
   pp2 7.30 t/s and tg1 5.19 t/s, versus Breeze's CPU reference pp2
