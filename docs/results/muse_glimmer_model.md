@@ -996,6 +996,16 @@ trials. Rates were 31.817 → 30.541, 31.035 → 30.979, 32.085 → 32.964,
 speedup was 0.986× (about 1.4% slower; geometric mean 0.990×). The original
 staging mapping was retained.
 
+**Rejected padded 64-token tail.** Batches of 49–63 tokens previously used
+two 32-token workgroups, padding to 64 slots. A variant routed those tails
+through one 64-token workgroup instead, keeping the same padded work but
+staging weights once. The native CPU comparison passed, but on 63-token
+prompts the variant was slower in four of six paired FP32 trials. Rates were
+33.029 → 32.778, 32.240 → 31.123, 33.244 → 32.787, 32.824 → 33.181,
+33.772 → 32.529 and 31.552 → 31.725 tok/s. The median paired speedup was
+0.989× (about 1.1% slower; geometric mean 0.987×). The two 32-token
+workgroups were retained for these tails.
+
 ## Historical measurements and limits
 
 - This is the portable text-only model core plus tokenizer, loader and
