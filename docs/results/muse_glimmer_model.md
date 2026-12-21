@@ -53,7 +53,7 @@
   each row of its row pair. The prefill shader reads the same tiles. It fuses
   Q/K/V/gate and MLP gate/up across binding-sized chunks. Projections with
   other formats use affine4. Embeddings retain the source representation.
-- GGUF reads and Metal uploads each use up to four workers. Layers retain
+- GGUF reads and Metal uploads each use up to eight workers. Layers retain
   their original order. Each GPU submission processes up to 128 tokens.
   Below four tokens, each 32-thread Q4_K workgroup computes eight rows.
   Four lanes share each input slice and accumulate separate pairs of rows.
@@ -61,10 +61,12 @@
   Larger batches share decoded weights across 64 output rows. A full
   64-token tile uses 128 threads, each accumulating the same 4 × 8 output
   block in two 4 × 4 f32 matrices; each weight row is unpacked once for 64
-  tokens instead of once per 32 tokens. Smaller tiles use 8, 16 or 32 tokens
-  per workgroup. After the full 64-token tiles, a remainder of 1–8 tokens
-  uses an 8-token tile, 9–16 uses a 16-token tile, 17–31 uses one more full
-  tile and 32–63 uses one or two full tiles plus an optional short tail.
+  tokens instead of once per 32 tokens. The two halves of the workgroup
+  unpack the low and high nibble tiles in parallel. Smaller tiles use 8, 16
+  or 32 tokens per workgroup. After the full 64-token tiles, a remainder of
+  1–8 tokens uses an 8-token tile, 9–16 uses a 16-token tile, 17–31 uses one
+  more full tile and 32–63 uses one or two full tiles plus an optional short
+  tail.
   The high nibbles stay in their original bit positions, with their scale
   divided by 16.
 - The experimental [FP16 prefill setting](#half-precision-prefill-tiles)
@@ -922,6 +924,151 @@ seven tests in both default FP32 and `BREEZE_MUSE_F16_PREFILL=1` modes.
 The release binary also produced the same 137-byte output as the round-one
 binary for the 32-token `reverse a string` prompt (SHA-256
 `8898e82f06b701bfd342a64679234fb30c98d0eba26245328865a34bd94e69e6`).
+
+### Parallel weight unpacking in 64-token tiles
+
+The first 64-token workgroup left half of its 128 threads idle while staging
+weight rows: each of the first 64 threads unpacked both the low and high
+nibble tiles for one row. Now the lower half of the workgroup writes the four
+low-nibble tiles for rows 0–63 while the upper half writes the four
+high-nibble tiles for the same rows. Both halves load the same header and
+packed codes, which the cache broadcasts, and every thread performs half as
+many nibble conversions per K step. Activation staging already used both
+halves. The shared-memory layout, arithmetic, barriers and batch dispatch are
+unchanged.
+
+**Paired FP32 measurements.** The same resident-model harness alternated the
+previous and new unpacking inside the 64-token workgroup for six pairs of
+256-token prompts. Background load remained high and variable. The new
+unpacking was faster in four pairs, essentially tied in one and slower in one.
+
+| Pair | Previous unpack (tok/s) | Parallel unpack (tok/s) | New / previous |
+| ---: | ---: | ---: | ---: |
+| 1 | 39.956 | 38.888 | 0.973× |
+| 2 | 38.975 | 38.945 | 0.999× |
+| 3 | 39.503 | 41.471 | 1.050× |
+| 4 | 35.783 | 40.993 | 1.146× |
+| 5 | 37.627 | 39.145 | 1.040× |
+| 6 | 38.220 | 39.001 | 1.020× |
+
+The median within-pair speedup was 1.030× and the geometric mean 1.037×.
+Medians of the absolute rates moved from 38.598 to 39.073 tok/s (+1.2%).
+This is a small improvement, and the single slower pair is within the
+observed run-to-run variation. With `BREEZE_MUSE_F16_PREFILL=1`, three of
+four pairs were faster (paired ratios 1.049×, 1.031× and 1.027×) and one was
+slower (0.917×); the median paired ratio was 1.029×, but no absolute FP16
+gain is claimed. All paired runs returned the same greedy token.
+
+**Rejected 128-token workgroup.** A further variant used 256 threads and a
+64-row by 128-token tile with the same 4 × 8 per-thread block. It required
+24 KiB of shared memory in FP32 and was slower in five of six paired trials,
+with a median paired speedup of 0.894× (about 10.6% slower). The extra shared
+memory and larger workgroup evidently reduced occupancy more than the halved
+weight-staging frequency helped, so the 128-token variant was not retained.
+
+**Rejected low-register 256-thread workgroup.** A different way to use the
+same 16 KiB was a 64-token workgroup with 256 threads, each owning one 4 × 4
+block (16 f32 accumulators instead of 32). All 256 threads also participated
+in staging two shared tiles each. It was slower in all six paired FP32
+trials: previous rates were 40.540, 36.435, 38.867, 44.283, 40.163 and
+39.421 tok/s versus 30.590, 25.722, 32.037, 27.756, 29.417 and 29.532 tok/s.
+The median paired speedup was 0.741× (about 26% slower; geometric mean
+0.730×). The smaller accumulator block doubled the shared-memory operand
+traffic per multiply-add, which outweighed the additional warps.
+
+**Rejected decode ALU rewrite.** A decode-only variant hoisted the invariant
+group and code index from the K loop, folded the high-nibble 1/16 scale into
+the block factors, and replaced the matrix-shaped pair product with explicit
+`dot` calls. It passed the native CPU comparison and produced identical
+greedy IDs, but was slower in three of six paired trials, nearly tied in one,
+and faster in two. Rates were 7.828 → 7.357, 7.587 → 7.060, 8.216 → 7.865,
+7.385 → 7.783, 7.338 → 7.345 and 7.699 → 7.746 tok/s. The median paired
+speedup was 0.979× (about 2.1% slower; geometric mean 0.981×). The original
+matrix-shaped expression and factors were retained.
+
+**Rejected coalesced activation staging.** Another prefill variant changed
+only the activation staging mapping: eight adjacent lanes loaded the eight
+`vec4` inputs of one token so each warp touched four token rows in contiguous
+64-byte sectors, instead of each lane loading one token's four inputs. It
+returned identical greedy tokens but was slower in four of six paired FP32
+trials. Rates were 31.817 → 30.541, 31.035 → 30.979, 32.085 → 32.964,
+33.155 → 34.258, 33.056 → 31.353 and 32.691 → 31.840 tok/s. The median paired
+speedup was 0.986× (about 1.4% slower; geometric mean 0.990×). The original
+staging mapping was retained.
+
+**Rejected padded 64-token tail.** Batches of 49–63 tokens previously used
+two 32-token workgroups, padding to 64 slots. A variant routed those tails
+through one 64-token workgroup instead, keeping the same padded work but
+staging weights once. The native CPU comparison passed, but on 63-token
+prompts the variant was slower in four of six paired FP32 trials. Rates were
+33.029 → 32.778, 32.240 → 31.123, 33.244 → 32.787, 32.824 → 33.181,
+33.772 → 32.529 and 31.552 → 31.725 tok/s. The median paired speedup was
+0.989× (about 1.1% slower; geometric mean 0.987×). The two 32-token
+workgroups were retained for these tails.
+
+### Eight-worker model loading
+
+Model loading previously split the 52 layers across four host workers for
+both GGUF reads and GPU-resident weight upload. The loader now uses eight
+workers, which better matches this Mac's 12 performance cores and the
+page-cache read path. Layer order, tensor layout and the uploaded bytes are
+unchanged.
+
+A release test loaded the full 30B model through `load_muse_gpu` in the same
+process, alternating four and eight workers for four pairs. The values are
+wall-clock seconds for model loading and pipeline warmup. Background load
+was high and variable, so each pair is listed separately.
+
+| Pair | Four workers (s) | Eight workers (s) | Four / eight |
+| ---: | ---: | ---: | ---: |
+| 1 | 7.0260 | 5.2718 | 1.333× |
+| 2 | 7.3712 | 5.6061 | 1.315× |
+| 3 | 8.8980 | 7.4738 | 1.191× |
+| 4 | 8.4425 | 9.6297 | 0.877× |
+
+Eight workers were faster in three of four pairs. The median within-pair
+speedup was 1.253× and the geometric mean 1.163×. A separate four-pair
+comparison of eight versus twelve workers was slower with twelve in every
+pair: 10.9592 → 14.7187, 9.0737 → 14.2227, 7.8062 → 12.0576 and
+9.7083 → 13.1301 seconds. Twelve workers were therefore not retained.
+These figures measure startup only; decode and prefill kernels are
+unaffected.
+
+**Rejected extra loader concurrency.** Two further startup variants were
+measured in the same-process load harness and were not retained. First,
+loading `token_embd`, `output` and the final norm on three additional threads
+while the eight layer workers read the GGUF was slower in all four pairs:
+11.0508 → 11.6306, 10.1367 → 12.1610, 9.6848 → 11.1723 and
+3.9482 → 6.8414 seconds. The median within-pair speedup was 0.850× and the
+geometric mean 0.793×. Second, uploading the large output projection on a
+ninth thread alongside the eight layer-upload workers was mixed: it was
+faster in two pairs and slower in two (7.3638 → 6.9365, 6.9616 → 5.8645,
+6.1363 → 7.7714 and 4.8911 → 5.3796 seconds), with a median paired speedup
+of 0.985×. Adding threads beyond the eight-worker loader increased
+contention and did not give a reproducible startup gain, so the sequential
+endpoint path was kept.
+
+**Rejected factor reuse across K slices.** Adjacent even/odd K slices in a
+256-value block share the same header and quantization group. A prefill
+variant cached the decoded factors from the even slice and reused them for
+the odd slice, halving factor decodes and header loads in staging. It
+returned identical greedy tokens but was slower in four of six paired FP32
+trials. Rates were 40.312 → 39.019, 39.694 → 40.027, 39.981 → 39.740,
+41.811 → 40.006, 41.068 → 44.237 and 49.015 → 41.814 tok/s. The median
+paired speedup was 0.981× (about 1.9% slower; geometric mean 0.974×).
+Keeping four extra factor values live across the compute loop evidently cost
+more than the saved decoding work, so the original loop was retained.
+
+**Rejected 64-token prompt-lookup window.** A variant doubled the GPU logits
+capacity and verified-prompt window from 32 to 64 tokens to amortize lookup
+verification over longer repeated spans. It passed all Metal tests and
+produced identical 96-token greedy completions on a 944-token Rust coding
+prompt, but the wall-clock effect was inconclusive. Four alternating pairs
+took 27.823 → 27.058, 26.113 → 25.347, 24.911 → 26.870 and
+27.262 → 27.009 seconds. The median paired speedup was 1.019× but the
+geometric mean was 0.998×, with two pairs faster and two slower. The larger
+window also doubled logits storage without a demonstrated general gain, so
+the 32-token verification batch was retained.
 
 ## Historical measurements and limits
 

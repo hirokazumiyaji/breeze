@@ -218,14 +218,20 @@ fn prefill64(
     var b: mat4x4<f32>;
     for (var k = 0u; k < params.columns / 32u; k++) {
         let block_base = tile_base + (k / 8u) * VEC4S_PER_BLOCK;
-        for (var y = tid; y < ROWS; y += 128u) {
-            let within = min(y, last);
-            let f = factors(weights[block_base + header_slot(within)], (k / 2u) & 3u);
-            let bits = weights[block_base + code_slot(within, k & 7u)];
+        // Both halves of the workgroup unpack the same row: one writes the
+        // four low-nibble tiles and the other writes the four high-nibble tiles.
+        let y = tid % ROWS;
+        let upper = tid / ROWS;
+        let within = min(y, last);
+        let f = factors(weights[block_base + header_slot(within)], (k / 2u) & 3u);
+        let bits = weights[block_base + code_slot(within, k & 7u)];
+        if (upper == 0u) {
             for (var i = 0u; i < 4u; i++) {
-                let dest = y + i * ROWS;
-                rows[dest] = TileVector(low(bits[i], f));
-                rows[dest + 4u * ROWS] = TileVector(high(bits[i], f));
+                rows[y + i * ROWS] = TileVector(low(bits[i], f));
+            }
+        } else {
+            for (var i = 0u; i < 4u; i++) {
+                rows[y + (i + 4u) * ROWS] = TileVector(high(bits[i], f));
             }
         }
         let token = tid % TILE;
