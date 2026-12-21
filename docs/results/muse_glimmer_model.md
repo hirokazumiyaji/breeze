@@ -986,6 +986,16 @@ and faster in two. Rates were 7.828 → 7.357, 7.587 → 7.060, 8.216 → 7.865,
 speedup was 0.979× (about 2.1% slower; geometric mean 0.981×). The original
 matrix-shaped expression and factors were retained.
 
+**Rejected coalesced activation staging.** Another prefill variant changed
+only the activation staging mapping: eight adjacent lanes loaded the eight
+`vec4` inputs of one token so each warp touched four token rows in contiguous
+64-byte sectors, instead of each lane loading one token's four inputs. It
+returned identical greedy tokens but was slower in four of six paired FP32
+trials. Rates were 31.817 → 30.541, 31.035 → 30.979, 32.085 → 32.964,
+33.155 → 34.258, 33.056 → 31.353 and 32.691 → 31.840 tok/s. The median paired
+speedup was 0.986× (about 1.4% slower; geometric mean 0.990×). The original
+staging mapping was retained.
+
 ## Historical measurements and limits
 
 - This is the portable text-only model core plus tokenizer, loader and
