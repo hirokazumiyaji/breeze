@@ -42,35 +42,74 @@
 - `crates/breeze-metal/shaders/dequant_gemv.wgsl` has a specialized affine4
   group-64 path processing 32 rows per 256-thread workgroup with unrolled
   8-nibble word decoding and `vec4` dot products.
-- The first resident GEMV is run as a warmup during model load so Metal
-  pipeline compilation is outside the first measured prefill; resident
-  input/output/params buffers are reused across calls.
-- `crates/breeze-cli/src/muse_cache.rs` caches the converted affine4 weight set
-  (default macOS `~/Library/Caches/breeze`, override
-  `BREEZE_MUSE_CACHE_DIR`, disable with `BREEZE_MUSE_CACHE=0`). Large GGUF
-  loads reuse the cache and skip both GGUF parsing and affine4 conversion.
-- The Metal forward fuses q/k/v/attention-gate projections into one resident
-  matrix and MLP gate/up into one resident matrix.
-- `crates/breeze-cli/src/muse_gpu.rs` (macOS) is the full GPU-resident forward:
-  RMS norms, GEMV, QK norm/RoPE, attention/gating, SwiGLU and residuals are
-  recorded into a **single compute pass in one command encoder per token**,
-  with KV caches and activations staying on the GPU; only final logits are read
-  back.
-  `crates/breeze-cli/shaders/` holds the norm, QK/RoPE, attention and SwiGLU
-  kernels. The Metal weight path uploads affine4 matrices directly into GPU
-  buffers; the old resident-GEMV host round-trip path remains as a fallback
-  implementation in `muse_metal_forward.rs`.
-- `crates/breeze-cli/src/muse_metal_forward.rs` implements the full Metal
-  Muse forward with affine4 GEMV, KV cache, norms, RoPE, attention and output
-  softcap; loaded matrices are uploaded to resident Metal buffers. On macOS `run`/`bench`/`serve` default to this path when the Metal
-  device opens; `BREEZE_MUSE_BACKEND=cpu` forces the portable CPU reference,
-  and `BREEZE_MUSE_BACKEND=metal` makes Metal failures fatal. Tiny CPU and
-  Metal runs produce the same first tokens for the dense/INT4/GGUF fixtures.
+- On macOS, `run`, `bench` and `serve` use the GPU-resident Muse model in
+  `crates/breeze-cli/src/muse_gpu.rs` by default. Set `BREEZE_MUSE_BACKEND=metal`
+  to require Metal or `BREEZE_MUSE_BACKEND=cpu` for the portable reference.
+  The Metal path requires subgroup operations and mappable storage buffers.
+- `MuseGpuModel::new` takes the source `MuseWeights`. The Metal loader copies
+  Q4_K projections into mapped weight buffers as lane-ordered 64-row tiles.
+  Headers are grouped by eight rows with even rows before odd rows; each code
+  plane is ordered so a decode warp reads one contiguous 512-byte region for
+  each row of its row pair. The prefill shader reads the same tiles. It fuses
+  Q/K/V/gate and MLP gate/up across binding-sized chunks. Projections with
+  other formats use affine4. Embeddings retain the source representation.
+- GGUF reads and Metal uploads each use up to four workers. Layers retain
+  their original order. Each GPU submission processes up to 128 tokens.
+  Below four tokens, each 32-thread Q4_K workgroup computes eight rows.
+  Four lanes share each input slice and accumulate separate pairs of rows.
+  Subgroup shuffles combine the partial sums for each pair in f32.
+  Larger batches share decoded weights across 64 output rows. A full
+  64-token tile uses 128 threads, each accumulating the same 4 × 8 output
+  block in two 4 × 4 f32 matrices; each weight row is unpacked once for 64
+  tokens instead of once per 32 tokens. Smaller tiles use 8, 16 or 32 tokens
+  per workgroup. After the full 64-token tiles, a remainder of 1–8 tokens
+  uses an 8-token tile, 9–16 uses a 16-token tile, 17–31 uses one more full
+  tile and 32–63 uses one or two full tiles plus an optional short tail.
+  The high nibbles stay in their original bit positions, with their scale
+  divided by 16.
+- The experimental [FP16 prefill setting](#half-precision-prefill-tiles)
+  halves temporary tile storage for Q4_K batches above 32 tokens.
+- Each layer writes the batch's keys and values before applying causal
+  attention. By default, sliding layers keep the window plus up to 127 positions so
+  the last write cannot overwrite a key still needed by the first query.
+  Full layers retain the configured context. For this checkpoint, a 32,768-token
+  context allocates 0.97 GiB for keys and values. With `--prefix-cache`,
+  sliding layers retain the full context so that the worker can reuse
+  matching 64-token blocks by default or 128-token blocks with FP16 prefill.
+  Attention still respects the configured window.
+  The KV buffers use 3.25 GiB at 32,768 positions or 0.81 GiB at 8,192.
+- Each workgroup serves up to four query heads from one KV head. A vector
+  holds an independent score, maximum, denominator or accumulator for each
+  query head. The workgroup can reuse each key and value across these heads.
+  Each of the 64 threads tracks two scores 64 positions apart and applies
+  the same attention weights to two adjacent value channels. Reducing the
+  two score totals separately preserves the original summation order.
+  Each subgroup evaluates eight independent keys per iteration when they
+  fit, then scores the remaining keys individually. Online softmax reads up
+  to 128 positions per tile. For single-token generation past 128 positions,
+  up to 63 workgroups per group of query heads process separate ranges.
+  They store partial sums and maxima in unused batch rows. A second
+  dispatch rescales the sums to the common maximum before normalizing
+  and applying the output gate.
+- On intermediate prompt batches, the last layer stops after storing its
+  keys and values. Only the final batch needs its attention, output projection
+  and MLP. Only the final position needs the vocabulary projection and CPU
+  readback. Cancellation checks still occur every 128 input tokens.
+- The CPU maps the logits buffer directly. Greedy inference scans the full
+  valid vocabulary and applies the monotonic softcap to new maxima. Comparing
+  the transformed scores preserves the first ID on rounded ties. The full
+  logits path remains available for constrained generation.
+- The separate `muse_metal_forward.rs` implementation uses the affine4 cache
+  in `muse_cache.rs`. The default GPU path skips this cache entirely. Existing
+  cache files stay on disk. The cache key for the separate implementation
+  changed because the GGUF layer weights now use the corrected layout.
 - `crates/breeze-cli/src/muse_gguf.rs` parses GGUF v3 metadata/tensor infos,
   validates F32 norms and Q4_K shapes, checks the folded QK-norm weights
   (Unsloth stores `qk_scale_factor` in `attn_q_norm` and 1.0 in
   `attn_k_norm`), and maps `blk.N.*` / `token_embd` / `output` tensors to the
-  Muse text weights. The GGUF model directory needs `config.json` and
+  Muse text weights. The loader removes the unit offset folded into the four
+  per-layer norms and restores split-half Q/K rows from interleaved rotary pairs.
+  The GGUF model directory needs `config.json` and
   `tokenizer.json` alongside the `.gguf` file.
 - `fixtures/muse/` (dense), `fixtures/muse_int4/` and `fixtures/muse_gguf/`
   hold tiny config/weights/tokenizer fixtures; `tests/muse_run.rs` exercises
@@ -81,18 +120,810 @@
 ## Verified
 
 - `cargo test -p breeze-models --test muse_glimmer` passes 5 tests.
-- `cargo test -p breeze-cli --test muse_tokenizer` passes 3 tests,
-  `cargo test -p breeze-cli --test muse_run` passes 4 tests (dense, INT4 and
-  GGUF tiny fixtures), `cargo test -p breeze-cli --test muse_bench` passes 1
-  test, `cargo test -p breeze-cli --test muse_metal` passes the macOS Metal
-  GEMV integration test, and `cargo test -p breeze-cli --features
-  serve,structured --test muse_serve` passes 1 test. The tiny run tests pass
-  both with default Metal and `BREEZE_MUSE_BACKEND=cpu`.
-- The tiny config uses 4 layers, hidden 16, 4 Q heads, 2 KV heads, head width 4,
+- `muse_run` checks the GGUF norm offsets and Q/K ordering against the dense
+  fixture. `muse_metal` compares native Q4_K GPU logits with a synthetic CPU
+  reference on a two-layer model with sliding and full attention. The test
+  covers the 8/9, 16/17 and 32/33 cutoffs, a full 128-token batch, KV ring wraparound
+  and single-token decoding. Eleven splits of the same 128-token input
+  check exact logit agreement with a single submission across tile sizes.
+  The dense fixture also checks batched against
+  serial Metal execution across batch and attention tile boundaries. A
+  4,096-token test compares the last token of a full batch against a separate
+  decode using 32 attention splits. The cache tests cover an exact
+  match, edits on either side of a batch boundary, a shortened input,
+  cancellation, external model access and context overflow. Streaming
+  tests cover multi-token UTF-8 and cache accounting in diagnostics.
+- The portable reference test uses 4 layers, hidden 16, 4 Q heads, 2 KV heads, head width 4,
   intermediate 24, vocab 32 and window 3; expected logits are stored in the test
   from the Python reference.
 
-## Limits / next steps
+## M3 Max measurements
+
+Breeze ran the same local Unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL GGUF on
+a 40-core GPU with 48 GiB unified memory. Tables report medians of completed
+release-build repetitions unless specified otherwise. The CLI benchmark repeats token ID 2
+and uses greedy decoding. CLI times start after loading and warmup. Total time
+ends at the last generated token.
+
+### Hardware and workload ceilings
+
+For a single sequence with native Q4_K projections and f32 activations, the
+roofline model uses 400 GB/s of unified memory bandwidth from
+[Apple's 40-core M3 Max specifications](https://support.apple.com/en-us/117737).
+The 14.1 TFLOP/s FP32 peak is a
+[third-party estimate](https://nanoreview.net/en/gpu/apple-m3-max-gpu-40-core).
+Neither number is a sustained rate for Low Power Mode. GB and TFLOP use
+decimal units. Each multiply-add counts as two floating-point operations.
+
+The GGUF tensor directory contains 731 tensors. The input embedding requires
+a single row per token. The readout scans all vocabulary rows. For hidden
+width H = 6,656, intermediate width F = 19,968, query width Q = 4,096, KV
+width K = 256 and vocabulary V = 202,048, the projection weight counts are
+
+- `body = 52 × H × (3Q + 2K + 3F) = 25,163,726,848` for the attention
+  projections (including the gate) and MLP
+- `head = H × V = 1,344,831,488` for the vocabulary
+- `(body + head) × 144 / 256 = 14,911,064,064` packed bytes per decode step.
+  This matches the sum of all Q4_K matrices except the input embedding.
+  The three feed-forward projections account for 78.2% of those bytes.
+
+**Decode.** Streaming these weights exactly once per token at full bandwidth
+takes 37.28 ms, an optimistic 26.83 tok/s. This assumes dense autoregressive
+execution without speculative decoding or concurrent requests. The estimate
+omits activation and KV traffic, normalization, unpacking, scheduling and
+sampling. The effective weight bandwidth below is inferred from throughput.
+
+**Prefill.** Each GPU batch contains up to 128 input tokens. For a batch of
+`b` tokens, count `2 × body × b` projection FLOPs and
+`4 × Q × sum(13t + 39 × min(t, 2048))` attention FLOPs, where `t` is each
+one-based position in the entire prompt. The latter covers query-key and weighted
+value products for 13 full and 39 sliding layers. For each intermediate
+batch, subtract the last layer's attention products and the cost of
+`H × (Q + 3F)` output and MLP weights. The fused input projection still
+computes all its rows. For each batch, take the larger of the ideal
+one-read weight time and the FP32 time. Add the vocabulary projection
+once per prompt. This assumes perfect reuse across the batch and omits
+work on padded positions. At 256 tokens the current estimate is 12.81
+TFLOP and 281.36 tok/s. The earlier measurements below used all layers
+for every position and a readout per 128 tokens including the tail
+(12.92 TFLOP and 278.41 tok/s at 256 tokens).
+
+**Low Power Mode.** With AC power connected, three calibration runs each
+measured two sets of reductions over a 61.34 MB buffer and two sets of
+independent FP32 fused multiply-add chains. Each set took the median of
+11 timed submissions after warmup. The six bandwidth results ranged from
+347.57 to 370.88 GB/s and the six compute results from 5.68 to 6.12 TFLOP/s.
+Substituting their medians (354.7 GB/s and 5.70 TFLOP/s) gives reference
+rates of 23.79 tok/s for decode and 113.87 tok/s for 256-token prefill.
+These short probes are sensitive to caching and clock changes. They cannot
+establish a sustained limit. The tables use the hardware peaks.
+
+### Rust completion without prompt lookup
+
+These runs used AC power, Low Power Mode, an 8,192-token context, and the
+same UD-Q4_K_XL file (SHA-256
+`638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa`).
+The short task continued a slice merge function. The long task supplied
+`crates/breeze-cli/src/muse_gguf.rs` and requested tests for the header
+reader and tensor dimensions. The [individual runs](muse_completion.csv)
+record a digest of each 128-token completion. All ten outputs matched
+their respective task's reference text. The fixed cutoffs measure speed,
+and the generated fragments have not been evaluated for correctness.
+
+Each request processed its entire input after model loading. A temporary
+release harness called Breeze Metal directly with greedy selection,
+no prompt lookup and no prefix reuse. The comparison used a single slot
+on localhost, llama.cpp build 13496 (`e922afc6e`) with token IDs and
+`cache_prompt=false`, and Ollama 0.40.25 with the same rendered prompt in
+raw mode. Ollama selected its llama.cpp runner for this GGUF. Both servers
+reported zero cached tokens. Their times include local streaming.
+The generation rate covers 127 steps after the first token.
+
+| Engine | Input tokens | First token (s) | Generation (tok/s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Breeze, previous | 206 | 3.04 | 11.89 | 13.73 |
+| Breeze, updated | 206 | 3.04 | 12.22 | 13.44 |
+| llama.cpp | 206 | 1.73 | 10.67 | 13.63 |
+| Ollama | 206 | 1.64 | 12.35 | 11.92 |
+| Breeze, previous | 4,671 | 70.67 | 10.46 | 82.81 |
+| Breeze, updated | 4,671 | 66.17 | 11.97 | 76.78 |
+| llama.cpp | 4,671 | 32.99 | 11.97 | 43.60 |
+| Ollama | 4,671 | 34.82 | 11.75 | 45.63 |
+
+The short Breeze rows use medians of two runs per build. All other rows
+are single runs. Clock variation affects these results. The updated long
+run reached 70.59 input tok/s and 45.5% of the 26.31 tok/s single-token
+bandwidth estimate. Its 33.18 s gap to llama.cpp occurred almost entirely
+before the first token. The 80% generation target is 21.05 tok/s.
+
+The new build submits up to 128 input tokens at once, keeping the Q4_K
+projection tiles at 8, 16 and 32 tokens. In a rotating-order comparison
+on the same 15 segments of 128 IDs, 64-token submissions processed
+67.87 tok/s, 128-token submissions processed 72.14 tok/s and 128-token
+submissions with wider 64-token projection tiles processed 71.43 tok/s.
+All three variants agreed on the next token for each segment. The bigger
+submission retains the existing cancellation interval and 64-token
+prefix reuse granularity. Independent key loads in the attention shader
+let the GPU overlap memory access with dot products.
+
+**Paired check.** A second harness kept one model resident and alternated
+which implementation ran first at each position. Both processed the same
+input IDs and wrote their own results back at that position. Full KV
+storage allowed rewinding without overwriting earlier keys. This isolates
+the batch size and attention changes from loading and most clock drift.
+The [paired durations](muse_prefill_pairs.csv) include all 4,671 input
+positions and the 127 steps after the first prediction. The 128 output
+IDs agreed with both standalone runs.
+
+| Stage | Previous (s) | Updated (s) | Previous (tok/s) | Updated (tok/s) | Updated faster |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Input through first prediction | 70.03 | 64.84 | 66.70 | 72.04 | 34 of 37 |
+| Serial generation | 11.03 | 11.00 | 11.51 | 11.54 | 64 of 127 |
+
+Input throughput rose 8.0%. The 0.3% difference during generation falls
+within the observed variation. The summed times fell from 81.07 to
+75.84 seconds. These sums exclude the harness's work between steps.
+
+### Half-precision prefill tiles
+
+`BREEZE_MUSE_F16_PREFILL=1` enables an experimental Metal pipeline for
+GGUF Q4_K prompt batches of 33–128 tokens. A workgroup stages a 64 × 32
+weight tile and a 32 × 32 input tile in 6 KiB of shared memory, down from
+12 KiB. Both tiles convert back to FP32 for the matrix products and
+accumulation. The model file, KV storage, serial generation and verification
+of up to 32 draft tokens stay unchanged. Rounding the inputs and weights
+can change predictions. FP32 remains the default.
+
+For an edited prompt, the FP16 path reuses whole 128-token batches. This
+keeps the final batch on the same precision path as a fresh request.
+Exact prompt matches still reuse the entire prompt and first prediction.
+
+**Rust completion.** We repeated the two coding tasks above with the same
+model, 8,192-token context, AC power and Low Power Mode. The release harness
+processed the entire input on each request with prefix reuse and prompt
+lookup disabled. It ran FP16 first in the first comparison and FP32 first
+in the second. Each process handled the short, long and short tasks in order
+after loading and warmup. The [individual runs](muse_prefill_precision.csv)
+include the SHA-256 of each completion. The table gives medians of four
+short and two long requests per mode.
+
+| Tile storage | Input tokens | First token (s) | Generation (tok/s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: |
+| FP32 | 206 | 3.15 | 12.31 | 13.49 |
+| FP16 | 206 | 2.38 | 11.86 | 13.08 |
+| FP32 | 4,671 | 65.50 | 11.49 | 76.55 |
+| FP16 | 4,671 | 53.21 | 11.38 | 64.40 |
+
+On the long input, first-token latency fell 18.8% and total latency fell
+15.9%. Serial generation was 1.0% slower in these runs. The earlier
+llama.cpp and Ollama runs finished in 43.60 and 45.63 seconds. All 12
+Breeze completions matched the previous 128 token IDs for their task.
+Two prompts cannot establish general quality or BF16 parity.
+
+**Cache and verification checks.** A separate run with FP16 tiles enabled
+started from a 320-token prefix of the long task. Edits at offsets 192,
+256, 192, 63 and 155 produced prompts of 289, 257, 225, 128 and 193 tokens.
+The cache reused 128, 256, 128, 0 and 128 tokens respectively. In each case
+all 202,048 final logits matched a fresh run bit for bit. On the short
+task three consecutive 32-token verification batches agreed with the
+serial completion.
+
+**Ceilings.** The long FP16 run medians correspond to 87.78 input tok/s and 11.38
+generated tok/s. The hardware estimates for this length are 276.61 and
+26.31 tok/s, giving 31.7% and 43.2% respectively. The 21.71 s estimated
+minimum total time is 33.7% of the measured 64.40 s. Using the separate
+short Low Power Mode probes gives reference rates of 111.83 and 23.33
+tok/s. The observed rates reached 78.5% and 48.7% of those references.
+
+### Partial Q4_K tiles and paired attention
+
+We measured the same GGUF on AC power in Low Power Mode. The previous
+kernel rounded batches above 32 tokens up to the next multiple of 32.
+For example, the last 78 tokens of the 206-token task previously used
+96 slots. Two full tiles and one 16-token tile now use 80 slots. The
+precision choice still applies to the whole batch. Attention also loads
+two adjacent FP32 value channels together.
+
+**Prototype.** The first version shared one shader entry point for full
+and partial tiles. The [paired measurements](muse_tile_pairs.csv) alternate
+which version ran first, with both using the same resident weights.
+Each `prompt` pair starts at position zero with a prefix of the Rust
+merge task and times through the final logits. Each of the 202,048 scores
+matched bit for bit in every pair. The table sums elapsed times across
+the specified lengths.
+
+| Prompt lengths | Pairs per mode | FP32 previous → prototype (s) | FP16 previous → prototype (s) |
+| --- | ---: | ---: | ---: |
+| 33, 40, 41, 48, 65, 72, 73, 78, 80, 97, 104, 105, 112 | 13 | 23.11 → 21.09 | 14.66 → 13.95 |
+| 49, 81, 113, 127, 128 | 5 | 10.34 → 10.37 | 5.99 → 6.09 |
+| 206 | 2 | 8.24 → 7.88 | 4.76 → 5.02 |
+
+All 13 FP32 and 12 of 13 FP16 pairs with a smaller final tile finished
+sooner. Total time for those lengths fell 8.7% and 4.8% respectively.
+The five lengths in the second row kept the same tile count and sizes.
+
+The 4,671-token task ended in 63 tokens, so every batch retained its
+previous tile sizes. We measured all 37 input batches and 127 generation
+steps in pairs at matching positions. Each version processed every input
+ID, with no prompt lookup or cached prefix shortcut. Both modes reproduced
+all 128 reference output IDs.
+
+| Tile storage | First token, previous → prototype (s) | Generation, previous → prototype (tok/s) | Total, previous → prototype (s) |
+| --- | ---: | ---: | ---: |
+| FP32 | 88.63 → 88.72 | 10.98 → 11.04 | 100.20 → 100.23 |
+| FP16 | 57.37 → 57.12 | 9.22 → 9.21 | 71.14 → 70.92 |
+
+The differences in long-task totals were below 0.4%. Machine load varied
+during these runs. Compare the two versions within each pair. Absolute
+times across sessions or precision modes reflect different conditions.
+In two isolated attention tests with 128 queries starting at position
+8,064, paired value loads reduced time by 8.5% and 13.9%. That gain did
+not establish an end-to-end speedup on this long prompt.
+
+**Final implementation.** On the 206-token task the shared entry point
+increased aggregate FP16 time to first token by 1.5% over eight pairs.
+Separate entry points now keep the batch length read out of the full
+32-token tile. We repeated [eight pairs per mode](muse_prompt_tiles.csv)
+with alternating order, using the CLI's 128-token prefill followed by
+78 tokens and greedy selection. Each run processed the whole prompt
+with the same resident model. Every run returned token 1289 first.
+
+| Tile storage | Median first token, previous → final (s) | Sum of eight times, previous → final (s) | Faster pairs |
+| --- | ---: | ---: | ---: |
+| FP32 | 3.60 → 3.65 | 28.90 → 29.07 | 5/8 |
+| FP16 | 3.23 → 3.08 | 25.08 → 23.73 | 7/8 |
+
+The last 78 tokens took 2.6% less time in aggregate with FP32 and 5.8%
+less with FP16. Including the first 128 tokens, time to first token rose
+0.6% with FP32 and fell 5.4% with FP16. The measurements include variation
+in the first batch, where the tile sizes stayed the same.
+
+**Full completions.** A separate run of the final release library used
+an 8,192-token context, no prefix reuse and no prompt lookup. All three
+128-token sequences matched the reference IDs exactly. These single
+runs exclude model loading and warmup.
+
+| Tile storage | Input tokens | First token (s) | Generation (tok/s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: |
+| FP16 | 4,671 | 69.36 | 9.51 | 82.71 |
+| FP16 | 206 | 3.14 | 8.90 | 17.41 |
+| FP32 | 206 | 4.25 | 8.84 | 18.62 |
+
+The long run reached 67.34 input tok/s and 9.51 generated tok/s,
+24.3% and 36.2% of the respective hardware estimates. The estimated
+minimum of 21.71 s was 26.3% of elapsed time. Reaching 80% for the
+whole request would require 27.14 s or less. This run was slower than
+the earlier FP16 median of 64.40 s. The measurements came from separate
+sessions with varying system load.
+
+**Long prompt, final FP16 comparison.** We alternated the two versions
+at each position with the same resident weights. The [rows marked
+`final`](muse_tile_pairs.csv) cover the entire input and each generation
+step after the first prediction. Full KV storage allowed both versions
+to run at the same position. Both produced the same 128 reference IDs.
+The sums exclude the time spent switching versions.
+
+| Stage | Previous (s) | Final (s) | Previous (tok/s) | Final (tok/s) | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Input through first prediction | 64.15 | 64.97 | 72.81 | 71.90 | 15/37 |
+| Serial generation | 11.58 | 11.52 | 10.97 | 11.02 | 66/127 |
+
+Time increased 1.0% overall, from 75.73 to 76.49 s. The final build
+reached 26.0% of the estimated input ceiling, 41.9% of the generation
+ceiling and 28.4% overall. None of the 37 input batches could use a
+smaller tile. One paired run cannot establish a reliable difference
+of this size.
+
+For scale, substituting the short Low Power Mode measurements of
+5.70 TFLOP/s and 354.7 GB/s into the same model gives 41.77 s for
+input and 5.44 s for generation. Even the input estimate alone exceeds
+the 27.14 s target. These short probes do not measure a sustained limit.
+
+### First native Q4_K implementation
+
+The baseline used its existing affine4 cache. The first native Q4_K
+implementation read the original weights directly.
+
+| Build | Input | Output | Runs | Prefill tok/s | Decode tok/s | First token (s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 41478f2 | 32 | 16 | 5 | 8.69 | 8.61 | 3.68 | 5.39 |
+| Native Q4_K | 32 | 16 | 5 | 23.14 | 11.34 | 1.38 | 2.75 |
+| 41478f2 | 256 | 32 | 3 | 8.83 | 8.32 | 28.99 | 32.67 |
+| Native Q4_K | 256 | 32 | 3 | 22.81 | 10.20 | 11.22 | 14.23 |
+
+The GGUF fixes change model outputs, so these numbers compare throughput
+for equal token counts. They do not establish full-model BF16 quality parity,
+a hardware maximum or a controlled comparison with other engines.
+
+For the five short runs in one process, `/usr/bin/time -l` measured 45.03 s
+before and 20.29 s after, including startup. Peak memory footprint went from
+30.84 to 19.62 GB. Maximum RSS went from 16.29 to 19.58 GB. These are separate
+macOS counters from one invocation per build. OS file caches were uncontrolled.
+
+### Tiled Q4_K implementation
+
+A subsequent comparison used the saved first native Q4_K binary and the tiled
+implementation with split attention. The Mac was plugged in with Low Power
+Mode enabled. The two builds used the corrected GGUF layout and f32
+activations. Only one model was loaded at a time. For the short prompt,
+each build ran twice with the order reversed for the second pair. The table
+reports the median across both sets of three repetitions per build.
+
+| Build | Input | Output | Runs | Prefill tok/s | Decode tok/s | First token (s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| First native Q4_K | 32 | 16 | 6 | 20.40 | 10.05 | 1.57 | 3.06 |
+| Tiled Q4_K | 32 | 16 | 6 | 55.54 | 11.39 | 0.58 | 1.89 |
+| First native Q4_K | 256 | 32 | 3 | 22.71 | 10.38 | 11.27 | 14.27 |
+| Tiled Q4_K | 256 | 32 | 3 | 64.76 | 11.16 | 3.95 | 6.68 |
+
+For three repetitions of the 256-token prompt in a single process, wall
+time including startup decreased from 48.81 to 25.98 s. Peak memory footprint
+rose from 19.72 to 19.91 GB. Maximum RSS decreased from 19.17 to 18.78 GB.
+These are the same macOS counters as above.
+
+A longer prompt exercised the sliding KV ring beyond its first wrap. With
+2,176 input tokens and 16 generated tokens, the tiled build took 43.47 s
+after warmup, with 51.74 tok/s prefill and 10.61 tok/s decode. The same
+build before splitting attention took 43.39 s, with 52.84 tok/s prefill and
+6.80 tok/s decode. These are single runs. Prefill dominates the total at this
+ratio of input to output tokens.
+
+The first native and fixed-tile builds produced identical output for one
+Rust coding prompt with a 32-token generation limit. This single comparison
+does not establish quality parity across prompts.
+
+To reproduce on a Mac with the model installed, run the following from the
+workspace root.
+
+```sh
+model="$HOME/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL"
+cargo build --release --locked -p breeze-cli
+target=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+export BREEZE_MUSE_BACKEND=metal
+/usr/bin/time -l "$target/release/breeze" bench "$model" --prompt-len 32 --gen-len 16 --runs 3 --context 256 --json
+/usr/bin/time -l "$target/release/breeze" bench "$model" --prompt-len 256 --gen-len 32 --runs 3 --context 1024 --json
+/usr/bin/time -l "$target/release/breeze" bench "$model" --prompt-len 2176 --gen-len 16 --runs 1 --context 4096 --json
+```
+
+### Adaptive prompt tiles and decode unpacking
+
+For this comparison, one process kept the same model on the GPU and
+alternated between the previous fixed 32-token prefill tile and the new
+8/16/32-token tiles. The previous two-row decoder shifted each upper nibble
+down by four bits. The new one masks it in place and divides the scale by
+16, preserving the value. Both use the same raw 4-bit weights and f32
+activations. A 64-token batch uses two 32-token tiles. A tail of
+8 tokens uses a single 8-token tile, avoiding 24 padded positions.
+
+A temporary release test switched the projection pipelines for four pairs
+per shape, reversing order between pairs. It used a fresh position counter
+and the same prompt, chunk size, and greedy selection as the CLI. Each
+pair checked the complete sequence of generated token IDs for equality.
+The table reports separate medians from the
+[32 individual runs](muse_roofline.csv). The percentages compare useful rates
+to the ideal ceilings above. GPU contention and clock changes still affect
+these measurements, especially small differences.
+
+| Prompt / output | Prefill before → after (tok/s) | Prefill ceiling used | Decode before → after (tok/s) | Decode ceiling used | First token before → after (s) | Total before → after (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 / 16 | 13.92 → 24.50 | 11.4% | 10.94 → 11.47 | 42.7% | 0.575 → 0.327 | 1.94 → 1.64 |
+| 12 / 16 | 20.36 → 32.29 | 12.0% | 10.88 → 11.44 | 42.6% | 0.590 → 0.372 | 1.97 → 1.68 |
+| 32 / 16 | 55.78 → 57.51 | 20.9% | 10.83 → 10.87 | 40.5% | 0.574 → 0.557 | 1.97 → 1.96 |
+| 256 / 32 | 63.40 → 67.41 | 24.2% | 10.71 → 10.84 | 40.4% | 4.038 → 3.798 | 6.90 → 6.70 |
+
+The largest improvement was on short prompts. For 256 input tokens the
+new pipelines delivered 3.40 useful TFLOP/s during prefill and an effective
+161.7 GB/s of packed weights during decode. All 16 pairs returned identical
+greedy token IDs. The test does not measure BF16 quality parity.
+
+As a separate check, three CLI runs per build with 256 input and 32 output
+tokens gave median prefill rates of 62.41 and 63.43 tok/s, and decode rates
+of 10.38 and 10.38 tok/s. Total time fell from 7.09 to 6.98 s. The runs
+used separate processes for the two builds. The small change in decode
+speed in the paired test was within the variation between CLI runs.
+Both builds also gave byte-identical output for the Rust coding prompt
+with a 32-token limit.
+
+To estimate the ceilings for a fresh run, pass the matching model config
+and unmodified CLI JSON Lines to the calculator. Use one artifact and one
+prompt/output shape per invocation. The calculator assumes that the dense
+projection matrices use Q4_K and only estimates the logged workload. It
+does not infer the weight format from the config.
+
+```sh
+BREEZE_MUSE_BACKEND=metal "$target/release/breeze" bench "$model" \
+  --prompt-len 256 --gen-len 32 --runs 3 --context 1024 --json > runs.jsonl
+python3 tools/bench/muse_roofline.py "$model/config.json" runs.jsonl
+python3 tools/bench/muse_roofline.py "$model/config.json" runs.jsonl \
+  --bandwidth-gbs 354.7 --fp32-tflops 5.70
+```
+
+For an estimate without loading any weights, pass the intended input and
+output lengths. The calculator counts the first prediction in prefill.
+The remaining outputs require one decode step each. `total_min_s` excludes
+startup, tokenization and transport. It assumes a cold prompt.
+
+```sh
+python3 tools/bench/muse_roofline.py "$model/config.json" --prompt-len 8192 --gen-len 512
+```
+
+| Input / output | Ideal prefill (tok/s) | Ideal decode with KV (tok/s) | Minimum prefill (s) | Minimum decode (s) | Minimum total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4,096 / 128 | 277.04 | 26.34 | 14.78 | 4.82 | 19.61 |
+| 8,192 / 512 | 274.08 | 26.14 | 29.89 | 19.55 | 49.43 |
+| 16,384 / 1,024 | 269.48 | 25.77 | 60.80 | 39.70 | 100.50 |
+| 30,720 / 2,048 | 262.24 | 25.13 | 117.14 | 81.47 | 198.61 |
+
+With the short low-power calibration rates in place of hardware peaks,
+the 4,096 / 128 estimate becomes 112.00 tok/s at input and 23.36 tok/s at
+decode, or 42.01 s in total. All these numbers are estimates.
+
+### Long coding prompts
+
+The following runs used the same 40-core M3 Max and Q4_K checkpoint with
+Low Power Mode still enabled. The baseline already had adaptive 8/16/32-token
+projections. Grouped attention applies automatically in Muse Metal.
+
+**One-shot benchmark.** Each build ran `bench --prompt-len 4096 --gen-len 128
+--context 8192 --runs 1 --json` once in a separate process without prefix
+reuse. These builds used 212.04 TFLOP of useful work for 4,096 tokens. The
+corresponding ideal rates were 271.40 tok/s for prefill and 26.83 tok/s for
+decode. The latter is a weights-only bound. For example, at position 4,096
+the 13 full and 39 sliding layers also have 0.273 GB of distinct K/V data
+in their active windows, even before repeated reads across query heads.
+The calculator also reports `decode_with_kv_tok_s` and `percent_with_kv`.
+For each of the 127 decode steps it charges one f32 K/V scan across the
+active positions, shared across all query heads for each KV head. The
+scan averages 274,333,696 bytes and the resulting estimate is 26.34 tok/s.
+This scenario accounts for attention dot products and weighted value sums.
+It omits KV writes, cache residency effects, sampling and scheduling.
+
+| Attention | Prefill (tok/s) | Decode (tok/s) | First token (s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: |
+| One query head | 49.03 | 9.55 | 83.54 | 96.85 |
+| Up to four query heads | 59.86 | 8.72 | 68.43 | 83.00 |
+
+This saved 14.3% of total time. The observed prefill rate reached 22.1%
+of the ideal peak, or 54.4% of the 109.95 tok/s reference derived from
+the two Low Power Mode probes. Decode was slower in these independent runs.
+
+**Matched timing.** Separate runs showed substantial drift. For example,
+four pairs of 48 successive decode steps with the same resident weights
+gave median rates of 7.98 → 8.82 tok/s after 4,096 tokens and 7.15 → 6.17
+tok/s after 8,192. The latter result prompted a closer comparison.
+
+A second temporary release test alternated execution order for each pair,
+ran both attention pipelines from the same position, and checked that they
+chose the same greedy token before continuing. The model stayed in memory
+with a 32,768-position KV allocation. Both pipelines processed every fourth
+128-token input chunk and each of 96 subsequent single-token steps at each
+length. The extra decodes at 4,096 positions were overwritten when prefill
+resumed. The [paired durations](muse_long_context.csv) group consecutive
+decode pairs into sets of 12. Rates divide tokens by total measured time
+for each variant. Sampled chunks are a subset of the prompt.
+
+| Phase | Positions at start of step | Tokens per variant | Before (tok/s) | After (tok/s) | Change |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Sampled input | 384–3,968 | 1,024 | 29.45 | 38.07 | +29.3% |
+| Sampled input | 4,480–8,064 | 1,024 | 25.70 | 43.85 | +70.6% |
+| Generation | 4,096–4,191 | 96 | 7.79 | 8.69 | +11.6% |
+| Generation | 8,192–8,287 | 96 | 7.12 | 8.19 | +15.1% |
+
+All 16 chunk pairs and 192 decode pairs agreed on the next token. Grouped
+attention was faster on 81 of 96 steps after 4,096 tokens and 87 of 96
+steps after 8,192. The respective KV-aware estimates are 26.34 and 26.15
+tok/s, putting these measured rates at 33.0% and 31.3% of the estimates.
+The variation between trials limits conclusions about sustained generation.
+The strongest result is the reduction in repeated prompt processing.
+
+**Two questions about a source file.** A temporary release harness passed
+`crates/breeze-cli/src/muse_gguf.rs` through the Muse chat tokenizer.
+Each build ran the two requests sequentially in one 8,192-position worker
+with a 64-token output limit. The first asked about loading Q4_K tensors,
+the second asked for a test of the folded norm offsets. Both prompts began
+with `Review this Rust file.`, two line breaks, the same file contents and
+two more line breaks. They shared 4,615 initial token IDs. Times start in
+the worker after model loading and prompt tokenization. First token here
+includes committing it to the model state in these earlier builds.
+
+| Request | Input | Reused | Prefill before → after (s) | First token before → after (s) | Total before → after (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Initial | 4,636 | 0 | 105.81 → 78.78 | 105.88 → 78.84 | 112.42 → 86.89 |
+| Follow-up | 4,632 | 4,608 | 110.11 → 0.78 | 110.18 → 0.84 | 117.54 → 7.92 |
+
+The second build enabled grouped attention and `--prefix-cache`. Each row
+is one measurement per build. Both 64-token output sequences matched the
+baseline exactly. The follow-up processed just 24 new tokens, so dividing
+its entire input length by the time would overstate GPU throughput.
+
+The cache is off by default. The Muse Metal `run` and `serve` workers retain
+the last successful prompt's IDs and first prediction alongside the KV buffers.
+For a changed prompt, they reuse whole matching 64-token blocks and process
+a nonempty suffix to obtain the next prediction. For an exact match they
+reuse the whole prompt and recheck its prediction against the new stop list.
+No generated suffix is treated as input. A failed or cancelled generation
+invalidates reuse. All requests to the same server share the worker,
+so enable this only for a single trusted user. There is no disk persistence.
+Benchmarks remain independent. Usage counts the entire prompt, including
+the part reported as `cached_prompt_tokens` in `breeze_diagnostics`.
+
+**Serving long answers.** The Muse server now uses the tokenizer's incremental
+decoder. A separate release test passed Rust source containing Japanese
+comments and emoji through the local 30B tokenizer. Decoding the first
+8,192 IDs took 0.94 ms incrementally versus 253.66 ms decoding the entire
+prefix each time. The complete 12,601-token stream reproduced all 42,750
+bytes of the original UTF-8 text. These timings cover only detokenization,
+excluding inference, transport and JSON serialization.
+
+To measure an uncached prompt with the same local model, set `model` and
+`target` as above and run the following.
+
+```sh
+BREEZE_MUSE_BACKEND=metal "$target/release/breeze" bench "$model" \
+  --context 8192 --prompt-len 4096 --gen-len 128 --runs 1 --json > long.jsonl
+python3 tools/bench/muse_roofline.py "$model/config.json" long.jsonl
+```
+
+To exercise prefix reuse, start one server with `--features serve` and
+`--prefix-cache` as shown in the [README](../../README.md#long-coding-sessions).
+Send the same source file in two consecutive requests and change only the
+question at the end. Request `breeze_diagnostics` and compare `prefill_ns`,
+`ttft_ns` and `cached_prompt_tokens`.
+
+### Reducing work during coding requests
+
+The build measured here used 64-token batches. For 4,096 input tokens, it
+ran one vocabulary projection and skipped the last layer's attention,
+output projection and MLP on 63 of the 64 batches. Together these changes
+reduced compulsory projection reads in the ideal model by 38.55 GB and
+useful work from 212.04 to 208.38 TFLOP. With 128-token batches, the
+current path skips these operations on 31 of 32 batches and requires
+208.44 TFLOP. Both builds check cancellation every 128 input tokens.
+
+A temporary release test used the same 4,636-token Rust prompt described
+above. It kept one model resident, rewound to the same positions and varied
+execution order. Each of nine 128-token segments compared the previous
+full forward with prefill that only builds state. The decode comparison
+used four variants in rotating order at the same 64 positions. They all
+chose the same next IDs. The comparison used the same preceding KV state
+at each position. The [timings](muse_coding_pairs.csv) list each input
+segment and groups of eight decode steps. Rates below divide the total
+token count by the sum of durations.
+
+| Work | Earlier (tok/s) | Optimized (tok/s) | Change |
+| --- | ---: | ---: | ---: |
+| 9 intermediate segments, 1,152 tokens | 42.08 | 44.08 | +4.7% |
+| 64 decode steps after 4,636 inputs | 6.64 | 6.97 | +4.8% |
+
+The previous two-row kernel and full softcap took 9.634 s to decode 64
+steps. Applying softcap only to successive raw maxima took
+9.704 s. The eight-row and sixteen-row variants with this selection took
+9.188 and 9.422 s. The eight-row kernel won 47 of 64 comparisons with the
+original. Its reduction order can change rounding. The sample tests
+equivalence on this input only. Clock variation and competing workloads
+affect the absolute rates.
+
+**Standalone server runs.** The worker now publishes the current ID before
+predicting the next one and skips the last advance when the request ends.
+The stateful generation API still commits its final ID, including a stop.
+An exact cache hit can publish its first prediction without a GPU submission.
+Subsequent tokens still require inference.
+
+Two separate release servers ran the two Rust prompts above through a local
+Unix socket, using `--context 8192 --prefix-cache`. Each received the initial
+prompt, the changed question and an exact repeat with a 64-token limit, then
+three identical requests and four alternating requests with a one-token
+limit. Both servers returned the same 199 output IDs across all ten requests.
+Times include request handling and tokenization after loading the model.
+
+| Request | Output | Reused before → after | Earlier wall time | Final wall time |
+| --- | ---: | ---: | ---: | ---: |
+| Initial source | 64 | 0 → 0 | 119.24 s | 145.04 s |
+| Changed question | 64 | 4,608 → 4,608 | 8.54 s | 12.53 s |
+| Exact repeat | 64 | 4,608 → 4,632 | 8.01 s | 11.40 s |
+| Exact repeat, median of 3 | 1 | 4,608 → 4,632 | 1,061.4 ms | 4.6 ms |
+| Alternating questions, median of 4 | 1 | 4,608 → 4,608 | 1,135.5 ms | 1,283.8 ms |
+
+System load varied substantially across the two processes. The separate
+server runs show a clear benefit for exact one-token repeats. They do not
+establish an end-to-end improvement for long answers or changed questions.
+The first prediction on the final server took 133.85 s for the initial
+source and 1.18 s for the follow-up, measured inside the worker.
+
+**Uncached CLI result.** A separate release invocation with 4,096 input
+and 128 output tokens, context 8,192 and no prefix reuse took 177.79 s
+after warmup. The first token took 156.56 s. The measured peak process
+footprint was 19.98 GB. This single run was slower than the earlier
+83.00 s run under different load.
+
+| Stage | Measured (tok/s) | Hardware estimate (tok/s) | Fraction | Work rate |
+| --- | ---: | ---: | ---: | ---: |
+| Prompt | 26.16 | 277.12 | 9.4% | 1.33 useful TFLOP/s |
+| Generation | 5.98 | 26.34 | 22.7% | 89.22 GB/s of packed weights |
+
+With Breeze stopped after testing, the Metal device utilization counter
+ranged from 52% to 56% across 12 samples one second apart. The subsequent
+short calibration gave medians of 310.25 GB/s and 2.712 TFLOP/s across
+three sets each. Using these in the calculator gives 53.31 and 20.43 tok/s
+for the same prompt and generation lengths. Background activity during
+inference was uncontrolled. The later samples cannot tell us how much of
+the elapsed time was due to other applications.
+
+### Verified prompt lookup
+
+The Muse Metal worker in `run` and `serve` searches the current prompt
+and generated IDs for the last six output IDs. The most recent eligible
+prompt match takes precedence. A match supplies up to 31 proposed IDs.
+One causal forward pass scores the last known token and the proposals.
+The worker emits only greedy predictions, ending the block at the first
+disagreement. It keeps the corrected prediction and rewinds the cursor
+past the last accepted input. The KV ring has room for the whole batch
+without overwriting required history.
+
+Lookup requires at least eight remaining positions. A block returning
+fewer than a quarter of its predictions delays the next lookup by the
+attempted block length. The single-token path handles the rest. This
+works without the cross-request `--prefix-cache`. The regular CLI benchmark
+still runs with speculation disabled. Both interactive and one-shot
+`run` flush complete UTF-8 fragments during generation.
+
+The [release measurements](muse_lookup.csv) used the same 40-core M3 Max,
+low power setting, model and 8,192-position context. A temporary test kept
+one model resident. Each case populated the prompt once, then used the
+same KV state and first ID at the start of every trial. The CSV records
+the order and times. The reused tokens column refers to the initial
+prefill for that case. Median generation rates use the remaining output
+count divided by each trial's decode time. All compared token sequences
+matched. Batched and serial reductions can differ in floating-point
+rounding on other inputs.
+
+| Input / output | Pairs | Serial (tok/s) | Lookup (tok/s) | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Rust source, 4,636 / 128 | 3 | 6.62 | 21.96 | 3.32× |
+| Changed question, 4,632 / 64 | 1 | 7.11 | 19.97 | 2.81× |
+| Short question, 160 / 64 | 1 | 7.37 | 8.07 | 1.10× |
+| New merge function, 175 / 128 | 2 | 7.46 | 8.93 | 1.20× |
+| Rust excerpt, 4,096 / 128 | 3 | 7.21 | 22.74 | 3.15× |
+
+The first two prompts used the same Rust file and questions as the
+long-input tests above. The short question used the first 138 and last
+22 IDs of the second prompt. The excerpt kept the first 4,069 and last
+27 IDs of the first prompt. The new function request asked for a Rust
+merge of two sorted i32 slices preserving duplicates and testing empty
+inputs. Both tests of the shorter requests had less reusable material.
+
+For the 4,096-token excerpt, 126 of 128 output IDs formed a continuous
+span from the input. Four batches returned 120 predictions, with another
+seven predicted serially after the first ID. The median of 22.74 tok/s
+is 86.3% of the earlier 26.34 tok/s single-token reference. Lookup shares
+reads across positions, so this ratio measures output speed against a
+fixed reference. It cannot estimate hardware utilization. In the merge
+function case only one block supplied 29 predictions. The other 98
+positions after the first prediction ran serially.
+
+Initial prefill remains expensive. The excerpt reused 128 IDs and took
+125.83 s for 3,968 fresh positions. Adding median decode time gives
+143.44 s for serial generation and 131.41 s with lookup after loading.
+The complete 4,636-token cold prompt took 140.99 s before decoding.
+These are single prefill measurements. A separate short probe in the
+same session observed 2.01–2.91 TFLOP/s and 292–326 GB/s. Reaching 80%
+of the 4,096-token prefill estimate would require roughly 11.3 useful
+TFLOP/s for the current algorithm.
+
+For a separate CLI check, each release binary started its own process and
+received the same 175-token merge-function prompt with the same 128-token
+limit. A local reader timed the first byte and process exit, including
+model loading. Time to first byte fell from 36.85 to 19.12 s with streaming.
+Total time fell from 37.20 to 33.49 s. All 564 output bytes matched. This
+was one run per binary with the older build first, so file caches and
+system load could affect the timings.
+
+```sh
+BREEZE_MUSE_BACKEND=metal "$target/release/breeze" run "$model" \
+  --context 8192 --max-tokens 128 \
+  --prompt "Write a Rust function that merges two sorted slices of i32 into a new sorted Vec, preserving duplicates. Include a unit test for empty inputs. Return only Rust code."
+```
+
+### Lane-contiguous Q4_K weight tiles
+
+The native Q4_K projection buffers are no longer uploaded in GGUF row order.
+At load time each projection is copied into 64-row tiles. Within every
+256-value block of a tile, the 64 headers are stored in eight groups of eight
+rows with even rows before odd rows. The eight 16-byte code vectors of each
+row are stored as `group, parity, code index, row pair` slots. This is a pure
+permutation of the existing 144 bytes per block; it adds no bytes for a
+64-row multiple of rows and performs the same dequantization and f32
+accumulation as before. Rows in a partial final tile are padded to 64, which
+only affects the tiny test fixtures and not this checkpoint's dimensions.
+
+In the single-token kernel the 32 lanes of a workgroup handle four row pairs.
+With the new layout, each of the two code loads per row pair is a contiguous
+512-byte region instead of four separate 128-byte regions, and each header
+load stays within a 128-byte region. Prefill uses the same tiled buffers
+through the header and code slot functions in `q4k.wgsl`.
+
+`cargo test --release --locked -p breeze-cli --test muse_metal` passed all
+seven tests, including CPU comparison of native Q4_K logits across tile and
+batch boundaries and the split-prefill comparisons. The complete release
+binary also produced the same 137 output bytes as the previous build for the
+32-token `reverse a string` coding prompt (SHA-256
+`8898e82f06b701bfd342a64679234fb30c98d0eba26245328865a34bd94e69e6`).
+
+The table records two separate release processes per build in alternating
+order on the same 40-core M3 Max, each with a 32-token prompt, 128 generated
+tokens and a 512-position context. Rates are the benchmark's internal decode
+rate; system load varied between the runs.
+
+| Build | Trial 1 decode (tok/s) | Trial 2 decode (tok/s) | Median (tok/s) |
+| --- | ---: | ---: | ---: |
+| Previous row-order weights | 6.634 | 7.288 | 6.961 |
+| Lane-contiguous tiles | 6.687 | 7.510 | 7.099 |
+
+Both tile trials were faster, by 0.8% and 3.0%, and the median increased by
+2.0%. Shorter runs during higher background load varied more and are not used
+to claim a gain. Prefill differences were within run-to-run variation, so
+this change is reported only as a decode improvement. Two startup-only runs
+per build (`--prompt-len 2 --gen-len 1`) took 9.48 and 10.05 s before versus
+10.71 and 10.62 s after, a median overhead of about 0.9 s for the host-side
+repack and upload. The reordered buffer keeps the same memory footprint and
+FP32 arithmetic.
+
+### 64-token prefill workgroups
+
+Full prompt batches now use a 128-thread Q4_K projection workgroup covering
+64 rows and 64 tokens. Each thread keeps the earlier kernel's 4-row by
+8-token accumulator block, so the register footprint per thread is unchanged.
+The larger workgroup has two effects: each weight row is unpacked from the
+packed tiles once for 64 tokens rather than once for every 32 tokens, and the
+device has four warps per workgroup to schedule instead of two. The f32 path
+uses 16 KiB of shared memory per workgroup, exactly the default wgpu limit;
+the experimental FP16 staging path uses 8 KiB. Arithmetic within each output
+is unchanged.
+
+Batch dispatch still submits at most 128 tokens. A 128-token batch runs two
+64-token workgroups. Shorter tails use the existing 32/16/8-token kernels at
+the correct token offset, so a 206-token prompt uses three 64-token tiles and
+one 16-token tail rather than six 32-token tiles and a tail. Decode is
+unchanged.
+
+**Paired FP32 measurements.** A temporary release harness kept one model
+resident and alternated the previous 32-token workgroup and the new
+64-token workgroup in both orders. Each trial processed a fresh 256-token
+prompt and measured through the final logits. Both variants produced the
+same greedy first token. System load was high and varied during this run
+(load averages roughly 10–75), so the table reports each paired trial and
+its within-pair speedup; absolute rates are lower than the earlier
+low-load tables.
+
+| Pair | Previous 32-token (tok/s) | New 64-token (tok/s) | New / previous |
+| ---: | ---: | ---: | ---: |
+| 1 | 45.218 | 50.553 | 1.118× |
+| 2 | 33.827 | 34.578 | 1.022× |
+| 3 | 40.183 | 47.929 | 1.193× |
+| 4 | 34.393 | 46.184 | 1.343× |
+| 5 | 40.441 | 45.847 | 1.134× |
+| 6 | 34.987 | 38.098 | 1.089× |
+
+The new workgroup was faster in all six pairs. The median within-pair
+speedup was 1.126× (geometric mean 1.146×). Medians of the absolute rates
+were 37.585 tok/s before and 46.016 tok/s after. This isolates the prefill
+change on the same resident weights and lane-ordered layout described above.
+
+**Paired FP16 staging measurements.** The same harness ran four pairs with
+`BREEZE_MUSE_F16_PREFILL=1`, so both variants rounded shared tiles to FP16
+and accumulated in f32. The 64-token workgroup was faster in all four pairs:
+43.902 → 45.036, 42.637 → 45.078, 48.776 → 50.128 and 46.061 → 66.393
+tok/s. The first three gains were 2.6–5.7%; the last pair ran during a load
+change and is not used as a representative effect. All paired variants
+returned the same greedy token.
+
+`cargo test --release --locked -p breeze-cli --test muse_metal` passed all
+seven tests in both default FP32 and `BREEZE_MUSE_F16_PREFILL=1` modes.
+The release binary also produced the same 137-byte output as the round-one
+binary for the 32-token `reverse a string` prompt (SHA-256
+`8898e82f06b701bfd342a64679234fb30c98d0eba26245328865a34bd94e69e6`).
+
+## Historical measurements and limits
 
 - This is the portable text-only model core plus tokenizer, loader and
   `run`/`bench`/`serve` integration. Tool use, images/video and the full
@@ -106,7 +937,7 @@
   - Unsloth `UD-Q4_K_XL` GGUF
     (`/Users/hirokazumiyaji/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL`): 104.29 s
     wall, 15.9 GB RSS.
-- The Metal path was also measured on the same M3 Max with the Unsloth
+- The earlier affine4 Metal path was measured on the same M3 Max with the Unsloth
   `UD-Q4_K_XL` GGUF (`BREEZE_MUSE_BACKEND=metal breeze bench --prompt-len 2
   --gen-len 1 --runs 1 --context 64 --json`). The resident-weight path keeps
   packed affine4 rows in Metal buffers and reuses them across tokens:
@@ -115,26 +946,18 @@
   - full GPU-resident forward, warm affine4 cache (bench `prompt-len 2
     gen-len 2`, context 64, 5 repetitions): prefill median **8.258 tok/s**
     (range 7.52–11.33; one-pass single submission), decode median
-    **8.196 tok/s** (range 6.755–9.178); every repetition beats the llama.cpp
-    reference below.
-  - earlier streaming path: 81.57 s total, 24.17 s prefill, 31.6 GB peak RSS;
-  - CPU reference: 104.29 s total, 97.76 s prefill, 15.9 GB peak RSS.
-  The full GPU-resident forward beats the recorded llama.cpp Metal reference on
-  the same Unsloth UD-Q4_K_XL GGUF: Breeze prefill median 8.258 tok/s vs
-  llama-bench pp2 7.30 tok/s, and Breeze decode median 8.196 tok/s (2-token
-  decode measurement) vs llama-bench tg1 5.19 tok/s. This is a self/baseline
-  throughput comparison, not a paired controlled qualification; CPU fallback
-  and tiny-fixture parity tests remain green. Full-model load/upload (~17 s
-  with a warm affine4 cache, 14.8 GB peak RSS) is now the largest remaining
-  end-to-end cost.
+    **8.196 tok/s** (range 6.755–9.178).
+  - earlier streaming path, 81.57 s total, 24.17 s prefill, 31.6 GB peak RSS.
+  These measurements predate the GGUF layout corrections. They cannot
+  establish equivalent output quality or qualify a release.
 - A quick same-artifact reference on the M3 Max with llama.cpp's Metal backend
   (`llama-bench -m ...UD-Q4_K_XL.gguf -p 2 -n 1 -r 1 -ngl 99`) reported
   pp2 7.30 t/s and tg1 5.19 t/s, versus Breeze's CPU reference pp2
   ~0.020 t/s (97.8 s for the 2-token prefill). This is not a controlled
   comparison (different backends and protocol), but it quantifies the Metal
   kernel gap.
-- INT8 activation quantization, Metal kernels and batched prefill are still
-  required for practical speed and quality parity with the trained QAT setup.
+- Activations remain F32. Quality parity with the trained INT8 activation
+  setup still needs evaluation.
   The GGUF Q4_K path only implements the types present in Unsloth's
   `UD-Q4_K_XL` (F32 norms, Q4_K matrices) and does not implement k-quants such
   as Q6_K/Q5_K/Q8_0.

@@ -62,6 +62,42 @@ impl Logits {
         &self.values
     }
 
+    /// A nondecreasing transform may create ties, so compare transformed records in ID order.
+    pub fn greedy_monotonic(
+        &self,
+        valid_count: usize,
+        transform: impl Fn(f32) -> f32,
+    ) -> Result<u32, ModelError> {
+        Self::greedy_scores(&self.values, valid_count, transform)
+    }
+
+    pub fn greedy_scores(
+        values: &[f32],
+        valid_count: usize,
+        transform: impl Fn(f32) -> f32,
+    ) -> Result<u32, ModelError> {
+        let mut best = f32::NEG_INFINITY;
+        let mut highest = f32::NEG_INFINITY;
+        let mut token = None;
+        for (index, &raw) in values.iter().take(valid_count).enumerate() {
+            if !raw.is_finite() {
+                return Err(ModelError::NonFinite);
+            }
+            if raw > highest {
+                highest = raw;
+                let value = transform(raw);
+                if !value.is_finite() {
+                    return Err(ModelError::NonFinite);
+                }
+                if value > best {
+                    best = value;
+                    token = Some(index as u32);
+                }
+            }
+        }
+        token.ok_or(ModelError::InvalidInput)
+    }
+
     pub fn len(&self) -> usize {
         self.values.len()
     }
@@ -110,6 +146,29 @@ pub trait Model {
     fn start(&mut self) -> Result<Self::State, ModelError>;
 
     fn advance(&mut self, state: &mut Self::State, ids: &[u32]) -> Result<Logits, ModelError>;
+
+    fn advance_greedy(&mut self, state: &mut Self::State, ids: &[u32]) -> Result<u32, ModelError> {
+        let logits = self.advance(state, ids)?;
+        logits.greedy_monotonic(self.valid_token_count(), core::convert::identity)
+    }
+
+    fn greedy_window(&self) -> usize {
+        0
+    }
+
+    /// Commit the known token and only the draft prefix that agrees with greedy decoding.
+    fn verify_greedy(
+        &mut self,
+        _state: &mut Self::State,
+        _ids: &[u32],
+    ) -> Result<Vec<u32>, ModelError> {
+        Err(ModelError::Unsupported)
+    }
+
+    /// Commit input positions whose predictions will be discarded.
+    fn prefill(&mut self, state: &mut Self::State, ids: &[u32]) -> Result<(), ModelError> {
+        self.advance(state, ids).map(drop)
+    }
 
     fn checkpoint(&mut self, state: &Self::State) -> Result<Checkpoint, ModelError>;
 

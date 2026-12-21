@@ -13,7 +13,7 @@ use crate::muse_metal::{AffineMatrix, AffineMuseLayerWeights, AffineMuseWeights}
 
 const MAGIC: &[u8; 8] = b"BZMUSE4\0";
 const VERSION: u32 = 1;
-const CACHE_FORMAT: &[u8] = b"breeze-muse-affine4-v1";
+const CACHE_FORMAT: &[u8] = b"breeze-muse-affine4-v2";
 
 fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
     for byte in bytes {

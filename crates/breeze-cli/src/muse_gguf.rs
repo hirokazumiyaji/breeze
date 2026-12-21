@@ -289,6 +289,23 @@ pub fn is_gguf_model(directory: &Path) -> Result<bool, BackendError> {
     Ok(find_gguf(directory)?.is_some())
 }
 
+// GGUF interleaves rotary pairs. Breeze rotates the two halves of each head.
+fn split_rotary_pairs(data: &mut [u8], rows: usize, head_dim: usize) -> Result<(), BackendError> {
+    if head_dim == 0 || !head_dim.is_multiple_of(2) || !rows.is_multiple_of(head_dim) {
+        return Err(BackendError::Model(ModelError::InvalidTensor));
+    }
+    let stride = data.len() / rows;
+    let mut scratch = vec![0; head_dim * stride];
+    for head in data.chunks_exact_mut(scratch.len()) {
+        scratch.copy_from_slice(head);
+        for (i, row) in head.chunks_exact_mut(stride).enumerate() {
+            let src = (2 * (i % (head_dim / 2)) + i / (head_dim / 2)) * stride;
+            row.copy_from_slice(&scratch[src..src + stride]);
+        }
+    }
+    Ok(())
+}
+
 impl GgufFile {
     fn read_tensor(&self, name: &str, expected_kind: u32) -> Result<Vec<u8>, BackendError> {
         let tensor = self
@@ -312,7 +329,19 @@ impl GgufFile {
     }
 
     fn f32_values(&self, name: &str, expected: usize) -> Result<Vec<f32>, BackendError> {
-        let bytes = self.read_tensor(name, GGML_TYPE_F32)?;
+        Self::decode_f32(&self.read_tensor(name, GGML_TYPE_F32)?, expected)
+    }
+
+    fn layer_norm(&self, name: &str, hidden: usize) -> Result<Vec<f32>, BackendError> {
+        let mut values = self.f32_values(name, hidden)?;
+        // GGUF folds the unit offset into all four per-layer RMSNorm scales.
+        for value in &mut values {
+            *value -= 1.0;
+        }
+        Ok(values)
+    }
+
+    fn decode_f32(bytes: &[u8], expected: usize) -> Result<Vec<f32>, BackendError> {
         if bytes.len() != expected * 4 {
             return Err(BackendError::Model(ModelError::InvalidTensor));
         }
@@ -332,7 +361,13 @@ impl GgufFile {
         Ok(values)
     }
 
-    fn matrix(&self, name: &str, rows: usize, columns: usize) -> Result<MuseMatrix, BackendError> {
+    fn matrix(
+        &self,
+        name: &str,
+        rows: usize,
+        columns: usize,
+        rotary_head: Option<usize>,
+    ) -> Result<MuseMatrix, BackendError> {
         let tensor = self
             .tensors
             .get(name)
@@ -340,18 +375,23 @@ impl GgufFile {
         if tensor.dims.len() != 2
             || tensor.dims[0] != columns as u64
             || tensor.dims[1] != rows as u64
+            || (tensor.kind == GGML_TYPE_Q4_K
+                && !(columns as u64).is_multiple_of(Q4_K_BLOCK_ELEMENTS))
         {
             return Err(BackendError::Model(ModelError::InvalidTensor));
         }
+        let mut bytes = self.read_tensor(name, tensor.kind)?;
+        if let Some(head_dim) = rotary_head {
+            split_rotary_pairs(&mut bytes, rows, head_dim)?;
+        }
         match tensor.kind {
             GGML_TYPE_Q4_K => {
-                let bytes = self.read_tensor(name, GGML_TYPE_Q4_K)?;
                 let matrix =
                     MuseGgufMatrix::from_q4k(rows, columns, bytes).map_err(BackendError::Model)?;
                 Ok(MuseMatrix::Gguf(matrix))
             }
             GGML_TYPE_F32 => {
-                let values = self.f32_values(name, rows * columns)?;
+                let values = Self::decode_f32(&bytes, rows * columns)?;
                 let matrix =
                     MuseGgufMatrix::from_f32(rows, columns, values).map_err(BackendError::Model)?;
                 Ok(MuseMatrix::Gguf(matrix))
@@ -402,21 +442,51 @@ impl GgufFile {
         )?;
         self.validate_qk_norm(&format!("{prefix}.attn_k_norm.weight"), head_dim, None)?;
         Ok(MuseLayerWeights {
-            input_layernorm: self.f32_values(&format!("{prefix}.attn_norm.weight"), hidden)?,
+            input_layernorm: self.layer_norm(&format!("{prefix}.attn_norm.weight"), hidden)?,
             post_attention_layernorm: self
-                .f32_values(&format!("{prefix}.post_attention_norm.weight"), hidden)?,
+                .layer_norm(&format!("{prefix}.post_attention_norm.weight"), hidden)?,
             pre_feedforward_layernorm: self
-                .f32_values(&format!("{prefix}.ffn_norm.weight"), hidden)?,
+                .layer_norm(&format!("{prefix}.ffn_norm.weight"), hidden)?,
             post_feedforward_layernorm: self
-                .f32_values(&format!("{prefix}.post_ffw_norm.weight"), hidden)?,
-            q_proj: self.matrix(&format!("{prefix}.attn_q.weight"), q_dim, hidden)?,
-            k_proj: self.matrix(&format!("{prefix}.attn_k.weight"), kv_dim, hidden)?,
-            v_proj: self.matrix(&format!("{prefix}.attn_v.weight"), kv_dim, hidden)?,
-            o_proj: self.matrix(&format!("{prefix}.attn_output.weight"), hidden, q_dim)?,
-            attention_gate: self.matrix(&format!("{prefix}.attn_gate.weight"), q_dim, hidden)?,
-            mlp_gate: self.matrix(&format!("{prefix}.ffn_gate.weight"), intermediate, hidden)?,
-            mlp_up: self.matrix(&format!("{prefix}.ffn_up.weight"), intermediate, hidden)?,
-            mlp_down: self.matrix(&format!("{prefix}.ffn_down.weight"), hidden, intermediate)?,
+                .layer_norm(&format!("{prefix}.post_ffw_norm.weight"), hidden)?,
+            q_proj: self.matrix(
+                &format!("{prefix}.attn_q.weight"),
+                q_dim,
+                hidden,
+                Some(head_dim),
+            )?,
+            k_proj: self.matrix(
+                &format!("{prefix}.attn_k.weight"),
+                kv_dim,
+                hidden,
+                Some(head_dim),
+            )?,
+            v_proj: self.matrix(&format!("{prefix}.attn_v.weight"), kv_dim, hidden, None)?,
+            o_proj: self.matrix(&format!("{prefix}.attn_output.weight"), hidden, q_dim, None)?,
+            attention_gate: self.matrix(
+                &format!("{prefix}.attn_gate.weight"),
+                q_dim,
+                hidden,
+                None,
+            )?,
+            mlp_gate: self.matrix(
+                &format!("{prefix}.ffn_gate.weight"),
+                intermediate,
+                hidden,
+                None,
+            )?,
+            mlp_up: self.matrix(
+                &format!("{prefix}.ffn_up.weight"),
+                intermediate,
+                hidden,
+                None,
+            )?,
+            mlp_down: self.matrix(
+                &format!("{prefix}.ffn_down.weight"),
+                hidden,
+                intermediate,
+                None,
+            )?,
         })
     }
 }
@@ -441,13 +511,11 @@ pub fn load_weights(
     };
     let hidden = config.hidden_size();
     let vocab = config.vocab_size();
-    let mut layers = Vec::with_capacity(config.num_hidden_layers());
-    for index in 0..config.num_hidden_layers() {
-        layers.push(gguf.layer_weights(index, config)?);
-    }
+    let count = config.num_hidden_layers();
+    let layers = crate::muse_backend::map_layers(0..count, |i| gguf.layer_weights(i, config))?;
     Ok(MuseWeights {
-        embed_tokens: gguf.matrix("token_embd.weight", vocab, hidden)?,
-        lm_head: gguf.matrix("output.weight", vocab, hidden)?,
+        embed_tokens: gguf.matrix("token_embd.weight", vocab, hidden, None)?,
+        lm_head: gguf.matrix("output.weight", vocab, hidden, None)?,
         final_norm: gguf.f32_values("output_norm.weight", hidden)?,
         layers,
     })

@@ -21,6 +21,32 @@ pub struct LoadedMuse {
     pub tokenizer: MuseTokenizer,
 }
 
+pub(crate) fn map_layers<T: Send, U: Send>(
+    mut layers: impl ExactSizeIterator<Item = T>,
+    load: impl Fn(T) -> Result<U, BackendError> + Sync,
+) -> Result<Vec<U>, BackendError> {
+    let mut loaded = Vec::with_capacity(layers.len());
+    let per_worker = layers.len().div_ceil(4);
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        while layers.len() > 0 {
+            let batch: Vec<_> = layers.by_ref().take(per_worker).collect();
+            let load = &load;
+            workers.push(
+                scope.spawn(move || batch.into_iter().map(load).collect::<Result<Vec<_>, _>>()),
+            );
+        }
+        for worker in workers {
+            loaded.extend(
+                worker
+                    .join()
+                    .map_err(|_| BackendError::Io(String::from("layer loader panicked")))??,
+            );
+        }
+        Ok(loaded)
+    })
+}
+
 /// Muse configuration, validated raw weights and tokenizer before model construction.
 pub struct LoadedMuseParts {
     pub config: MuseGlimmerConfig,

@@ -14,7 +14,7 @@ use breeze_metal as _;
 use breeze_models::{Model, ModelError};
 
 use crate::backend::{BackendError, load_source_with_budget, load_source_with_hardware};
-use crate::generate::greedy_token_masked;
+use crate::generate::PREFILL_BATCH;
 use crate::json::{JsonValue, OrderedJson};
 use crate::muse_backend::{is_muse_model, load_muse};
 use crate::muse_tokenizer::stop_token_ids as muse_stop_token_ids;
@@ -560,22 +560,26 @@ fn run_iteration<M: Model>(
     let mut state = model.start()?;
     let mut status = "completed";
     let mut stop_reason = "length";
-    let mut logits = None;
+    let mut first = None;
     let mut prefill_tokens = 0_usize;
-    for chunk in prompt.chunks(128) {
+    for chunk in prompt.chunks(PREFILL_BATCH) {
         if cancel.load(Ordering::SeqCst) {
             status = "cancelled";
             stop_reason = "cancel";
             break;
         }
-        logits = Some(model.advance(&mut state, chunk)?);
+        if prefill_tokens + chunk.len() == prompt.len() {
+            first = Some(model.advance_greedy(&mut state, chunk)?);
+        } else {
+            model.prefill(&mut state, chunk)?;
+        }
         prefill_tokens += chunk.len();
     }
     let prefill_end_ns = elapsed_ns(block_start);
     let mut token_times: Vec<u64> = Vec::new();
     let mut committed = 0_usize;
     if status != "cancelled" && prefill_tokens == arguments.prompt_len {
-        let mut logits = logits.ok_or_else(|| {
+        let mut next = first.ok_or_else(|| {
             BenchError::InvalidInput(String::from("benchmark prompt must not be empty"))
         })?;
         while committed < arguments.gen_len {
@@ -584,8 +588,6 @@ fn run_iteration<M: Model>(
                 stop_reason = "cancel";
                 break;
             }
-            let next = greedy_token_masked(&logits, model.valid_token_count())
-                .map_err(|error| BenchError::Generate(error.to_string()))?;
             if stops.contains(&next) {
                 stop_reason = "stop";
                 break;
@@ -599,7 +601,7 @@ fn run_iteration<M: Model>(
             token_times.push(timestamp);
             committed += 1;
             if committed < arguments.gen_len {
-                logits = model.advance(&mut state, &[next])?;
+                next = model.advance_greedy(&mut state, &[next])?;
             }
         }
     }

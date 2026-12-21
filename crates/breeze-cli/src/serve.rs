@@ -819,6 +819,7 @@ impl ChatBackend for WorkerBackend {
         let prompt_tokens = prompt.len();
         let completion_tokens = generated.completion_tokens;
         let diagnostics = CompletionDiagnostics {
+            cached_prompt_tokens: timings.cached_prompt_tokens,
             prompt_ids: prompt,
             output_ids: generated.tokens,
             prefill_ns: timings.prefill_ns,
@@ -897,35 +898,14 @@ where
             .iter()
             .map(|token| token.value())
             .collect();
-        let mut output = Vec::new();
-        let mut decoded = String::new();
-        let mut decode_error = None;
-        let result =
-            self.worker
-                .run_stream(&prompt, request.max_tokens, &stops, cancel, &mut |token| {
-                    output.push(token);
-                    let ids: Vec<TokenId> =
-                        output.iter().map(|value| TokenId::new(*value)).collect();
-                    match self.tokenizer.decode(&ids) {
-                        Ok(current) => {
-                            if current.starts_with(decoded.as_str()) {
-                                let delta = String::from(&current[decoded.len()..]);
-                                decoded = current;
-                                delta.is_empty() || emit(OutputEvent::Content(delta))
-                            } else {
-                                decode_error = Some(String::from("non-prefix decode result"));
-                                false
-                            }
-                        }
-                        Err(error) => {
-                            decode_error = Some(error.to_string());
-                            false
-                        }
-                    }
-                });
-        if let Some(error) = decode_error {
-            return Err(ApiError::new(500, "internal_error", error));
-        }
+        let result = self.worker.stream_muse(
+            &self.tokenizer,
+            &prompt,
+            request.max_tokens,
+            &stops,
+            cancel,
+            |delta| emit(OutputEvent::Content(delta)),
+        );
         let (generated, timings) = result.map_err(|error| match error {
             GenerateError::Cancelled => ApiError::new(499, "cancelled", "generation cancelled"),
             GenerateError::ContextOverflow => ApiError::new(
@@ -943,6 +923,7 @@ where
         let prompt_tokens = prompt.len();
         let completion_tokens = generated.completion_tokens;
         let diagnostics = CompletionDiagnostics {
+            cached_prompt_tokens: timings.cached_prompt_tokens,
             prompt_ids: prompt,
             output_ids: generated.tokens,
             prefill_ns: timings.prefill_ns,
@@ -1063,10 +1044,10 @@ pub fn run_cli(args: &[String]) -> i32 {
         crate::run::RunParse::Help => {
             println!("Usage: breeze serve MODEL [--listen ADDR] [--uds PATH] [run options]");
             println!(
-                "Unavailable in this build: --idle-evict, --offload-ple, --mtp-depth, --prefix-cache, --kv q8, tool serving, real-model streaming cancellation"
+                "Unavailable in this build: --idle-evict, --offload-ple, --mtp-depth, --kv q8, tool serving, real-model streaming cancellation"
             );
             println!(
-                "Run options: --context N, --kv bf16, --profile NAME, --cap SIZE, --max-mem SIZE, --measured-empty-process-peak SIZE, --allow-lossy"
+                "Run options: --context N, --prefix-cache (local Muse Metal), --kv bf16, --profile NAME, --cap SIZE, --max-mem SIZE, --measured-empty-process-peak SIZE, --allow-lossy"
             );
             return 0;
         }
@@ -1118,15 +1099,19 @@ pub fn run_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
+    if arguments.prefix_cache && !(muse && crate::run::muse_metal_enabled()) {
+        eprintln!("{}", crate::run::PREFIX_CACHE_ERROR);
+        return 2;
+    }
     let backend: Box<dyn ChatBackend> = if muse {
         #[cfg(target_os = "macos")]
         {
-            let metal = match std::env::var("BREEZE_MUSE_BACKEND") {
-                Ok(value) => value != "cpu",
-                Err(_) => true,
-            };
-            if metal {
-                match crate::muse_gpu::load_muse_gpu(&arguments.model, arguments.context) {
+            if crate::run::muse_metal_enabled() {
+                match crate::muse_gpu::load_muse_gpu_with_cache(
+                    &arguments.model,
+                    arguments.context,
+                    arguments.prefix_cache,
+                ) {
                     Ok(loaded) => {
                         return start_muse_server(
                             Box::new(MuseBackend::new_loaded(
@@ -1139,8 +1124,9 @@ pub fn run_cli(args: &[String]) -> i32 {
                         );
                     }
                     Err(error)
-                        if std::env::var("BREEZE_MUSE_BACKEND").ok().as_deref()
-                            == Some("metal") =>
+                        if arguments.prefix_cache
+                            || std::env::var("BREEZE_MUSE_BACKEND").ok().as_deref()
+                                == Some("metal") =>
                     {
                         eprintln!("{error}");
                         return 1;

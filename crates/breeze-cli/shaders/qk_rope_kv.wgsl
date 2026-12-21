@@ -1,7 +1,7 @@
 struct Params {
     head_dim: u32,
     num_heads: u32,
-    num_kv_heads: u32,
+    slots: u32,
     q_dim: u32,
     kv_dim: u32,
     qk_scale: f32,
@@ -20,8 +20,6 @@ struct Position {
 @group(0) @binding(4) var<uniform> params: Params;
 @group(0) @binding(5) var<uniform> position_uniform: Position;
 
-var<workgroup> partials: array<f32, 128>;
-
 fn rope_pair(
     index: u32,
     head_dim: u32,
@@ -37,83 +35,44 @@ fn rope_pair(
     return vec2<f32>(cos(angle), sin(angle));
 }
 
-@compute @workgroup_size(128)
+@compute @workgroup_size(32)
 fn qk_rope_kv(
-    @builtin(workgroup_id) workgroup: vec3<u32>,
-    @builtin(local_invocation_id) local: vec3<u32>,
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+    @builtin(subgroup_invocation_id) lane: u32,
+    @builtin(subgroup_size) width: u32,
 ) {
-    let tid = local.x;
-    let head_dim = params.head_dim;
-    let half = head_dim / 2u;
-    let position = position_uniform.position;
-    let id = workgroup.x;
-    let total = params.num_heads + params.num_kv_heads;
-    if (id >= total) {
-        return;
+    let dim = params.head_dim;
+    let half = dim / 2u;
+    let position = position_uniform.position + wg.y;
+    let base = wg.y * (params.q_dim + params.kv_dim) * 2u + wg.x * dim;
+    let is_q = wg.x < params.num_heads;
+    let step = min(width, 32u);
+    var sum = 0.0;
+    for (var i = lane; i < half; i += step) {
+        let a = qkv[base + i];
+        let b = qkv[base + i + half];
+        sum += a * a + b * b;
     }
-    if (id < params.num_heads) {
-        let base = id * head_dim;
-        var sum = 0.0;
-        if (tid < head_dim) {
-            let value = qkv[base + tid];
-            sum = value * value;
-        }
-        partials[tid] = sum;
-        workgroupBarrier();
-        var stride = 64u;
-        loop {
-            if (tid < stride) {
-                partials[tid] = partials[tid] + partials[tid + stride];
-            }
-            workgroupBarrier();
-            if (stride == 1u) {
-                break;
-            }
-            stride = stride / 2u;
-        }
-        let inv = 1.0 / sqrt(partials[0] / f32(head_dim) + params.rms_eps);
-        if (tid < half) {
-            let index = tid;
-            let rotation = rope_pair(index, head_dim, position, params.theta);
-            let first = qkv[base + index] * inv * params.qk_scale;
-            let second = qkv[base + index + half] * inv * params.qk_scale;
-            q_out[base + index] = first * rotation.x - second * rotation.y;
-            q_out[base + index + half] = second * rotation.x + first * rotation.y;
-        }
-    } else {
-        let kv = id - params.num_heads;
-        let k_base = params.q_dim + kv * head_dim;
-        let v_base = params.q_dim + params.kv_dim + kv * head_dim;
-        var sum = 0.0;
-        if (tid < head_dim) {
-            let value = qkv[k_base + tid];
-            sum = value * value;
-        }
-        partials[tid] = sum;
-        workgroupBarrier();
-        var stride = 64u;
-        loop {
-            if (tid < stride) {
-                partials[tid] = partials[tid] + partials[tid + stride];
-            }
-            workgroupBarrier();
-            if (stride == 1u) {
-                break;
-            }
-            stride = stride / 2u;
-        }
-        let inv = 1.0 / sqrt(partials[0] / f32(head_dim) + params.rms_eps);
-        let cache_base = position * params.kv_dim + kv * head_dim;
-        if (tid < head_dim) {
-            values[cache_base + tid] = qkv[v_base + tid];
-        }
-        if (tid < half) {
-            let index = tid;
-            let rotation = rope_pair(index, head_dim, position, params.theta);
-            let first = qkv[k_base + index] * inv;
-            let second = qkv[k_base + index + half] * inv;
-            keys[cache_base + index] = first * rotation.x - second * rotation.y;
-            keys[cache_base + index + half] = second * rotation.x + first * rotation.y;
+    let inv = 1.0 / sqrt(subgroupAdd(sum) / f32(dim) + params.rms_eps);
+    let scale = select(1.0, params.qk_scale, is_q);
+    for (var i = tid; i < half; i += 32u) {
+        let rotation = rope_pair(i, dim, position, params.theta);
+        let first = qkv[base + i] * inv * scale;
+        let second = qkv[base + i + half] * inv * scale;
+        let a = first * rotation.x - second * rotation.y;
+        let b = second * rotation.x + first * rotation.y;
+        if (is_q) {
+            let dst = wg.y * params.q_dim + wg.x * dim;
+            q_out[dst + i] = a;
+            q_out[dst + i + half] = b;
+        } else {
+            let cache = (position % params.slots) * params.kv_dim + (wg.x - params.num_heads) * dim;
+            let v = base + params.kv_dim;
+            values[cache + i] = qkv[v + i];
+            values[cache + i + half] = qkv[v + i + half];
+            keys[cache + i] = a;
+            keys[cache + i + half] = b;
         }
     }
 }

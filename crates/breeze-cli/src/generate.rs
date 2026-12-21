@@ -17,6 +17,8 @@ use breeze_models::qwen4::forward::Qwen4State;
 #[cfg(feature = "structured")]
 use breeze_models::qwen4::mtp::SpeculativeState;
 
+pub(crate) const PREFILL_BATCH: usize = 128;
+
 /// Why generation finished.
 #[derive(Debug, PartialEq, Eq)]
 pub enum FinishReason {
@@ -26,6 +28,7 @@ pub enum FinishReason {
 
 /// Measured phase timings for one generation request.
 pub struct GenerationTimings {
+    pub cached_prompt_tokens: usize,
     pub prefill_ns: u64,
     pub ttft_ns: Option<u64>,
     pub decode_ns: u64,
@@ -47,6 +50,7 @@ pub enum GenerateError {
     ContextOverflow,
     Model(ModelError),
     NonFinite,
+    Decode(String),
     Cancelled,
     #[cfg(feature = "structured")]
     EmptyMask,
@@ -61,6 +65,7 @@ impl fmt::Display for GenerateError {
             Self::ContextOverflow => formatter.write_str("prompt and output exceed context"),
             Self::Model(error) => write!(formatter, "model failed: {error}"),
             Self::NonFinite => formatter.write_str("model produced non-finite logits"),
+            Self::Decode(error) => write!(formatter, "decoding failed: {error}"),
             Self::Cancelled => formatter.write_str("generation was cancelled"),
             #[cfg(feature = "structured")]
             Self::EmptyMask => formatter.write_str("constraint permits no token"),
@@ -87,31 +92,26 @@ impl From<ConstraintError> for GenerateError {
 
 /// Choose the largest finite logit among the permitted prefix IDs.
 pub fn greedy_token_masked(logits: &Logits, valid_count: usize) -> Result<u32, GenerateError> {
-    let values = logits.values();
-    let permitted = valid_count.min(values.len());
-    if permitted == 0 {
-        return Err(GenerateError::InvalidInput);
+    logits
+        .greedy_monotonic(valid_count, std::convert::identity)
+        .map_err(greedy_error)
+}
+
+fn greedy_error(error: ModelError) -> GenerateError {
+    match error {
+        ModelError::NonFinite => GenerateError::NonFinite,
+        ModelError::InvalidInput => GenerateError::InvalidInput,
+        other => GenerateError::Model(other),
     }
-    let mut best: Option<(u32, f32)> = None;
-    for (index, value) in values.iter().take(permitted).enumerate() {
-        if !value.is_finite() {
-            return Err(GenerateError::NonFinite);
-        }
-        match best {
-            None => best = Some((index as u32, *value)),
-            Some((_, best_value)) if *value > best_value => {
-                best = Some((index as u32, *value));
-            }
-            _ => {}
-        }
-    }
-    best.map(|(token, _)| token)
-        .ok_or(GenerateError::InvalidInput)
 }
 
 /// Per-model generation state exposes its committed position.
 pub trait StateCursor {
     fn cursor(&self) -> usize;
+
+    fn resume_prompt(&mut self, _previous: &[u32], _prompt: &[u32]) -> bool {
+        false
+    }
 }
 
 impl StateCursor for Qwen4State {
@@ -138,6 +138,10 @@ impl StateCursor for crate::muse_gpu::MuseGpuState {
     fn cursor(&self) -> usize {
         self.position()
     }
+
+    fn resume_prompt(&mut self, previous: &[u32], prompt: &[u32]) -> bool {
+        self.reuse_prefix(previous, prompt)
+    }
 }
 
 /// Choose the largest finite logit, breaking ties by smallest token ID.
@@ -161,11 +165,15 @@ where
     let (generated, _) = generate_greedy_timed(
         model,
         state,
-        prompt,
+        GreedyInput {
+            prompt,
+            cached: 0,
+            first: None,
+        },
         max_tokens,
         stop_ids,
         cancel,
-        &mut |_| true,
+        None,
     )?;
     Ok(generated)
 }
@@ -183,6 +191,7 @@ fn build_timings(
     end: Instant,
 ) -> GenerationTimings {
     GenerationTimings {
+        cached_prompt_tokens: 0,
         prefill_ns: elapsed_ns(start, prefill_end),
         ttft_ns: first_token.map(|at| elapsed_ns(start, at)),
         decode_ns: first_token.map(|at| elapsed_ns(at, end)).unwrap_or(0),
@@ -190,100 +199,150 @@ fn build_timings(
     }
 }
 
-fn generate_greedy_timed<M, S, F>(
+fn prompt_tail<'a, M: Model>(
     model: &mut M,
-    state: &mut S,
-    prompt: &[u32],
+    state: &mut M::State,
+    mut prompt: &'a [u32],
+    cancel: &AtomicBool,
+) -> Result<&'a [u32], GenerateError> {
+    while prompt.len() > PREFILL_BATCH {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(GenerateError::Cancelled);
+        }
+        model.prefill(state, &prompt[..PREFILL_BATCH])?;
+        prompt = &prompt[PREFILL_BATCH..];
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(GenerateError::Cancelled);
+    }
+    Ok(prompt)
+}
+
+struct GreedyInput<'a> {
+    prompt: &'a [u32],
+    cached: usize,
+    first: Option<u32>,
+}
+
+fn lookup<'a>(prompt: &'a [u32], tokens: &'a [u32], limit: usize) -> Option<&'a [u32]> {
+    const MATCH: usize = 6;
+    const MIN_BATCH: usize = 8;
+    if limit < MIN_BATCH || tokens.len() < MATCH {
+        return None;
+    }
+    let suffix = &tokens[tokens.len() - MATCH..];
+    for source in [prompt, tokens] {
+        if let Some(start) = source
+            .windows(MATCH + MIN_BATCH - 1)
+            .rposition(|span| span.starts_with(suffix))
+        {
+            let candidate = &source[start + MATCH - 1..];
+            return Some(&candidate[..limit.min(candidate.len())]);
+        }
+    }
+    None
+}
+
+fn generate_greedy_timed<M: Model>(
+    model: &mut M,
+    state: &mut M::State,
+    input: GreedyInput<'_>,
     max_tokens: usize,
     stop_ids: &[u32],
     cancel: &AtomicBool,
-    on_token: &mut F,
+    mut on_token: Option<&mut dyn FnMut(u32) -> bool>,
 ) -> Result<(Generated, GenerationTimings), GenerateError>
 where
-    M: Model<State = S>,
-    S: StateCursor,
-    F: FnMut(u32) -> bool + ?Sized,
+    M::State: StateCursor,
 {
     let start = Instant::now();
-    if prompt.is_empty() || max_tokens == 0 {
+    let suffix = input
+        .prompt
+        .get(input.cached..)
+        .ok_or(GenerateError::InvalidInput)?;
+    if input.prompt.is_empty() || max_tokens == 0 {
         return Err(GenerateError::InvalidInput);
     }
     let required = state
         .cursor()
-        .checked_add(prompt.len())
+        .checked_add(suffix.len())
         .and_then(|value| value.checked_add(max_tokens))
         .ok_or(GenerateError::ContextOverflow)?;
     if required > model.context_limit() {
         return Err(GenerateError::ContextOverflow);
     }
-    let mut logits = None;
-    for chunk in prompt.chunks(128) {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(GenerateError::Cancelled);
-        }
-        logits = Some(model.advance(state, chunk)?);
-    }
+    let mut next = if suffix.is_empty() {
+        input.first.ok_or(GenerateError::InvalidInput)?
+    } else {
+        let tail = prompt_tail(model, state, suffix, cancel)?;
+        model.advance_greedy(state, tail).map_err(greedy_error)?
+    };
+    let mut pending = Vec::new().into_iter();
+    let mut retry_at = 0;
+    let window = if on_token.is_some() {
+        model.greedy_window()
+    } else {
+        0
+    };
     let prefill_end = Instant::now();
-    let mut logits = logits.ok_or(GenerateError::InvalidInput)?;
-    let valid_count = model.valid_token_count();
     let mut tokens = Vec::with_capacity(max_tokens);
     let mut first_token = None;
-    loop {
+    let stop_token = loop {
         if cancel.load(Ordering::SeqCst) {
             return Err(GenerateError::Cancelled);
         }
-        let next = greedy_token_masked(&logits, valid_count)?;
         if stop_ids.contains(&next) {
-            if cancel.load(Ordering::SeqCst) {
-                return Err(GenerateError::Cancelled);
-            }
-            let _ = model.advance(state, &[next])?;
-            if cancel.load(Ordering::SeqCst) {
-                return Err(GenerateError::Cancelled);
-            }
-            let completion_tokens = tokens.len() + 1;
-            let end = Instant::now();
-            let timings = build_timings(start, prefill_end, first_token, end);
-            return Ok((
-                Generated {
-                    tokens,
-                    stop_token: Some(next),
-                    completion_tokens,
-                    finish_reason: FinishReason::Stop,
-                },
-                timings,
-            ));
-        }
-        if cancel.load(Ordering::SeqCst) {
-            return Err(GenerateError::Cancelled);
-        }
-        let next_logits = model.advance(state, &[next])?;
-        if cancel.load(Ordering::SeqCst) {
-            return Err(GenerateError::Cancelled);
+            break Some(next);
         }
         tokens.push(next);
-        if first_token.is_none() {
-            first_token = Some(Instant::now());
-        }
-        if !on_token(next) {
+        first_token.get_or_insert_with(Instant::now);
+        if let Some(publish) = &mut on_token
+            && (!publish(next) || cancel.load(Ordering::SeqCst))
+        {
             return Err(GenerateError::Cancelled);
         }
         if tokens.len() == max_tokens {
-            let completion_tokens = tokens.len();
-            let end = Instant::now();
-            let timings = build_timings(start, prefill_end, first_token, end);
-            return Ok((
-                Generated {
-                    tokens,
-                    stop_token: None,
-                    completion_tokens,
-                    finish_reason: FinishReason::Length,
-                },
-                timings,
-            ));
+            break None;
         }
-        logits = next_logits;
+        next = if let Some(token) = pending.next() {
+            token
+        } else if tokens.len() >= retry_at
+            && let Some(ids) = lookup(input.prompt, &tokens, window.min(max_tokens - tokens.len()))
+        {
+            pending = model
+                .verify_greedy(state, ids)
+                .map_err(greedy_error)?
+                .into_iter();
+            // Avoid paying for another full batch immediately after a poor match.
+            if pending.len() * 4 < ids.len() {
+                retry_at = tokens.len() + ids.len();
+            }
+            pending.next().ok_or(ModelError::InvalidState)?
+        } else {
+            model.advance_greedy(state, &[next]).map_err(greedy_error)?
+        };
+    };
+    // Only callers keeping the state need the terminal token committed.
+    if on_token.is_none() {
+        model.prefill(state, &[next])?;
     }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(GenerateError::Cancelled);
+    }
+    let timings = build_timings(start, prefill_end, first_token, Instant::now());
+    Ok((
+        Generated {
+            completion_tokens: tokens.len() + usize::from(stop_token.is_some()),
+            tokens,
+            stop_token,
+            finish_reason: if stop_token.is_some() {
+                FinishReason::Stop
+            } else {
+                FinishReason::Length
+            },
+        },
+        timings,
+    ))
 }
 
 /// Result of constrained greedy generation, counting forced versus evaluated IDs.
@@ -341,14 +400,8 @@ pub fn generate_constrained_greedy<M: Model>(
     if prompt.is_empty() || max_tokens == 0 || force_limit > 32 {
         return Err(GenerateError::InvalidInput);
     }
-    let mut logits = None;
-    for chunk in prompt.chunks(128) {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(GenerateError::Cancelled);
-        }
-        logits = Some(model.advance(state, chunk)?);
-    }
-    let mut logits = logits.ok_or(GenerateError::InvalidInput)?;
+    let tail = prompt_tail(model, state, prompt, cancel)?;
+    let mut logits = model.advance(state, tail)?;
     let valid_count = model.valid_token_count();
     let mut tokens = Vec::with_capacity(max_tokens);
     let mut forced_tokens = 0_usize;
@@ -528,6 +581,8 @@ pub fn generate_constrained_verified<M: Model>(
 /// Single model-owning worker processing greedy requests sequentially.
 pub struct Worker<M: Model> {
     model: M,
+    previous_prompt: Vec<u32>,
+    first_prediction: Option<u32>,
 }
 
 impl<M: Model> Worker<M>
@@ -535,7 +590,11 @@ where
     M::State: StateCursor,
 {
     pub fn new(model: M) -> Self {
-        Self { model }
+        Self {
+            model,
+            previous_prompt: Vec::new(),
+            first_prediction: None,
+        }
     }
 
     pub fn run(
@@ -545,26 +604,8 @@ where
         stop_ids: &[u32],
         cancel: &AtomicBool,
     ) -> Result<Generated, GenerateError> {
-        let mut session = match decide(&Session::new(), Command::Cold) {
-            Ok(transition) => transition.into_next(),
-            Err(_) => return Err(GenerateError::Model(ModelError::InvalidState)),
-        };
-        let result = (|| {
-            let mut state = self.model.start()?;
-            generate_greedy(
-                &mut self.model,
-                &mut state,
-                prompt,
-                max_tokens,
-                stop_ids,
-                cancel,
-            )
-        })();
-        if let Ok(transition) = decide(&session, Command::Cancel) {
-            session = transition.into_next();
-            let _ = decide(&session, Command::Release);
-        }
-        result
+        self.run_stream(prompt, max_tokens, stop_ids, cancel, &mut |_| true)
+            .map(|(generated, _)| generated)
     }
 
     pub fn run_stream(
@@ -581,15 +622,29 @@ where
         };
         let result = (|| {
             let mut state = self.model.start()?;
-            generate_greedy_timed(
+            let reusable = state.resume_prompt(&self.previous_prompt, prompt);
+            let cached = state.cursor();
+            self.previous_prompt.clear();
+            let input = GreedyInput {
+                prompt,
+                cached,
+                first: self.first_prediction.take(),
+            };
+            let (generated, mut timings) = generate_greedy_timed(
                 &mut self.model,
                 &mut state,
-                prompt,
+                input,
                 max_tokens,
                 stop_ids,
                 cancel,
-                on_token,
-            )
+                Some(on_token),
+            )?;
+            if reusable {
+                self.previous_prompt.extend_from_slice(prompt);
+                self.first_prediction = generated.tokens.first().copied().or(generated.stop_token);
+                timings.cached_prompt_tokens = cached;
+            }
+            Ok((generated, timings))
         })();
         if let Ok(transition) = decide(&session, Command::Cancel) {
             session = transition.into_next();
@@ -598,7 +653,85 @@ where
         result
     }
 
+    pub(crate) fn stream_muse(
+        &mut self,
+        tokenizer: &crate::muse_tokenizer::MuseTokenizer,
+        prompt: &[u32],
+        max_tokens: usize,
+        stop_ids: &[u32],
+        cancel: &AtomicBool,
+        mut emit: impl FnMut(String) -> bool,
+    ) -> Result<(Generated, GenerationTimings), GenerateError> {
+        let mut decoder = tokenizer.decode_stream();
+        let mut decode_error = None;
+        let mut emitted = 0;
+        let mut pending = false;
+        let result =
+            self.run_stream(
+                prompt,
+                max_tokens,
+                stop_ids,
+                cancel,
+                &mut |token| match decoder.step(&[token]) {
+                    Ok(Some(delta)) => {
+                        pending = false;
+                        emitted += delta.len();
+                        emit(delta)
+                    }
+                    Ok(None) => {
+                        pending = true;
+                        true
+                    }
+                    Err(error) => {
+                        decode_error = Some(GenerateError::Decode(error.to_string()));
+                        false
+                    }
+                },
+            );
+        if let Some(error) = decode_error {
+            return Err(error);
+        }
+        let (generated, timings) = result?;
+        if pending {
+            // The stream can withhold valid text before a split UTF-8 character.
+            let text = tokenizer
+                .decode_ids(&generated.tokens)
+                .map_err(|error| GenerateError::Decode(error.to_string()))?;
+            let suffix = text
+                .get(emitted..)
+                .ok_or_else(|| GenerateError::Decode(String::from("non-prefix decode result")))?;
+            let tail = match suffix.strip_suffix(char::REPLACEMENT_CHARACTER) {
+                Some(_) if generated.finish_reason == FinishReason::Stop => {
+                    return Err(GenerateError::Decode(String::from(
+                        "incomplete final UTF-8",
+                    )));
+                }
+                Some(valid) => valid,
+                None => suffix,
+            };
+            if !tail.is_empty() && !emit(String::from(tail)) {
+                return Err(GenerateError::Cancelled);
+            }
+        }
+        Ok((generated, timings))
+    }
+
     pub fn model(&mut self) -> &mut M {
+        self.previous_prompt.clear();
+        self.first_prediction = None;
         &mut self.model
     }
+}
+
+#[test]
+fn lookup_requires_a_matching_suffix_and_room_for_verification() {
+    let source: Vec<u32> = (0..48).collect();
+    assert!(lookup(&source, &source[..5], 32).is_none());
+    assert!(lookup(&source, &source[2..8], 7).is_none());
+    assert!(lookup(&source, &source[36..42], 32).is_none());
+    assert!(lookup(&source, &[8, 9, 10, 11, 12, 99], 32).is_none());
+    assert_eq!(lookup(&source, &source[2..8], 32), Some(&source[7..39]));
+    assert_eq!(lookup(&source, &source[8..14], 8), Some(&source[13..21]));
+    let repeated: Vec<_> = source.iter().chain(&source[..6]).copied().collect();
+    assert_eq!(lookup(&[], &repeated, 16), Some(&repeated[5..21]));
 }

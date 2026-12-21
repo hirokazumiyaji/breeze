@@ -25,6 +25,7 @@ Options:
   -p, --prompt TEXT    One-shot user prompt (otherwise read lines interactively)
       --max-tokens N   Maximum generated tokens (default: 256)
       --context N      Maximum context positions (default: 8192)
+      --prefix-cache   Reuse the previous prompt in memory (Muse Metal, local use)
       --kv bf16        KV precision (q8 is unavailable in this build)
       --profile NAME   Explicit EcoStream or BalancedFast admission profile
       --cap SIZE       Explicit admission cap (alias --max-mem)
@@ -34,7 +35,7 @@ Options:
       --allow-lossy    Allow a lossy converted artifact
   -h, --help           Show this help and exit
 
-Unavailable in this build: --idle-evict, --mtp-depth, --prefix-cache, --offload-ple
+Unavailable in this build: --idle-evict, --mtp-depth, --offload-ple
 ";
 
 /// Argument parsing outcomes.
@@ -51,6 +52,7 @@ pub struct RunArguments {
     pub max_tokens: usize,
     pub context: usize,
     pub allow_lossy: bool,
+    pub prefix_cache: bool,
     pub budget: Options,
 }
 
@@ -71,6 +73,7 @@ pub fn parse_run_arguments(arguments: &[String]) -> RunParse {
     let mut max_tokens = 256_usize;
     let mut context = 8192_usize;
     let mut allow_lossy = false;
+    let mut prefix_cache = false;
     let mut max_tokens_set = false;
     let mut context_set = false;
     let mut kv_set = false;
@@ -150,7 +153,13 @@ pub fn parse_run_arguments(arguments: &[String]) -> RunParse {
                     }
                 }
             }
-            "--mtp-depth" | "--prefix-cache" | "--offload-ple" | "--idle-evict" => {
+            "--prefix-cache" => {
+                if prefix_cache {
+                    return RunParse::Error(String::from("duplicate option: prefix-cache"));
+                }
+                prefix_cache = true;
+            }
+            "--mtp-depth" | "--offload-ple" | "--idle-evict" => {
                 return RunParse::Error(format!("{argument} is unavailable in this build"));
             }
             option if option.starts_with('-') => {
@@ -183,6 +192,7 @@ pub fn parse_run_arguments(arguments: &[String]) -> RunParse {
         max_tokens,
         context,
         allow_lossy,
+        prefix_cache,
         budget,
     })
 }
@@ -285,20 +295,11 @@ fn encode_muse_prompt(
     Ok(tokens.iter().map(|token| token.value()).collect())
 }
 
-fn decode_muse(tokenizer: &MuseTokenizer, tokens: &[u32]) -> Result<String, RunError> {
-    let ids: Vec<TokenId> = tokens.iter().map(|token| TokenId::new(*token)).collect();
-    tokenizer
-        .decode(&ids)
-        .map_err(|error| RunError::Decode(error.to_string()))
+pub(crate) fn muse_metal_enabled() -> bool {
+    cfg!(target_os = "macos") && std::env::var("BREEZE_MUSE_BACKEND").as_deref() != Ok("cpu")
 }
 
-#[cfg(target_os = "macos")]
-fn muse_metal_enabled() -> bool {
-    match std::env::var("BREEZE_MUSE_BACKEND") {
-        Ok(value) => value != "cpu",
-        Err(_) => cfg!(target_os = "macos"),
-    }
-}
+pub(crate) const PREFIX_CACHE_ERROR: &str = "--prefix-cache requires Muse on Metal";
 
 fn run_muse_model<M>(
     model: M,
@@ -317,17 +318,41 @@ where
         .iter()
         .map(|token| token.value())
         .collect();
-    if let Some(prompt) = &arguments.prompt {
-        let messages = [Message::user(prompt.as_str())];
-        let prompt_ids = encode_muse_prompt(tokenizer, &messages)?;
-        let generated = worker.run(&prompt_ids, arguments.max_tokens, &stops, &cancel)?;
-        let text = decode_muse(tokenizer, &generated.tokens)?;
-        if !text.is_empty() {
-            writeln!(stdout, "{text}").map_err(|error| RunError::Io(error.to_string()))?;
+    let mut respond = |messages: &[Message]| -> Result<String, RunError> {
+        let prompt = encode_muse_prompt(tokenizer, messages)?;
+        let mut response = String::new();
+        let mut write_error = None;
+        let result = worker.stream_muse(
+            tokenizer,
+            &prompt,
+            arguments.max_tokens,
+            &stops,
+            &cancel,
+            |delta| {
+                if let Err(error) = stdout
+                    .write_all(delta.as_bytes())
+                    .and_then(|_| stdout.flush())
+                {
+                    write_error = Some(error);
+                    return false;
+                }
+                response.push_str(&delta);
+                true
+            },
+        );
+        if let Some(error) = write_error {
+            return Err(RunError::Io(error.to_string()));
         }
-        stdout
-            .flush()
-            .map_err(|error| RunError::Io(error.to_string()))?;
+        result?;
+        if !response.is_empty() || arguments.prompt.is_none() {
+            writeln!(stdout)
+                .and_then(|_| stdout.flush())
+                .map_err(|error| RunError::Io(error.to_string()))?;
+        }
+        Ok(response)
+    };
+    if let Some(prompt) = &arguments.prompt {
+        respond(&[Message::user(prompt.as_str())])?;
         return Ok(());
     }
     let mut messages: Vec<Message> = Vec::new();
@@ -345,13 +370,7 @@ where
             return Err(RunError::InvalidInput("user input must not be empty"));
         }
         messages.push(Message::user(user_text));
-        let prompt_ids = encode_muse_prompt(tokenizer, &messages)?;
-        let generated = worker.run(&prompt_ids, arguments.max_tokens, &stops, &cancel)?;
-        let response = decode_muse(tokenizer, &generated.tokens)?;
-        writeln!(stdout, "{response}").map_err(|error| RunError::Io(error.to_string()))?;
-        stdout
-            .flush()
-            .map_err(|error| RunError::Io(error.to_string()))?;
+        let response = respond(&messages)?;
         messages.push(Message::assistant(response));
     }
     Ok(())
@@ -363,10 +382,15 @@ fn execute_muse(
     stdout: &mut dyn Write,
 ) -> Result<(), RunError> {
     #[cfg(target_os = "macos")]
-    let strict_metal = std::env::var("BREEZE_MUSE_BACKEND").ok().as_deref() == Some("metal");
+    let strict_metal = arguments.prefix_cache
+        || std::env::var("BREEZE_MUSE_BACKEND").ok().as_deref() == Some("metal");
     #[cfg(target_os = "macos")]
     if muse_metal_enabled() {
-        match crate::muse_gpu::load_muse_gpu(&arguments.model, arguments.context) {
+        match crate::muse_gpu::load_muse_gpu_with_cache(
+            &arguments.model,
+            arguments.context,
+            arguments.prefix_cache,
+        ) {
             Ok(loaded) => {
                 return run_muse_model(loaded.model, &loaded.tokenizer, arguments, stdin, stdout);
             }
@@ -384,7 +408,11 @@ fn execute(
     stdin: &mut dyn BufRead,
     stdout: &mut dyn Write,
 ) -> Result<(), RunError> {
-    if is_muse_model(&arguments.model)? {
+    let muse = is_muse_model(&arguments.model)?;
+    if arguments.prefix_cache && !(muse && muse_metal_enabled()) {
+        return Err(RunError::InvalidInput(PREFIX_CACHE_ERROR));
+    }
+    if muse {
         return execute_muse(arguments, stdin, stdout);
     }
     let loaded = match hardware {

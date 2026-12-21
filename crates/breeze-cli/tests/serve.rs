@@ -128,6 +128,7 @@ impl ChatBackend for MockBackend {
                 String::from("stop")
             },
             diagnostics: Some(CompletionDiagnostics {
+                cached_prompt_tokens: 0,
                 prompt_ids: vec![1, 2],
                 output_ids: vec![3, 4],
                 prefill_ns: 10,
