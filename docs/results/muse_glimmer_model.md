@@ -1034,6 +1034,20 @@ pair: 10.9592 → 14.7187, 9.0737 → 14.2227, 7.8062 → 12.0576 and
 These figures measure startup only; decode and prefill kernels are
 unaffected.
 
+**Rejected extra loader concurrency.** Two further startup variants were
+measured in the same-process load harness and were not retained. First,
+loading `token_embd`, `output` and the final norm on three additional threads
+while the eight layer workers read the GGUF was slower in all four pairs:
+11.0508 → 11.6306, 10.1367 → 12.1610, 9.6848 → 11.1723 and
+3.9482 → 6.8414 seconds. The median within-pair speedup was 0.850× and the
+geometric mean 0.793×. Second, uploading the large output projection on a
+ninth thread alongside the eight layer-upload workers was mixed: it was
+faster in two pairs and slower in two (7.3638 → 6.9365, 6.9616 → 5.8645,
+6.1363 → 7.7714 and 4.8911 → 5.3796 seconds), with a median paired speedup
+of 0.985×. Adding threads beyond the eight-worker loader increased
+contention and did not give a reproducible startup gain, so the sequential
+endpoint path was kept.
+
 ## Historical measurements and limits
 
 - This is the portable text-only model core plus tokenizer, loader and
