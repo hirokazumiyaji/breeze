@@ -517,11 +517,33 @@ fn layer_weights(
 
 pub fn load_muse_parts(directory: &Path) -> Result<LoadedMuseParts, BackendError> {
     let config = load_config(directory)?;
-    let weights = if crate::muse_gguf::is_gguf_model(directory)? {
-        crate::muse_gguf::load_weights(directory, &config)?
-    } else if crate::muse_int4::is_int4_model(directory)? {
-        crate::muse_int4::load_weights(directory, &config)?
-    } else {
+    let tokenizer_path = directory.join("tokenizer.json");
+    std::thread::scope(|scope| {
+        let tokenizer = scope.spawn(|| MuseTokenizer::from_file(&tokenizer_path));
+        let weights = load_weights_for_directory(directory, &config);
+        let tokenizer = tokenizer
+            .join()
+            .map_err(|_| BackendError::Io(String::from("tokenizer loader panicked")))?
+            .map_err(|error: MuseTokenizerError| BackendError::Io(error.to_string()))?;
+        Ok(LoadedMuseParts {
+            config,
+            weights: weights?,
+            tokenizer,
+        })
+    })
+}
+
+fn load_weights_for_directory(
+    directory: &Path,
+    config: &MuseGlimmerConfig,
+) -> Result<MuseWeights, BackendError> {
+    if crate::muse_gguf::is_gguf_model(directory)? {
+        return crate::muse_gguf::load_weights(directory, config);
+    }
+    if crate::muse_int4::is_int4_model(directory)? {
+        return crate::muse_int4::load_weights(directory, config);
+    }
+    {
         let shards = open_shards(directory)?;
         let vocab = config.vocab_size();
         let hidden = config.hidden_size();
@@ -539,7 +561,7 @@ pub fn load_muse_parts(directory: &Path) -> Result<LoadedMuseParts, BackendError
                 kv_dim,
             )?);
         }
-        MuseWeights {
+        Ok(MuseWeights {
             embed_tokens: MuseMatrix::dense(read_tensor(
                 &shards,
                 "model.language_model.embed_tokens.weight",
@@ -552,15 +574,8 @@ pub fn load_muse_parts(directory: &Path) -> Result<LoadedMuseParts, BackendError
             )?),
             final_norm: read_tensor(&shards, "model.language_model.norm.weight", hidden)?,
             layers,
-        }
-    };
-    let tokenizer = MuseTokenizer::from_file(&directory.join("tokenizer.json"))
-        .map_err(|error: MuseTokenizerError| BackendError::Io(error.to_string()))?;
-    Ok(LoadedMuseParts {
-        config,
-        weights,
-        tokenizer,
-    })
+        })
+    }
 }
 
 pub fn load_muse(directory: &Path) -> Result<LoadedMuse, BackendError> {

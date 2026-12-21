@@ -53,7 +53,8 @@
   each row of its row pair. The prefill shader reads the same tiles. It fuses
   Q/K/V/gate and MLP gate/up across binding-sized chunks. Projections with
   other formats use affine4. Embeddings retain the source representation.
-- GGUF reads and Metal uploads each use up to eight workers. Layers retain
+- GGUF reads and Metal uploads each use up to eight workers, and tokenizer
+  parsing runs concurrently with weight loading. Layers retain
   their original order. Each GPU submission processes up to 128 tokens.
   Below four tokens, each 32-thread Q4_K workgroup computes eight rows.
   Four lanes share each input slice and accumulate separate pairs of rows.
@@ -1033,6 +1034,31 @@ pair: 10.9592 → 14.7187, 9.0737 → 14.2227, 7.8062 → 12.0576 and
 9.7083 → 13.1301 seconds. Twelve workers were therefore not retained.
 These figures measure startup only; decode and prefill kernels are
 unaffected.
+
+**Tokenizer parsing overlap.** Loading the 27 MiB `tokenizer.json` takes
+about half a second: four standalone release loads took 543.06, 507.41,
+505.84 and 494.70 ms. That work previously ran after the weights had been
+read and uploaded. `load_muse_parts` now parses the tokenizer on one scoped
+thread while the eight layer workers read the GGUF and the GPU upload path
+prepares weights. The tokenizer is joined before the parts are returned, so
+error handling and the returned values are unchanged.
+
+Six paired release loads through `load_muse_gpu`, alternating sequential
+and overlapped tokenizer loading in the same process, gave:
+
+| Pair | Sequential (s) | Overlapped (s) | Sequential / overlapped |
+| ---: | ---: | ---: | ---: |
+| 1 | 5.1508 | 3.2958 | 1.563× |
+| 2 | 3.9281 | 3.1567 | 1.244× |
+| 3 | 4.4427 | 4.2603 | 1.043× |
+| 4 | 4.6540 | 4.1249 | 1.128× |
+| 5 | 4.5911 | 4.1888 | 1.096× |
+| 6 | 4.2979 | 3.8924 | 1.104× |
+
+All six pairs were faster. The median within-pair speedup was 1.116× and
+the geometric mean 1.185×. The median wall time fell by about 0.51 seconds
+(4.517 to 4.009 s in this run). This is startup-only work; decode and
+prefill kernels are unchanged.
 
 **Rejected extra loader concurrency.** Two further startup variants were
 measured in the same-process load harness and were not retained. First,
