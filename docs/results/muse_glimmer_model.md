@@ -966,6 +966,26 @@ with a median paired speedup of 0.894× (about 10.6% slower). The extra shared
 memory and larger workgroup evidently reduced occupancy more than the halved
 weight-staging frequency helped, so the 128-token variant was not retained.
 
+**Rejected low-register 256-thread workgroup.** A different way to use the
+same 16 KiB was a 64-token workgroup with 256 threads, each owning one 4 × 4
+block (16 f32 accumulators instead of 32). All 256 threads also participated
+in staging two shared tiles each. It was slower in all six paired FP32
+trials: previous rates were 40.540, 36.435, 38.867, 44.283, 40.163 and
+39.421 tok/s versus 30.590, 25.722, 32.037, 27.756, 29.417 and 29.532 tok/s.
+The median paired speedup was 0.741× (about 26% slower; geometric mean
+0.730×). The smaller accumulator block doubled the shared-memory operand
+traffic per multiply-add, which outweighed the additional warps.
+
+**Rejected decode ALU rewrite.** A decode-only variant hoisted the invariant
+group and code index from the K loop, folded the high-nibble 1/16 scale into
+the block factors, and replaced the matrix-shaped pair product with explicit
+`dot` calls. It passed the native CPU comparison and produced identical
+greedy IDs, but was slower in three of six paired trials, nearly tied in one,
+and faster in two. Rates were 7.828 → 7.357, 7.587 → 7.060, 8.216 → 7.865,
+7.385 → 7.783, 7.338 → 7.345 and 7.699 → 7.746 tok/s. The median paired
+speedup was 0.979× (about 2.1% slower; geometric mean 0.981×). The original
+matrix-shaped expression and factors were retained.
+
 ## Historical measurements and limits
 
 - This is the portable text-only model core plus tokenizer, loader and
