@@ -1048,6 +1048,17 @@ of 0.985×. Adding threads beyond the eight-worker loader increased
 contention and did not give a reproducible startup gain, so the sequential
 endpoint path was kept.
 
+**Rejected factor reuse across K slices.** Adjacent even/odd K slices in a
+256-value block share the same header and quantization group. A prefill
+variant cached the decoded factors from the even slice and reused them for
+the odd slice, halving factor decodes and header loads in staging. It
+returned identical greedy tokens but was slower in four of six paired FP32
+trials. Rates were 40.312 → 39.019, 39.694 → 40.027, 39.981 → 39.740,
+41.811 → 40.006, 41.068 → 44.237 and 49.015 → 41.814 tok/s. The median
+paired speedup was 0.981× (about 1.9% slower; geometric mean 0.974×).
+Keeping four extra factor values live across the compute loop evidently cost
+more than the saved decoding work, so the original loop was retained.
+
 ## Historical measurements and limits
 
 - This is the portable text-only model core plus tokenizer, loader and
