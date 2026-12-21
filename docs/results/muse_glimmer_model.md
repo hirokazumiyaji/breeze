@@ -61,10 +61,12 @@
   Larger batches share decoded weights across 64 output rows. A full
   64-token tile uses 128 threads, each accumulating the same 4 × 8 output
   block in two 4 × 4 f32 matrices; each weight row is unpacked once for 64
-  tokens instead of once per 32 tokens. Smaller tiles use 8, 16 or 32 tokens
-  per workgroup. After the full 64-token tiles, a remainder of 1–8 tokens
-  uses an 8-token tile, 9–16 uses a 16-token tile, 17–31 uses one more full
-  tile and 32–63 uses one or two full tiles plus an optional short tail.
+  tokens instead of once per 32 tokens. The two halves of the workgroup
+  unpack the low and high nibble tiles in parallel. Smaller tiles use 8, 16
+  or 32 tokens per workgroup. After the full 64-token tiles, a remainder of
+  1–8 tokens uses an 8-token tile, 9–16 uses a 16-token tile, 17–31 uses one
+  more full tile and 32–63 uses one or two full tiles plus an optional short
+  tail.
   The high nibbles stay in their original bit positions, with their scale
   divided by 16.
 - The experimental [FP16 prefill setting](#half-precision-prefill-tiles)
@@ -922,6 +924,47 @@ seven tests in both default FP32 and `BREEZE_MUSE_F16_PREFILL=1` modes.
 The release binary also produced the same 137-byte output as the round-one
 binary for the 32-token `reverse a string` prompt (SHA-256
 `8898e82f06b701bfd342a64679234fb30c98d0eba26245328865a34bd94e69e6`).
+
+### Parallel weight unpacking in 64-token tiles
+
+The first 64-token workgroup left half of its 128 threads idle while staging
+weight rows: each of the first 64 threads unpacked both the low and high
+nibble tiles for one row. Now the lower half of the workgroup writes the four
+low-nibble tiles for rows 0–63 while the upper half writes the four
+high-nibble tiles for the same rows. Both halves load the same header and
+packed codes, which the cache broadcasts, and every thread performs half as
+many nibble conversions per K step. Activation staging already used both
+halves. The shared-memory layout, arithmetic, barriers and batch dispatch are
+unchanged.
+
+**Paired FP32 measurements.** The same resident-model harness alternated the
+previous and new unpacking inside the 64-token workgroup for six pairs of
+256-token prompts. Background load remained high and variable. The new
+unpacking was faster in four pairs, essentially tied in one and slower in one.
+
+| Pair | Previous unpack (tok/s) | Parallel unpack (tok/s) | New / previous |
+| ---: | ---: | ---: | ---: |
+| 1 | 39.956 | 38.888 | 0.973× |
+| 2 | 38.975 | 38.945 | 0.999× |
+| 3 | 39.503 | 41.471 | 1.050× |
+| 4 | 35.783 | 40.993 | 1.146× |
+| 5 | 37.627 | 39.145 | 1.040× |
+| 6 | 38.220 | 39.001 | 1.020× |
+
+The median within-pair speedup was 1.030× and the geometric mean 1.037×.
+Medians of the absolute rates moved from 38.598 to 39.073 tok/s (+1.2%).
+This is a small improvement, and the single slower pair is within the
+observed run-to-run variation. With `BREEZE_MUSE_F16_PREFILL=1`, three of
+four pairs were faster (paired ratios 1.049×, 1.031× and 1.027×) and one was
+slower (0.917×); the median paired ratio was 1.029×, but no absolute FP16
+gain is claimed. All paired runs returned the same greedy token.
+
+**Rejected 128-token workgroup.** A further variant used 256 threads and a
+64-row by 128-token tile with the same 4 × 8 per-thread block. It required
+24 KiB of shared memory in FP32 and was slower in five of six paired trials,
+with a median paired speedup of 0.894× (about 10.6% slower). The extra shared
+memory and larger workgroup evidently reduced occupancy more than the halved
+weight-staging frequency helped, so the 128-token variant was not retained.
 
 ## Historical measurements and limits
 
