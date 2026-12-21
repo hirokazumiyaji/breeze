@@ -21,12 +21,14 @@ pub struct LoadedMuse {
     pub tokenizer: MuseTokenizer,
 }
 
+const LOAD_WORKERS: usize = 8;
+
 pub(crate) fn map_layers<T: Send, U: Send>(
     mut layers: impl ExactSizeIterator<Item = T>,
     load: impl Fn(T) -> Result<U, BackendError> + Sync,
 ) -> Result<Vec<U>, BackendError> {
     let mut loaded = Vec::with_capacity(layers.len());
-    let per_worker = layers.len().div_ceil(4);
+    let per_worker = layers.len().div_ceil(LOAD_WORKERS);
     std::thread::scope(|scope| {
         let mut workers = Vec::new();
         while layers.len() > 0 {

@@ -53,7 +53,7 @@
   each row of its row pair. The prefill shader reads the same tiles. It fuses
   Q/K/V/gate and MLP gate/up across binding-sized chunks. Projections with
   other formats use affine4. Embeddings retain the source representation.
-- GGUF reads and Metal uploads each use up to four workers. Layers retain
+- GGUF reads and Metal uploads each use up to eight workers. Layers retain
   their original order. Each GPU submission processes up to 128 tokens.
   Below four tokens, each 32-thread Q4_K workgroup computes eight rows.
   Four lanes share each input slice and accumulate separate pairs of rows.
@@ -1005,6 +1005,34 @@ prompts the variant was slower in four of six paired FP32 trials. Rates were
 33.772 → 32.529 and 31.552 → 31.725 tok/s. The median paired speedup was
 0.989× (about 1.1% slower; geometric mean 0.987×). The two 32-token
 workgroups were retained for these tails.
+
+### Eight-worker model loading
+
+Model loading previously split the 52 layers across four host workers for
+both GGUF reads and GPU-resident weight upload. The loader now uses eight
+workers, which better matches this Mac's 12 performance cores and the
+page-cache read path. Layer order, tensor layout and the uploaded bytes are
+unchanged.
+
+A release test loaded the full 30B model through `load_muse_gpu` in the same
+process, alternating four and eight workers for four pairs. The values are
+wall-clock seconds for model loading and pipeline warmup. Background load
+was high and variable, so each pair is listed separately.
+
+| Pair | Four workers (s) | Eight workers (s) | Four / eight |
+| ---: | ---: | ---: | ---: |
+| 1 | 7.0260 | 5.2718 | 1.333× |
+| 2 | 7.3712 | 5.6061 | 1.315× |
+| 3 | 8.8980 | 7.4738 | 1.191× |
+| 4 | 8.4425 | 9.6297 | 0.877× |
+
+Eight workers were faster in three of four pairs. The median within-pair
+speedup was 1.253× and the geometric mean 1.163×. A separate four-pair
+comparison of eight versus twelve workers was slower with twelve in every
+pair: 10.9592 → 14.7187, 9.0737 → 14.2227, 7.8062 → 12.0576 and
+9.7083 → 13.1301 seconds. Twelve workers were therefore not retained.
+These figures measure startup only; decode and prefill kernels are
+unaffected.
 
 ## Historical measurements and limits
 
