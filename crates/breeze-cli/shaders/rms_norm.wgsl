@@ -11,49 +11,45 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> output: array<f32>;
 @group(0) @binding(4) var<uniform> params: Params;
 
+struct Batch {
+    position: u32,
+    count: u32,
+}
+@group(0) @binding(5) var<uniform> batch: Batch;
+
 var<workgroup> partials: array<f32, 256>;
 
 @compute @workgroup_size(256)
-fn rms_norm(@builtin(local_invocation_id) local: vec3<u32>) {
-    let tid = local.x;
+fn rms_norm(
+    @builtin(num_workgroups) grid: vec3<u32>,
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+    @builtin(subgroup_id) group: u32,
+    @builtin(num_subgroups) groups: u32,
+    @builtin(subgroup_invocation_id) lane: u32,
+) {
+    let base = (batch.count - grid.y + wg.y) * params.n;
     var sum = 0.0;
-    var index = tid;
-    loop {
-        if (index >= params.n) {
-            break;
-        }
-        let value = input[index];
-        sum = sum + value * value;
-        index = index + 256u;
+    for (var i = tid; i < params.n; i += 256u) {
+        let value = input[base + i];
+        sum += value * value;
     }
-    partials[tid] = sum;
+    let partial = subgroupAdd(sum);
+    if (lane == 0u) {
+        partials[group] = partial;
+    }
     workgroupBarrier();
-    var stride = 128u;
-    loop {
-        if (tid < stride) {
-            partials[tid] = partials[tid] + partials[tid + stride];
-        }
-        workgroupBarrier();
-        if (stride == 1u) {
-            break;
-        }
-        stride = stride / 2u;
+    var total = 0.0;
+    for (var i = 0u; i < groups; i++) {
+        total += partials[i];
     }
-    let inv = 1.0 / sqrt(partials[0] / f32(params.n) + params.eps);
-    index = tid;
-    loop {
-        if (index >= params.n) {
-            break;
-        }
-        var scale = weight[index];
-        if (params.centered != 0u) {
-            scale = 1.0 + scale;
-        }
-        var value = input[index] * inv * scale;
+    let inv = 1.0 / sqrt(total / f32(params.n) + params.eps);
+    for (var i = tid; i < params.n; i += 256u) {
+        let scale = weight[i] + f32(params.centered);
+        var value = input[base + i] * inv * scale;
         if (params.residual != 0u) {
-            value = value + residual_in[index];
+            value += residual_in[base + i];
         }
-        output[index] = value;
-        index = index + 256u;
+        output[wg.y * params.n + i] = value;
     }
 }

@@ -72,9 +72,18 @@ impl MuseTokenizer {
     /// Decode token IDs to UTF-8 text using the model's byte-level decoder.
     pub fn decode(&self, tokens: &[TokenId]) -> Result<String, MuseTokenizerError> {
         let ids: Vec<u32> = tokens.iter().map(|token| token.value()).collect();
+        self.decode_ids(&ids)
+    }
+
+    pub(crate) fn decode_ids(&self, ids: &[u32]) -> Result<String, MuseTokenizerError> {
         self.inner
-            .decode(&ids, &DecodeOptions::default())
+            .decode(ids, &DecodeOptions::default())
             .map_err(|error| MuseTokenizerError::Decode(error.to_string()))
+    }
+
+    pub(crate) fn decode_stream(&self) -> tokenizers::DecodeStream {
+        self.inner
+            .decode_stream(Vec::new(), DecodeOptions::default())
     }
 
     /// Encode a text-only chat using the Muse Glimmer chat markers.
@@ -249,4 +258,24 @@ pub fn map_error(error: MuseTokenizerError) -> TokenizerError {
         MuseTokenizerError::Decode(_) => TokenizerError::InvalidUtf8,
         _ => TokenizerError::UnsupportedMode,
     }
+}
+
+#[test]
+fn muse_stream_waits_for_a_complete_multibyte_character() {
+    let inner = tokenizers::from_str(r#"{
+        "version":"1.0",
+        "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        "model":{"type":"BPE","vocab":{"a":0,"ã":1,"ģ":2,"Ĥ":3},"merges":[]}
+    }"#).unwrap();
+    let tokenizer = MuseTokenizer { inner };
+    let mut decoder = tokenizer.decode_stream();
+    let mut output = String::new();
+    for id in [0, 1, 2, 3, 0] {
+        if let Some(delta) = decoder.step(&[id]).unwrap() {
+            assert!(!delta.contains(char::REPLACEMENT_CHARACTER));
+            output.push_str(&delta);
+        }
+    }
+    assert_eq!(output, "aあa");
 }

@@ -1018,6 +1018,21 @@ fn cli_rejects_empty_input_and_discards_incomplete_utf8_on_length() {
 }
 
 #[test]
+fn greedy_checks_nonfinite_values_and_keeps_the_first_transformed_tie() {
+    let logits = Logits::new(vec![-5.0, 5.0, 6.0, 4.0, f32::NAN]);
+    let cap = |v: f32| v.min(5.0);
+    assert_eq!(logits.greedy_monotonic(4, cap), Ok(1));
+    assert_eq!(logits.greedy_monotonic(5, cap), Err(ModelError::NonFinite));
+    assert_eq!(greedy_token(&logits), Err(GenerateError::NonFinite));
+    assert_eq!(greedy_token_masked(&logits, 4), Ok(2));
+    assert_eq!(greedy_token(&Logits::new(vec![0.0, -0.0])), Ok(0));
+    assert_eq!(
+        greedy_token(&Logits::new(vec![1.0, f32::NEG_INFINITY])),
+        Err(GenerateError::NonFinite)
+    );
+}
+
+#[test]
 fn greedy_mask_interactive_history_invalid_state_and_mid_cancel() {
     let logits = Logits::new(vec![1.0, 2.0, 100.0]);
     assert_eq!(greedy_token_masked(&logits, 2), Ok(1));
@@ -1111,8 +1126,15 @@ fn greedy_mask_interactive_history_invalid_state_and_mid_cancel() {
     let mut worker = Worker::new(CancelAfter {
         inner: second.model,
         cancel: &cancel,
-        remaining: 2,
+        remaining: 1,
     });
+    let one = worker.run(&prompt, 1, &[], &cancel).unwrap();
+    assert_eq!(worker.model().remaining, 0);
+    worker.model().remaining = 1;
+    let stopped = worker.run(&prompt, 8, &one.tokens, &cancel).unwrap();
+    assert_eq!(stopped.stop_token, Some(one.tokens[0]));
+    assert_eq!(worker.model().remaining, 0);
+    worker.model().remaining = 2;
     let result = worker.run(&prompt, 8, &[], &cancel);
     match result {
         Err(error) => assert_eq!(error, GenerateError::Cancelled),

@@ -53,6 +53,11 @@ jobs:
         run: cargo test --workspace --locked
       - name: Test all features
         run: cargo test --workspace --all-features --locked
+      - name: Test Q4_K prefill with half-precision tiles
+        if: runner.os == 'macOS'
+        env:
+          BREEZE_MUSE_F16_PREFILL: '1'
+        run: cargo test --locked -p breeze-cli --test muse_metal native_q4k_matches_cpu_for_batched_prompt_and_decode
       - name: Bare-metal check
         run: cargo check --locked --lib --no-default-features --target thumbv7em-none-eabi -p breeze-core -p breeze-models
       - name: Rust policy
@@ -102,6 +107,7 @@ jobs:
         run: |
           python3 -m unittest discover -s tools/bench -p test_memory.py
           python3 -m unittest discover -s tools/bench -p test_measure.py
+          python3 -m unittest discover -s tools/bench -p test_muse_roofline.py
       - name: Run qualification tests
         run: python3 -m unittest discover -s tools/bench -p test_qualify.py
       - name: Run quality scoring tests

@@ -189,6 +189,13 @@ impl MuseGgufMatrix {
         self.columns
     }
 
+    pub fn q4k_bytes(&self) -> Option<&[u8]> {
+        match &self.data {
+            MuseGgufData::Q4K(bytes) => Some(bytes),
+            MuseGgufData::F32(_) => None,
+        }
+    }
+
     fn q4k_scale_min(scales: &[u8], j: usize) -> (u8, u8) {
         if j < 4 {
             (scales[j] & 63, scales[j + 4] & 63)
@@ -328,7 +335,7 @@ impl MuseMatrix {
         }
     }
 
-    fn rows(&self, columns: usize) -> Result<usize, ModelError> {
+    pub fn rows(&self, columns: usize) -> Result<usize, ModelError> {
         match self {
             Self::Dense(values) => {
                 if columns == 0 || values.len() % columns != 0 {

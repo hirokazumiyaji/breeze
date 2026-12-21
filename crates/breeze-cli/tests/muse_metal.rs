@@ -92,3 +92,289 @@ fn affine4_cache_round_trips_tiny_muse_weights() {
     }
     let _ = std::fs::remove_dir_all(directory);
 }
+
+#[test]
+fn batched_muse_preserves_causal_history_and_decode() {
+    use breeze_cli::muse_gpu::load_muse_gpu;
+    use breeze_models::{Model, ModelError};
+
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
+    let mut model = load_muse_gpu(&fixture, 137).unwrap().model;
+    let prompt: Vec<_> = (0..136).map(|i| (i * 7 + i / 5) % 14).collect();
+    let mut serial = model.start().unwrap();
+    let mut expected = Vec::new();
+    for &token in &prompt {
+        expected.push(model.advance(&mut serial, &[token]).unwrap());
+    }
+    let mut batched = model.start().unwrap();
+    for end in [3, 132, 135, 136] {
+        let start = batched.position();
+        let got = model.advance(&mut batched, &prompt[start..end]).unwrap();
+        assert_eq!(batched.position(), end);
+        for (a, b) in got.values().iter().zip(expected[end - 1].values()) {
+            assert!((a - b).abs() < 1e-5, "position {end}: {a} vs {b}");
+        }
+    }
+    assert!(matches!(
+        model.advance(&mut batched, &[0, 1]),
+        Err(ModelError::ContextOverflow)
+    ));
+    assert!(matches!(
+        model.advance(&mut batched, &[14]),
+        Err(ModelError::InvalidInput)
+    ));
+    assert_eq!(batched.position(), 136);
+}
+
+#[test]
+fn split_attention_matches_prefill_at_context_limit() {
+    use breeze_cli::muse_gpu::load_muse_gpu;
+    use breeze_models::Model;
+
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
+    let mut model = load_muse_gpu(&fixture, 4096).unwrap().model;
+    let ids: Vec<_> = (0..4096).map(|i| (i * 3 + i / 11) % 14).collect();
+    let mut batched = model.start().unwrap();
+    let expected = model.advance(&mut batched, &ids).unwrap();
+
+    let mut decoded = model.start().unwrap();
+    model.advance(&mut decoded, &ids[..4095]).unwrap();
+    let actual = model.advance(&mut decoded, &ids[4095..]).unwrap();
+    assert_eq!(decoded.position(), batched.position());
+    for (a, b) in actual.values().iter().zip(expected.values()) {
+        assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+    }
+}
+
+#[test]
+fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
+    use breeze_cli::muse_gpu::MuseGpuModel;
+    use breeze_models::Model;
+    use breeze_models::muse_glimmer::config::{MuseGlimmerConfig, RawMuseGlimmerConfig};
+    use breeze_models::muse_glimmer::forward::MuseModel;
+    use breeze_models::muse_glimmer::weights::{MuseGgufMatrix, MuseLayerWeights, MuseWeights};
+
+    fn config() -> MuseGlimmerConfig {
+        MuseGlimmerConfig::new(RawMuseGlimmerConfig {
+            architectures: vec!["MuseGlimmerForCausalLM".into()],
+            outer_model_type: "muse_glimmer".into(),
+            text_model_type: "muse_glimmer_text".into(),
+            dtype: "bfloat16".into(),
+            tie_word_embeddings: false,
+            vocab_size: 17,
+            hidden_size: 256,
+            intermediate_size: 512,
+            num_hidden_layers: 2,
+            num_attention_heads: 8,
+            num_key_value_heads: 2,
+            head_dim: 128,
+            hidden_activation: "silu".into(),
+            max_position_embeddings: 320,
+            rms_norm_eps: 1e-5,
+            post_norm_eps: 1e-8,
+            sliding_window: 3,
+            attention_bias: false,
+            layer_types: vec!["sliding_attention".into(), "full_attention".into()],
+            layer_rope_theta: vec![10000.0, 0.0],
+            rope_theta: 10000.0,
+            final_logit_softcapping: 20.0,
+            qk_scale_factor: 3.87,
+            output_multiplier: 0.19611613513818404,
+        })
+        .unwrap()
+    }
+
+    fn weights() -> MuseWeights {
+        let mut seed = 17_u32;
+        let mut matrix = |rows, columns| {
+            let mut packed = vec![0; rows * columns / 256 * 144];
+            for block in packed.as_chunks_mut::<144>().0 {
+                // Powers of two can hide rounding in the prefill tiles.
+                block[..4].copy_from_slice(&[157, 8, 11, 20]);
+                for b in &mut block[4..] {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *b = (seed >> 24) as u8;
+                }
+            }
+            MuseMatrix::Gguf(MuseGgufMatrix::from_q4k(rows, columns, packed).unwrap())
+        };
+        MuseWeights {
+            embed_tokens: matrix(17, 256),
+            lm_head: matrix(17, 256),
+            final_norm: vec![1.0; 256],
+            layers: (0..2)
+                .map(|_| MuseLayerWeights {
+                    input_layernorm: vec![0.1; 256],
+                    post_attention_layernorm: vec![0.2; 256],
+                    pre_feedforward_layernorm: vec![0.3; 256],
+                    post_feedforward_layernorm: vec![0.4; 256],
+                    q_proj: matrix(1024, 256),
+                    k_proj: matrix(256, 256),
+                    v_proj: matrix(256, 256),
+                    attention_gate: matrix(1024, 256),
+                    o_proj: matrix(256, 1024),
+                    mlp_gate: matrix(512, 256),
+                    mlp_up: matrix(512, 256),
+                    mlp_down: matrix(256, 512),
+                })
+                .collect(),
+        }
+    }
+
+    let mut gpu = MuseGpuModel::new(config(), weights(), 320).unwrap();
+    let mut cpu = MuseModel::new(config(), weights()).unwrap();
+    let mut device_state = gpu.start().unwrap();
+    let mut reference = cpu.start().unwrap();
+    let ids: Vec<_> = (0..251).map(|i| (i * 3 + i / 7) % 17).collect();
+    for end in [4, 12, 21, 37, 54, 86, 119, 247, 250, 251] {
+        let tokens = &ids[device_state.position()..end];
+        let actual = gpu.advance(&mut device_state, tokens).unwrap();
+        let expected = cpu.advance(&mut reference, tokens).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.values().iter().zip(expected.values()) {
+            assert!((a - b).abs() < 2e-4, "position {end}: {a} vs {b}");
+        }
+    }
+    // Keep both batches above the precision cutoff while exercising each tile boundary.
+    let mut whole = gpu.start().unwrap();
+    let full = gpu.advance(&mut whole, &ids[..128]).unwrap();
+    for split in [33, 40, 41, 48, 49, 64, 65, 72, 73, 80, 81] {
+        let mut state = gpu.start().unwrap();
+        gpu.prefill(&mut state, &ids[..split]).unwrap();
+        let tail = gpu.advance(&mut state, &ids[split..128]).unwrap();
+        assert_eq!(tail.values(), full.values(), "split at {split}");
+    }
+    let mut state = gpu.start().unwrap();
+    let mut expected = vec![gpu.advance_greedy(&mut state, &ids).unwrap()];
+    for i in 0..33 {
+        let next = gpu.advance_greedy(&mut state, &expected[i..]).unwrap();
+        expected.push(next);
+    }
+    for wrong in [1, 7, 16, 31, 32] {
+        let mut state = gpu.start().unwrap();
+        gpu.prefill(&mut state, &ids).unwrap();
+        let mut draft = [0; 32];
+        draft.copy_from_slice(&expected[..32]);
+        if wrong < draft.len() {
+            draft[wrong] = (draft[wrong] + 1) % 17;
+        }
+        let verified = gpu.verify_greedy(&mut state, &draft).unwrap();
+        assert_eq!(verified, expected[1..=wrong]);
+        assert_eq!(state.position(), ids.len() + wrong);
+        assert_eq!(
+            gpu.advance_greedy(&mut state, &expected[wrong..=wrong])
+                .unwrap(),
+            expected[wrong + 1]
+        );
+    }
+}
+
+#[test]
+fn cached_prompt_reuses_exact_hits_and_complete_matching_batches() {
+    use breeze_cli::generate::{GenerateError, Worker};
+    use breeze_cli::muse_gpu::load_muse_gpu_with_cache;
+    use std::sync::atomic::AtomicBool;
+
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
+    let make = |cache| {
+        Worker::new(
+            load_muse_gpu_with_cache(&fixture, 384, cache)
+                .unwrap()
+                .model,
+        )
+    };
+    let mut cached = make(true);
+    let mut cold = make(false);
+    let cancel = AtomicBool::new(false);
+    let mut ids: Vec<_> = (0..320).map(|i| (i * 7 + i / 3) % 14).collect();
+    for (length, edit, hit) in [
+        (256, 0, 0),
+        (256, 256, 256),
+        (288, 256, 256),
+        (295, 145, 128),
+        (257, 192, 192),
+        (257, 64, 64),
+        (257, 63, 0),
+        (128, 128, 64),
+        (191, 128, 128),
+        (191, 191, 191),
+    ] {
+        ids[edit] = (ids[edit] + 1) % 14;
+        let prompt = &ids[..length];
+        let (out, timing) = cached
+            .run_stream(prompt, 5, &[], &cancel, &mut |_| true)
+            .unwrap();
+        assert_eq!(timing.cached_prompt_tokens, hit);
+        assert_eq!(
+            out.tokens,
+            cold.run(prompt, 5, &[], &cancel).unwrap().tokens
+        );
+    }
+    let prompt = &ids[..191];
+    let first = cold.run(prompt, 1, &[], &cancel).unwrap().tokens[0];
+    let (stopped, timing) = cached
+        .run_stream(prompt, 1, &[first], &cancel, &mut |_| {
+            panic!("stop published")
+        })
+        .unwrap();
+    assert_eq!(timing.cached_prompt_tokens, 191);
+    assert_eq!(stopped.stop_token, Some(first));
+    assert_eq!(cached.run(prompt, 1, &[], &cancel).unwrap().tokens, [first]);
+    assert!(matches!(
+        cached.run_stream(&ids, 5, &[], &cancel, &mut |_| false),
+        Err(GenerateError::Cancelled)
+    ));
+    let (_, timing) = cached
+        .run_stream(&ids, 5, &[], &cancel, &mut |_| true)
+        .unwrap();
+    assert_eq!(timing.cached_prompt_tokens, 0);
+    cached.model();
+    let (_, timing) = cached
+        .run_stream(&ids, 5, &[], &cancel, &mut |_| true)
+        .unwrap();
+    assert_eq!(timing.cached_prompt_tokens, 0);
+    assert!(matches!(
+        cached.run(&ids, 65, &[], &cancel),
+        Err(GenerateError::ContextOverflow)
+    ));
+}
+
+#[test]
+fn intermediate_prefill_preserves_logits_and_terminal_commits() {
+    use breeze_cli::generate::{generate_greedy, greedy_token};
+    use breeze_cli::muse_gpu::load_muse_gpu;
+    use breeze_models::Model;
+    use std::sync::atomic::AtomicBool;
+
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
+    let mut model = load_muse_gpu(&fixture, 384).unwrap().model;
+    let ids: Vec<_> = (0..257).map(|i| (i * 3 + i / 11) % 14).collect();
+    let mut state = model.start().unwrap();
+    model.advance(&mut state, &ids[..128]).unwrap();
+    model.advance(&mut state, &ids[128..256]).unwrap();
+    let expected = model.advance(&mut state, &ids[256..]).unwrap();
+    let mut state = model.start().unwrap();
+    model.prefill(&mut state, &ids[..128]).unwrap();
+    model.prefill(&mut state, &ids[128..256]).unwrap();
+    let actual = model.advance(&mut state, &ids[256..]).unwrap();
+    assert_eq!(actual.values(), expected.values());
+    let first = greedy_token(&expected).unwrap();
+    let mut state = model.start().unwrap();
+    assert_eq!(model.advance_greedy(&mut state, &ids).unwrap(), first);
+    for stops in [&[][..], &[first][..]] {
+        let mut state = model.start().unwrap();
+        let out = generate_greedy(
+            &mut model,
+            &mut state,
+            &ids,
+            1,
+            stops,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(state.position(), ids.len() + 1);
+        assert_eq!(out.completion_tokens, 1);
+        assert_eq!(out.stop_token, stops.first().copied());
+        assert_eq!(out.tokens.len(), usize::from(stops.is_empty()));
+    }
+}

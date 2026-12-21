@@ -80,6 +80,7 @@ pub struct ResponseToolCall {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct CompletionDiagnostics {
+    pub cached_prompt_tokens: usize,
     pub prompt_ids: Vec<u32>,
     pub output_ids: Vec<u32>,
     pub prefill_ns: u64,
@@ -104,7 +105,9 @@ impl CompletionDiagnostics {
             }
             output.push_str(&token.to_string());
         }
-        output.push_str("],\"prefill_ns\":");
+        output.push_str("],\"cached_prompt_tokens\":");
+        output.push_str(&self.cached_prompt_tokens.to_string());
+        output.push_str(",\"prefill_ns\":");
         output.push_str(&self.prefill_ns.to_string());
         output.push_str(",\"ttft_ns\":");
         match self.ttft_ns {

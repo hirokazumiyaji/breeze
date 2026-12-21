@@ -12,8 +12,9 @@ fn silu_mul(@builtin(global_invocation_id) global: vec3<u32>) {
     if (index >= params.n) {
         return;
     }
-    let gate = gate_up[index];
-    let up = gate_up[params.n + index];
+    let base = global.y * params.n;
+    let gate = gate_up[2u * base + index];
+    let up = gate_up[2u * base + params.n + index];
     let silu = gate / (1.0 + exp(-gate));
-    output[index] = silu * up;
+    output[base + index] = silu * up;
 }
