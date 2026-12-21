@@ -1059,6 +1059,17 @@ paired speedup was 0.981× (about 1.9% slower; geometric mean 0.974×).
 Keeping four extra factor values live across the compute loop evidently cost
 more than the saved decoding work, so the original loop was retained.
 
+**Rejected 64-token prompt-lookup window.** A variant doubled the GPU logits
+capacity and verified-prompt window from 32 to 64 tokens to amortize lookup
+verification over longer repeated spans. It passed all Metal tests and
+produced identical 96-token greedy completions on a 944-token Rust coding
+prompt, but the wall-clock effect was inconclusive. Four alternating pairs
+took 27.823 → 27.058, 26.113 → 25.347, 24.911 → 26.870 and
+27.262 → 27.009 seconds. The median paired speedup was 1.019× but the
+geometric mean was 0.998×, with two pairs faster and two slower. The larger
+window also doubled logits storage without a demonstrated general gain, so
+the 32-token verification batch was retained.
+
 ## Historical measurements and limits
 
 - This is the portable text-only model core plus tokenizer, loader and
