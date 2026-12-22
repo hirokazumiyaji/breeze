@@ -19,6 +19,8 @@ use crate::muse_tokenizer::MuseTokenizer;
 const PREFIX_BLOCK: usize = 64;
 const VERIFY_BATCH: usize = 32;
 const ATTENTION_SPLITS: u32 = 16;
+const ATTENTION_TILE: u32 = 8;
+const ATTENTION_HEAD_DIM: usize = 128;
 // Attention sums exp(score) in FP32, which overflows near exp(88).
 const MAX_ATTENTION_SCORE: f32 = 64.0;
 const AFFINE_TILE: u32 = 8;
@@ -71,7 +73,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-fn open_device(f16_prefill: bool) -> Result<(wgpu::Device, wgpu::Queue), BackendError> {
+fn open_device(f16: bool) -> Result<(wgpu::Device, wgpu::Queue), BackendError> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends: wgpu::Backends::METAL,
         ..Default::default()
@@ -87,11 +89,10 @@ fn open_device(f16_prefill: bool) -> Result<(wgpu::Device, wgpu::Queue), Backend
             "Metal adapter is unavailable",
         )));
     }
-    let mut required_features = wgpu::Features::MAPPABLE_PRIMARY_BUFFERS | wgpu::Features::SUBGROUP;
-    required_features.set(
-        wgpu::Features::SHADER_F16 | wgpu::Features::MSL_SHADER_PASSTHROUGH,
-        f16_prefill,
-    );
+    let mut required_features = wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
+        | wgpu::Features::SUBGROUP
+        | wgpu::Features::MSL_SHADER_PASSTHROUGH;
+    required_features.set(wgpu::Features::SHADER_F16, f16);
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("breeze-muse-gpu"),
         required_features,
@@ -394,6 +395,39 @@ struct Q4kTiles {
     pack: Option<wgpu::ComputePipeline>,
 }
 
+struct Attention {
+    score: wgpu::ComputePipeline,
+    /// Adds up the partial results of attention.metal.
+    merge: wgpu::ComputePipeline,
+}
+
+impl Attention {
+    /// Partial results that keep all cores busy. Large batches do so without
+    /// splitting, and their results must not depend on the batch size.
+    fn splits(batch: u32) -> u32 {
+        if batch == 1 {
+            40
+        } else if batch < ATTENTION_TILE_BATCH {
+            20_u32.div_ceil(batch.div_ceil(ATTENTION_TILE))
+        } else {
+            1
+        }
+    }
+
+    fn record(&self, pass: &mut wgpu::ComputePass<'_>, heads: u32, batch: u32) {
+        pass.set_pipeline(&self.score);
+        // A tile holds eight tokens of one head, or eight heads of one token.
+        let (columns, rows) = if batch == 1 {
+            (heads / ATTENTION_TILE, 1)
+        } else {
+            (heads, batch.div_ceil(ATTENTION_TILE))
+        };
+        pass.dispatch_workgroups(columns, rows, Self::splits(batch));
+        pass.set_pipeline(&self.merge);
+        pass.dispatch_workgroups(columns, rows, 1);
+    }
+}
+
 struct Pipelines {
     decode: wgpu::ComputePipeline,
     prefill: wgpu::ComputePipeline,
@@ -411,12 +445,17 @@ struct Pipelines {
     attn: wgpu::ComputePipeline,
     merge_attn: wgpu::ComputePipeline,
     attn_tile: wgpu::ComputePipeline,
+    /// Replaces the three kernels above if the heads fit attention.metal.
+    attention: Option<Attention>,
+    /// The KV cache holds FP16 instead of FP32.
+    f16_cache: bool,
     attn_layout: wgpu::BindGroupLayout,
     silu: wgpu::ComputePipeline,
     silu_layout: wgpu::BindGroupLayout,
 }
 
-fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
+fn create_pipelines(device: &wgpu::Device, tiled: bool) -> Result<Pipelines, BackendError> {
+    let f16 = device.features().contains(wgpu::Features::SHADER_F16);
     let projection_layout = compute_layout(
         device,
         &[
@@ -460,7 +499,7 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
             uniform_entry(2),
         ],
     );
-    let q4k_prompt = if device.features().contains(wgpu::Features::SHADER_F16) {
+    let q4k_prompt = if f16 {
         let source = format!("enable f16;\nalias TileScalar = f16;\n{Q4K_SOURCE}");
         let shader = breeze_msl::q4k_prefill(device);
         Some(Q4kTiles {
@@ -514,7 +553,16 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
             uniform_entry(5),
         ],
     );
-    let qk = compute_pipeline(device, QK_ROPE_KV_SOURCE, "qk_rope_kv", &qk_layout)?;
+    let f16_cache = f16 && tiled;
+    let (enable, cached) = if f16_cache {
+        ("enable f16;", "f16")
+    } else {
+        ("", "f32")
+    };
+    let qk = format!(
+        "{enable}\nalias Cached = {cached};\nconst TILED: bool = {tiled};\n{QK_ROPE_KV_SOURCE}"
+    );
+    let qk = compute_pipeline(device, &qk, "qk_rope_kv", &qk_layout)?;
     let attn_layout = compute_layout(
         device,
         &[
@@ -535,6 +583,16 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
         "attention_tile",
         &attn_layout,
     )?;
+    let attention = tiled.then(|| {
+        let pipeline = |entry| {
+            let shader = breeze_msl::attention(device, entry, f16_cache);
+            module_pipeline(device, &shader, entry, &attn_layout)
+        };
+        Attention {
+            score: pipeline("attention"),
+            merge: pipeline("merge_attention"),
+        }
+    });
     let silu_layout = compute_layout(
         device,
         &[
@@ -561,6 +619,8 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
         attn,
         merge_attn,
         attn_tile,
+        attention,
+        f16_cache,
         attn_layout,
         silu,
         silu_layout,
@@ -667,16 +727,19 @@ impl GpuRunner {
         capacity: usize,
         prefix_cache: bool,
     ) -> Result<Self, BackendError> {
-        let f16_prefill = matches!(lm_head, MuseMatrix::Gguf(_))
+        let f16 = matches!(lm_head, MuseMatrix::Gguf(_))
             && std::env::var("BREEZE_MUSE_F16_PREFILL").as_deref() != Ok("0");
-        let (device, queue) = open_device(f16_prefill)?;
-        let pipelines = create_pipelines(&device)?;
+        let (device, queue) = open_device(f16)?;
         let hidden = config.hidden_size();
         let intermediate = config.intermediate_size();
         let vocab = config.vocab_size();
         let head_dim = config.head_dim();
         let num_heads = config.num_attention_heads();
         let num_kv_heads = config.num_key_value_heads();
+        let heads_per_kv = num_heads / num_kv_heads;
+        let tiled =
+            head_dim == ATTENTION_HEAD_DIM && heads_per_kv.is_multiple_of(ATTENTION_TILE as usize);
+        let pipelines = create_pipelines(&device, tiled)?;
         if head_dim > 128 || !head_dim.is_multiple_of(4) {
             return Err(BackendError::Budget(String::from(
                 "Muse Metal requires a head width up to 128 that is a multiple of 4",
@@ -716,7 +779,8 @@ impl GpuRunner {
             packed: hidden_buf(intermediate.max(hidden).max(q_dim).div_ceil(2)),
             qkv: hidden_buf(qkv_len),
             q_out: hidden_buf(q_dim),
-            attention: hidden_buf(q_dim),
+            // Partial results follow the outputs of the tiled kernel.
+            attention: hidden_buf(q_dim + num_heads * 130),
             projected: hidden_buf(hidden),
             pre_mlp: hidden_buf(hidden),
             gate_up: hidden_buf(intermediate * 2),
@@ -898,13 +962,8 @@ impl GpuRunner {
                 } else {
                     capacity
                 };
-                // The last KV write of a batch must leave the first query's window intact.
-                let slots = if prefix_cache {
-                    capacity
-                } else {
-                    capacity.min(window + PREFILL_BATCH - 1)
-                };
-                let kv_bytes = slots * kv_dim * 4;
+                let slots = kv_slots(window, capacity, prefix_cache);
+                let kv_bytes = slots * kv_dim * if pipelines.f16_cache { 2 } else { 4 };
                 let keys = create_buffer(&device, &queue, kv_bytes, storage_usage(), &[]);
                 let values = create_buffer(&device, &queue, kv_bytes, storage_usage(), &[]);
                 let mut qk_params = Vec::with_capacity(32);
@@ -1010,6 +1069,17 @@ impl GpuRunner {
     }
 }
 
+fn kv_slots(window: usize, capacity: usize, prefix_cache: bool) -> usize {
+    let slots = if prefix_cache {
+        capacity
+    } else {
+        // The last KV write of a batch must leave the first query's window intact.
+        capacity.min(window + PREFILL_BATCH - 1)
+    };
+    // attention.metal reads blocks of eight keys, which must not cross the ring's end.
+    slots.next_multiple_of(8)
+}
+
 fn record_pass(
     pass: &mut wgpu::ComputePass<'_>,
     pipeline: &wgpu::ComputePipeline,
@@ -1098,18 +1168,25 @@ impl GpuRunner {
         batch: u32,
         outputs: u32,
     ) -> Result<Vec<f32>, BackendError> {
-        // The partials of a split decode step fit in the unused batch rows.
-        let splits = if batch == 1 { ATTENTION_SPLITS } else { 1 };
         self.queue.write_buffer(&self.shared.hidden0, 0, hidden);
+        let p = &self.pipelines;
+        // The partials of a split decode step fit in the unused batch rows.
+        let splits = if p.attention.is_some() {
+            Attention::splits(batch)
+        } else if batch == 1 {
+            ATTENTION_SPLITS
+        } else {
+            1
+        };
         self.queue.write_buffer(
             &self.shared.position,
             0,
             &uniform_bytes(&[position as u32, batch, splits]),
         );
-        let qk_groups = (self.num_heads + self.num_kv_heads) as u32;
+        let heads = self.num_heads as u32;
+        let qk_groups = heads + self.num_kv_heads as u32;
         let attn_groups = self.num_kv_heads * (self.num_heads / self.num_kv_heads).div_ceil(4);
         let silu_groups = (self.intermediate as u32).div_ceil(256);
-        let p = &self.pipelines;
         let layer_count = self.layers.len();
         // The GPU starts on the first layer while the CPU records the others.
         for part in [0..1, 1..layer_count] {
@@ -1136,16 +1213,18 @@ impl GpuRunner {
                     break;
                 }
                 pass.set_bind_group(0, &layer.attention, &[]);
-                if batch >= ATTENTION_TILE_BATCH {
+                if let Some(attention) = &p.attention {
+                    attention.record(&mut pass, heads, batch);
+                } else if batch >= ATTENTION_TILE_BATCH {
                     pass.set_pipeline(&p.attn_tile);
                     pass.dispatch_workgroups(attn_groups as u32, batch.div_ceil(8), 1);
                 } else {
                     pass.set_pipeline(&p.attn);
                     pass.dispatch_workgroups(attn_groups as u32, batch, splits);
                 }
-                if splits > 1 {
+                if p.attention.is_none() && splits > 1 {
                     pass.set_pipeline(&p.merge_attn);
-                    pass.dispatch_workgroups(self.num_heads as u32, 1, 1);
+                    pass.dispatch_workgroups(heads, 1, 1);
                 }
                 record_op(&mut pass, p, &layer.o_proj, batch);
                 record_pass(&mut pass, &p.norm_pair, &layer.attn_norms, 1, batch);
