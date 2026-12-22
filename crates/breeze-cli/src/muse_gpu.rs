@@ -79,7 +79,10 @@ fn open_device(f16_prefill: bool) -> Result<(wgpu::Device, wgpu::Queue), Backend
         )));
     }
     let mut required_features = wgpu::Features::MAPPABLE_PRIMARY_BUFFERS | wgpu::Features::SUBGROUP;
-    required_features.set(wgpu::Features::SHADER_F16, f16_prefill);
+    required_features.set(
+        wgpu::Features::SHADER_F16 | wgpu::Features::MSL_SHADER_PASSTHROUGH,
+        f16_prefill,
+    );
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("breeze-muse-gpu"),
         required_features,
@@ -144,21 +147,28 @@ fn compute_pipeline(
         label: Some(entry),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
+    Ok(module_pipeline(device, &shader, entry, layout))
+}
+
+fn module_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    entry: &str,
+    layout: &wgpu::BindGroupLayout,
+) -> wgpu::ComputePipeline {
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(entry),
         bind_group_layouts: &[layout],
         push_constant_ranges: &[],
     });
-    Ok(
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(entry),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some(entry),
-            compilation_options: Default::default(),
-            cache: None,
-        }),
-    )
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout: Some(&pipeline_layout),
+        module: shader,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+    })
 }
 
 fn create_buffer(
@@ -360,8 +370,12 @@ struct Q4kTiles {
     small: wgpu::ComputePipeline,
     medium: wgpu::ComputePipeline,
     full: wgpu::ComputePipeline,
-    wide64: wgpu::ComputePipeline,
-    after64: wgpu::ComputePipeline,
+    wide: Option<Q4kWide>,
+}
+
+struct Q4kWide {
+    tile: wgpu::ComputePipeline,
+    after: wgpu::ComputePipeline,
 }
 
 struct Pipelines {
@@ -412,19 +426,24 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
         square: q4k_decode(32, 2)?,
         wide: q4k_decode(32, 3)?,
     };
-    let tiles = |source: &str, wide: &str| -> Result<Q4kTiles, BackendError> {
-        Ok(Q4kTiles {
-            small: projection(source, "prefill_tail", 8)?,
-            medium: projection(source, "prefill_tail", 16)?,
-            full: projection(source, "prefill", 32)?,
-            wide64: projection(source, wide, 64)?,
-            after64: projection(source, "prefill_after64", 32)?,
-        })
+    let q4k = Q4kTiles {
+        small: projection(&q4k, "prefill_tail", 8)?,
+        medium: projection(&q4k, "prefill_tail", 16)?,
+        full: projection(&q4k, "prefill", 32)?,
+        wide: Some(Q4kWide {
+            tile: projection(&q4k, "prefill64", 64)?,
+            after: projection(&q4k, "prefill_after64", 32)?,
+        }),
     };
-    let q4k = tiles(&q4k, "prefill64")?;
     let q4k_prompt = if device.features().contains(wgpu::Features::SHADER_F16) {
         let source = format!("enable f16;\nalias TileScalar = f16;\n{Q4K_SOURCE}");
-        Some(tiles(&source, "prefill64_unrolled")?)
+        let shader = breeze_msl::q4k_prefill(device);
+        Some(Q4kTiles {
+            small: projection(&source, "prefill_tail", 8)?,
+            medium: projection(&source, "prefill_tail", 16)?,
+            full: module_pipeline(device, &shader, "prefill", &projection_layout),
+            wide: None,
+        })
     } else {
         None
     };
@@ -943,30 +962,28 @@ fn record_op(pass: &mut wgpu::ComputePass<'_>, pipelines: &Pipelines, op: &Proje
         }
         return;
     }
+    let whole_tiles = op
+        .chunks
+        .iter()
+        .all(|(_, rows)| rows.is_multiple_of(Q4K_TILE_ROWS as u32));
     // Keep one precision across the whole batch, including a short final tile.
     let tiles = match &pipelines.q4k_prompt {
-        Some(prompt) if batch as usize > VERIFY_BATCH => prompt,
+        Some(prompt) if whole_tiles && batch as usize > VERIFY_BATCH => prompt,
         _ => &pipelines.q4k,
     };
     let mut remaining = batch;
-    let mut offset = false;
-    if batch >= 64 {
-        let wide = batch / 64;
-        dispatch(&tiles.wide64, 64, wide);
+    let mut full_tile = &tiles.full;
+    if let Some(wide) = &tiles.wide
+        && batch >= 64
+    {
+        dispatch(&wide.tile, 64, batch / 64);
         remaining %= 64;
-        offset = true;
-        if remaining == 0 {
-            return;
-        }
+        full_tile = &wide.after;
     }
     let tail = remaining % 32;
     let full = remaining / 32 + u32::from(tail > 16);
     if full > 0 {
-        if offset {
-            dispatch(&tiles.after64, 64, full);
-        } else {
-            dispatch(&tiles.full, 64, full);
-        }
+        dispatch(full_tile, 64, full);
     }
     match tail {
         1..=8 => dispatch(&tiles.small, 64, 1),

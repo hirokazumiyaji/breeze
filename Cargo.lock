@@ -126,6 +126,7 @@ dependencies = [
  "breeze-core",
  "breeze-metal",
  "breeze-models",
+ "breeze-msl",
  "tiktoken",
  "tokenizers",
  "wgpu",
@@ -149,6 +150,13 @@ name = "breeze-models"
 version = "0.1.0"
 dependencies = [
  "breeze-core",
+]
+
+[[package]]
+name = "breeze-msl"
+version = "0.1.0"
+dependencies = [
+ "wgpu",
 ]
 
 [[package]]

@@ -344,7 +344,7 @@ fn workspace_package_edges_follow_ownership() {
         normal.sort();
         edges.insert(name, normal);
     }
-    assert_eq!(edges.len(), 4, "four workspace members are present");
+    assert_eq!(edges.len(), 5, "five workspace members are present");
     assert!(
         edges
             .get("breeze-core")
@@ -371,6 +371,13 @@ fn workspace_package_edges_follow_ownership() {
             .get("breeze-cli")
             .expect("breeze-cli package is present")
             .join(","),
-        "breeze-core,breeze-metal,breeze-models,tiktoken,tokenizers,wgpu"
+        "breeze-core,breeze-metal,breeze-models,breeze-msl,tiktoken,tokenizers,wgpu"
+    );
+    assert_eq!(
+        edges
+            .get("breeze-msl")
+            .expect("breeze-msl package is present")
+            .join(","),
+        "wgpu"
     );
 }

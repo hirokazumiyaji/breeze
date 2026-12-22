@@ -9,6 +9,7 @@ Apply these rules to all Rust written for Breeze, including build scripts, tools
 | `breeze-core` | `#![no_std]`, no allocator | `core` only. Use checked arithmetic, fixed arrays, borrowed slices and caller-provided storage. |
 | `breeze-models` | `#![no_std]` with explicit `alloc` | `core`, `alloc` and `breeze-core`. Reserve bounded model metadata and state at setup. |
 | `breeze-metal` | macOS host with `std` | `breeze-core` and one safe GPU adapter, scoped to the macOS target. |
+| `breeze-msl` | macOS host with `std`; empty elsewhere | The same GPU adapter. Holds the one permitted `unsafe` block. |
 | `breeze-cli` | Host with `std` | Wire model and device together. Own command parsing, file reads, system observations, text encoding, transport and optional constraints. |
 
 Neither portable crate depends on a host crate, including via a default feature. Model code describes operations with validated dimensions and buffer IDs. The CLI owns a small adapter that implements the model's execution trait over the device. This keeps both the trait and the GPU library independent of the other crate's concrete types. Put reference CPU implementations needing host math in the test harness. Avoid relying on host-only floating-point methods in the portable code.
@@ -21,7 +22,7 @@ Begin B01 with only workspace members. Add a dependency in the first task that n
 
 - Use standard library files, threads, bounded channels and TCP/Unix sockets. Read into reusable windows. File-backed [memmap2 mapping](https://docs.rs/memmap2/latest/memmap2/struct.Mmap.html#method.map) requires an unsafe call.
 - Use a single reviewed JSON parser for headers, configuration and API data. Validate the safetensors header and checked ranges against independent fixtures. Prefer a proven tokenizer when the reference byte protocol cannot be reproduced exactly with smaller components.
-- Evaluate [wgpu](https://docs.rs/crate/wgpu/latest/features) in B07 with only the required standard-library, Metal and WGSL support. It brings transitive dependencies. Measure their cost and validate safe buffer access, dispatch and completion before adoption. Keep native handles and unchecked shader APIs out of Breeze. Block the backend task if no safe adapter meets the contract.
+- Evaluate [wgpu](https://docs.rs/crate/wgpu/latest/features) in B07 with only the required standard-library, Metal and WGSL support. It brings transitive dependencies. Measure their cost and validate safe buffer access, dispatch and completion before adoption. Keep native handles and unchecked shader APIs out of Breeze, apart from the [`breeze-msl` exception](#the-unsafe-exception). Block the backend task if no safe adapter meets the contract.
 - Gate the HTTP parser behind `serve` and the schema engine behind `structured`. Reuse a maintained framing parser and strict grammar implementation where needed. Keep the default CLI lean. The full release builds a single binary with both features enabled. Verify that disabling them drops their dependency trees.
 - Keep property-test helpers in dev dependencies. Quint, TLC, the reference runtime and measurement tooling run outside the shipped program.
 
@@ -31,9 +32,15 @@ Move request and buffer ownership into the worker. Borrow a prompt or tensor as 
 
 Forbid `unsafe` blocks, functions, traits, implementations and unsafe attributes. Forbid implementing, deriving or invoking `Clone`, including `clone_from`, `Arc::clone`, `Rc::clone`, fully qualified calls and `.cloned()`. Since [Copy requires Clone](https://doc.rust-lang.org/core/marker/trait.Copy.html), Breeze types do not derive `Copy`. Plain primitive values and references remain usable. Do not substitute `to_owned`, `to_vec` or a new allocation to duplicate ownership. Explicit bounded transfers into reserved destinations, such as reading file bytes or updating a state slot, are part of the algorithm. Test their sizes and lifetimes.
 
+## The unsafe exception
+
+`breeze-msl` contains the only first-party `unsafe` block. WGSL has no equivalent of Metal's `simdgroup_matrix`, and wgpu accepts Metal source only through an unsafe call. The [Q4_K prompt kernel](../results/muse_glimmer_model.md#matrix-instructions-for-prefill) needs it.
+
+The crate denies unsafe code except in the function that loads this kernel. All other crates keep `#![forbid(unsafe_code)]`. The source check accepts one `unsafe` in `crates/breeze-msl/src/lib.rs` and rejects a second. The shader ships with the crate, so callers cannot pass their own source. wgpu does not bounds-check it: callers must follow the shape rules documented on the function.
+
 ## Enforcement in B01
 
-The repository [Clippy configuration](../../clippy.toml) lists disallowed methods and types. The bootstrap task enables their lint levels in the workspace and includes `#![forbid(unsafe_code)]` at crate roots. Each member opts into workspace lints with `[lints]` and `workspace = true`.
+The repository [Clippy configuration](../../clippy.toml) lists disallowed methods and types. The bootstrap task enables their lint levels in the workspace and includes `#![forbid(unsafe_code)]` at crate roots. Each member except `breeze-msl` opts into workspace lints with `[lints]` and `workspace = true`.
 
 ```toml
 [workspace.lints.rust]

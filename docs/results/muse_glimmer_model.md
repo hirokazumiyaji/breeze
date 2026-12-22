@@ -1135,8 +1135,9 @@ that skipped the projections, the rest of a decode step fell from 14.6 to
 changed the step time.
 
 **Prefill.** naga bounds every loop, which stops Metal from unrolling the
-64-token tile's inner loops. An unrolled entry point serves the FP16 path.
-The FP32 path keeps its loops because unrolling slowed it by 5–15%.
+64-token tile's inner loops. An unrolled entry point served the FP16 path until
+the [matrix kernel](#matrix-instructions-for-prefill) replaced it. The FP32 path
+keeps its loops because unrolling slowed it by 5–15%.
 
 **End to end.** Four rounds of separate release processes, in varying order, ran
 2,048 input and 128 output tokens at each build's defaults, on AC power in Low
@@ -1187,7 +1188,8 @@ a ceiling when interleaved with the kernel. Measured that way, the FP16 tile ran
 at 84–89% of the fastest FP16 multiply-add loop we found in WGSL. A kernel
 modelled on llama.cpp's, using Metal's `simdgroup_matrix`, ran 26–32% faster than
 the tile and also beat that loop. The multiply-add loop is therefore a limit for
-shaders without matrix operations, not for the hardware.
+shaders without matrix operations, not for the hardware. The next section
+describes the kernel that followed from this.
 
 In all four runs the first three decode steps averaged 53 ms, about 281 GB/s,
 and steps after the twentieth averaged 68 ms. The previous build slowed the
@@ -1227,6 +1229,62 @@ not establish BF16 parity.
 `simdgroup_matrix`. wgpu 26 only reaches it through unsafe shader passthrough,
 and wgpu 30 requires an unsafe acknowledgement of experimental features. The
 [Rust policy](../design/rust.md) forbids both.
+
+### Matrix instructions for prefill
+
+FP16 prompt batches now use a Metal kernel built on `simdgroup_matrix`, which
+WGSL cannot express. Four subgroups share a tile of 64 rows by 32 tokens. Each
+multiplies 8 × 8 blocks of FP16 weights and inputs and accumulates in FP32. It
+reads the existing weight layout, and one kernel replaces the FP16 32-token and
+64-token tiles. Final tiles of 16 tokens or fewer still use WGSL. Loading Metal
+source needs the [one `unsafe` block](../design/rust.md#the-unsafe-exception)
+in the workspace.
+
+Four rounds alternated the order of four programs with 2,048 input and 128
+output tokens, on AC power in Low Power Mode. These are medians of the
+[individual runs](muse_warp_decode.csv), rounds 5–8:
+
+| Build | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: |
+| Before this series (FP32 prefill) | 68.49 | 11.95 |
+| WGSL FP16 tiles, tiled attention | 102.96 | 13.78 |
+| Matrix kernel | 135.34 | 13.63 |
+| llama.cpp build 13496 | 130.77 | 11.31 |
+
+The matrix kernel raises prefill by 31% over the WGSL tiles, and it was faster
+than llama.cpp in every round. At 4,096 input tokens, two pairs of runs improved
+by 38% and 31%. Decode does not use the kernel. The machine ran slower than for the earlier
+tables, so compare builds within one table.
+
+**Distance to the ceiling.** Projections take 86–89% of prefill time and
+attention 8–12%. On synthetic matrices the kernel reached 88% of the speed of
+the same matrix operations without weight unpacking or barriers. Prefill at 6.81
+TFLOP/s is 48% of the nominal 14.1 TFLOP/s, which assumes the full GPU clock.
+Low Power Mode was on, so the two figures are not directly comparable.
+
+Decode loses speed under sustained load rather than in the kernel. Three
+synthetic runs each, on 6,656 × 19,968 matrices after 20 idle seconds, gave
+these rates in Low Power Mode:
+
+| Loop | First three batches (GB/s) | After about two seconds (GB/s) |
+| --- | ---: | ---: |
+| Decode kernel | 371–372 | 226–232 |
+| Read only | 385–390 | 294–301 |
+
+The decode kernel starts at about 96% of the read probe and settles at about
+77%. Removing wgpu's bounds checks and loop limits made no clear difference on
+any projection shape. The drop points to a power or clock limit, but no run has
+been made with Low Power Mode off.
+
+**Precision.** With the final kernels, FP32 and FP16 prefill processed 640
+tokens from each of 27 source and documentation files, then scored the next 32
+positions with the FP32 path. All 864 most likely tokens agreed. The mean KL
+divergence was 4.8e-7 and the maximum 8.9e-5. Mean negative log-likelihood
+differed by 1.1e-5 ± 4.6e-5. Both coding prompts still matched the output from
+before this series.
+
+**Rejected variants.** FP32 operands kept about half of the gain. Tiles of
+64 tokens, 64-column steps and staging one step ahead were no faster.
 
 ## Historical measurements and limits
 
