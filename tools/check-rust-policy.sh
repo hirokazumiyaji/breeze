@@ -31,6 +31,7 @@ CRATE_ROOTS = {
         "crates/breeze-cli/src/lib.rs",
     ],
 }
+UNSAFE_ALLOWANCES = {os.path.join("crates", "breeze-msl", "src", "lib.rs"): 1}
 PORTABLE_CRATES = ("breeze-core", "breeze-models")
 ALLOWED_PORTABLE_DEPENDENCIES = {
     "breeze-core": set(),
@@ -152,7 +153,7 @@ def is_in_crate_source(path, crate):
     return len(parts) >= 4 and parts[0] == "crates" and parts[1] == crate and parts[2] == "src"
 
 
-def scan_rust_file(path, crate=None, in_source=False):
+def scan_rust_file(path, crate=None, in_source=False, unsafe_allowance=None):
     try:
         with open(path, encoding="utf-8") as handle:
             text = handle.read()
@@ -166,10 +167,15 @@ def scan_rust_file(path, crate=None, in_source=False):
         forbidden.add("std")
         if crate == "breeze-core":
             forbidden.add("alloc")
+    if unsafe_allowance is None:
+        unsafe_allowance = UNSAFE_ALLOWANCES.get(relative(path), 0)
     errors = []
     for match in IDENTIFIER.finditer(masked):
         identifier = match.group(0)
         if identifier not in forbidden:
+            continue
+        if identifier == "unsafe" and unsafe_allowance > 0:
+            unsafe_allowance -= 1
             continue
         line = text.count("\n", 0, match.start()) + 1
         last_newline = text.rfind("\n", 0, match.start())
@@ -360,6 +366,14 @@ def self_test():
         )
     else:
         print(f"rejected core_alloc: {core_alloc_errors[0]}")
+    second_unsafe_path = os.path.join(rust_directory, "invalid", "second_unsafe.rs")
+    second_unsafe_errors = scan_rust_file(second_unsafe_path, unsafe_allowance=1)
+    if len(second_unsafe_errors) != 1:
+        failures.append(
+            f"second unsafe block must be the only error: {second_unsafe_errors}"
+        )
+    else:
+        print(f"rejected second_unsafe: {second_unsafe_errors[0]}")
     manifest = os.path.join(
         ROOT, "tools", "policy-fixtures", "cargo", "forbidden-dependency", "Cargo.toml"
     )
@@ -414,7 +428,7 @@ def main():
             print(f"check-rust-policy: {failure}", file=sys.stderr)
         return 1
     print(
-        f"check-rust-policy: checked {len(rust_files)} Rust files and 4 workspace packages"
+        f"check-rust-policy: checked {len(rust_files)} Rust files and 5 workspace packages"
     )
     return 0
 

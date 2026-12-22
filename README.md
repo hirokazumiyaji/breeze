@@ -35,7 +35,7 @@ The [roofline calculator](docs/results/muse_glimmer_model.md#hardware-and-worklo
 
 For follow-up questions about the same files, keep one Muse Metal process running. Use the interactive command or the local chat completions server.
 
-Q4_K prompt batches above 32 tokens round temporary GPU tiles to FP16 and accumulate in FP32. Rounding can change predictions, although [864 compared positions](docs/results/muse_glimmer_model.md#four-row-decode-and-fp16-prefill-by-default) agreed on every next token. Set `BREEZE_MUSE_F16_PREFILL=0` to keep FP32 tiles at about two thirds of the speed.
+Q4_K prompt batches above 32 tokens round temporary GPU tiles to FP16 and accumulate in FP32. Rounding can change predictions, although [864 compared positions](docs/results/muse_glimmer_model.md#matrix-instructions-for-prefill) agreed on every next token. Set `BREEZE_MUSE_F16_PREFILL=0` to keep FP32 tiles at about half the speed.
 
 ```sh
 BREEZE_MUSE_BACKEND=metal cargo run --release --locked -p breeze-cli -- run "$model" --context 32768 --max-tokens 2048 --prefix-cache
@@ -54,7 +54,7 @@ Put stable instructions and source files first, then the changing question. With
 
 - Keep domain logic and model math in `no_std` crates. Isolate files, threads, networking and GPU access in host adapters.
 - Start the portable crates with zero external runtime dependencies. Justify each host dependency and its transitive cost.
-- Forbid `unsafe` and explicit cloning throughout first-party Rust. Borrow inputs, move ownership and reuse bounded storage.
+- Forbid `unsafe` and explicit cloning throughout first-party Rust, with [one exception](docs/design/rust.md#the-unsafe-exception) for a Metal kernel. Borrow inputs, move ownership and reuse bounded storage.
 - Check state transitions with Quint, replay traces against Rust and preserve minimized property-test failures.
 
 See the [Rust policy](docs/design/rust.md) for the exact boundaries and enforcement checks.
@@ -88,7 +88,7 @@ Expect three passing examples and no invariant violation in the simulation. The 
 
 ## Run the Rust checks
 
-The workspace contains four members: `breeze-core`, `breeze-models`, `breeze-metal` and the `breeze` binary in `breeze-cli`. With the stable toolchain and the bare-metal target installed, run these commands from the repository root:
+The workspace contains five members: `breeze-core`, `breeze-models`, `breeze-metal`, `breeze-msl` and the `breeze` binary in `breeze-cli`. With the stable toolchain and the bare-metal target installed, run these commands from the repository root:
 
 ```sh
 rustup target add thumbv7em-none-eabi
@@ -100,7 +100,7 @@ tools/check-rust-policy.sh
 tools/check-rust-policy.sh --self-test
 ```
 
-CI runs the same checks on Linux and macOS. The Rust policy script rejects unsafe code, `Clone` declarations and calls, and forbidden dependencies in first-party Rust. Its self-test exercises deliberately invalid fixture snippets.
+CI runs the same checks on Linux and macOS. The Rust policy script rejects unsafe code outside that exception, `Clone` declarations and calls, and forbidden dependencies in first-party Rust. Its self-test exercises deliberately invalid fixture snippets.
 
 ## Release qualification
 

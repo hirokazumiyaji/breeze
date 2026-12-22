@@ -32,6 +32,7 @@ The first model is the **text** path of [Qwen4-35B-A3B](https://huggingface.co/Q
 ```text
 breeze-cli ──┬──► breeze-models ──► breeze-core
              ├──► breeze-metal  ──► breeze-core
+             ├──► breeze-msl
              └────────────────────► breeze-core
 ```
 
@@ -40,9 +41,10 @@ breeze-cli ──┬──► breeze-models ──► breeze-core
 | `crates/breeze-core` | Shapes, checked byte ranges, packing, budget decisions, transitions and page IDs | `no_std`, no allocator or external crates |
 | `crates/breeze-models` | Qwen4 graph, tensor roles, stream mixing, state, draft head and radix tree | `no_std` with bounded `alloc`, only `breeze-core` |
 | `crates/breeze-metal` | Device and queue, pipeline cache, reusable scratch arena, buffer lifetimes and profiling | macOS with a safe GPU adapter |
+| `crates/breeze-msl` | Metal source kernels that WGSL cannot express | macOS with the same GPU adapter |
 | `crates/breeze-cli` | One `breeze` executable, file reads, conversion, tokenization, execution adapter, worker, optional serving and constraints | Host `std` |
 
-Forbid unsafe code and cloning throughout first-party Rust. Use borrowed spans and move-only leases. Require evidence for each third-party dependency. The [Rust policy](design/rust.md) defines the build and test boundaries.
+Forbid unsafe code and cloning throughout first-party Rust, except for the one `unsafe` block in `breeze-msl`. Use borrowed spans and move-only leases. Require evidence for each third-party dependency. The [Rust policy](design/rust.md) defines the build and test boundaries.
 
 Use Rust edition 2024 and commit the workspace lockfile. Put developer-only reference generation and measurement tools in `tools/`. A deployed binary embeds its shader sources, reads local model data and never invokes Python or fetches remote model code. Keep reference CPU math in tests. Access to macOS and Metal APIs stays behind platform boundaries so format, scheduler and transcript tests can run without a GPU.
 

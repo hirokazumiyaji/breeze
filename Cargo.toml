@@ -5,6 +5,7 @@ members = [
     "crates/breeze-core",
     "crates/breeze-metal",
     "crates/breeze-models",
+    "crates/breeze-msl",
 ]
 
 [workspace.package]
@@ -18,6 +19,7 @@ publish = false
 breeze-core = { path = "crates/breeze-core" }
 breeze-metal = { path = "crates/breeze-metal" }
 breeze-models = { path = "crates/breeze-models" }
+breeze-msl = { path = "crates/breeze-msl" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
