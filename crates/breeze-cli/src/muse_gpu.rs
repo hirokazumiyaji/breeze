@@ -17,7 +17,8 @@ use crate::muse_metal::AffineMatrix;
 use crate::muse_tokenizer::MuseTokenizer;
 use breeze_msl::AttentionLayout;
 
-const VERIFY_BATCH: usize = 32;
+// Checking one token takes almost as long as checking a tile of eight.
+const VERIFY_BATCH: usize = 8;
 const ATTENTION_TILE: u32 = 8;
 const ATTENTION_HEAD_DIM: usize = 128;
 // Attention sums exp(score) in FP32, which overflows near exp(88).
