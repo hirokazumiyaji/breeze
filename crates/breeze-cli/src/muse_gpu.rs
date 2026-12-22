@@ -587,7 +587,7 @@ impl GpuRunner {
         prefix_cache: bool,
     ) -> Result<Self, BackendError> {
         let f16_prefill = matches!(lm_head, MuseMatrix::Gguf(_))
-            && std::env::var("BREEZE_MUSE_F16_PREFILL").as_deref() == Ok("1");
+            && std::env::var("BREEZE_MUSE_F16_PREFILL").as_deref() != Ok("0");
         let (device, queue) = open_device(f16_prefill)?;
         let pipelines = create_pipelines(&device)?;
         let hidden = config.hidden_size();

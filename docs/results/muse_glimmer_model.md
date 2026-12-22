@@ -56,9 +56,12 @@
 - GGUF reads and Metal uploads each use up to eight workers, and tokenizer
   parsing runs concurrently with weight loading. Layers retain
   their original order. Each GPU submission processes up to 128 tokens.
-  Below four tokens, each 32-thread Q4_K workgroup computes eight rows.
-  Four lanes share each input slice and accumulate separate pairs of rows.
-  Subgroup shuffles combine the partial sums for each pair in f32.
+  Below four tokens, a Q4_K workgroup computes 32 or 64 rows with two or
+  three warps, chosen from the projection's shape.
+  Every lane scores four rows against one read of its inputs, and the
+  warps split the columns. Codes are multiplied and summed before the group
+  scale and bias apply. Subgroup shuffles and shared memory combine the
+  partial sums in f32.
   Larger batches share decoded weights across 64 output rows. A full
   64-token tile uses 128 threads, each accumulating the same 4 × 8 output
   block in two 4 × 4 f32 matrices; each weight row is unpacked once for 64
@@ -70,15 +73,16 @@
   tail.
   The high nibbles stay in their original bit positions, with their scale
   divided by 16.
-- The experimental [FP16 prefill setting](#half-precision-prefill-tiles)
-  halves temporary tile storage for Q4_K batches above 32 tokens.
+- [FP16 prefill tiles](#half-precision-prefill-tiles) halve temporary tile
+  storage for Q4_K batches above 32 tokens. `BREEZE_MUSE_F16_PREFILL=0`
+  restores FP32 tiles.
 - Each layer writes the batch's keys and values before applying causal
   attention. By default, sliding layers keep the window plus up to 127 positions so
   the last write cannot overwrite a key still needed by the first query.
   Full layers retain the configured context. For this checkpoint, a 32,768-token
   context allocates 0.97 GiB for keys and values. With `--prefix-cache`,
   sliding layers retain the full context so that the worker can reuse
-  matching 64-token blocks by default or 128-token blocks with FP16 prefill.
+  matching 128-token blocks by default or 64-token blocks with FP32 prefill.
   Attention still respects the configured window.
   The KV buffers use 3.25 GiB at 32,768 positions or 0.81 GiB at 8,192.
 - Each workgroup serves up to four query heads from one KV head. A vector
@@ -269,13 +273,15 @@ within the observed variation. The summed times fell from 81.07 to
 
 ### Half-precision prefill tiles
 
-`BREEZE_MUSE_F16_PREFILL=1` enables an experimental Metal pipeline for
+This section records the setting when it was opt-in. It is now
+[the default](#four-row-decode-and-fp16-prefill-by-default).
+`BREEZE_MUSE_F16_PREFILL=1` enabled an experimental Metal pipeline for
 GGUF Q4_K prompt batches of 33–128 tokens. A workgroup stages a 64 × 32
 weight tile and a 32 × 32 input tile in 6 KiB of shared memory, down from
 12 KiB. Both tiles convert back to FP32 for the matrix products and
 accumulation. The model file, KV storage, serial generation and verification
 of up to 32 draft tokens stay unchanged. Rounding the inputs and weights
-can change predictions. FP32 remains the default.
+can change predictions. FP32 remained the default.
 
 For an edited prompt, the FP16 path reuses whole 128-token batches. This
 keeps the final batch on the same precision path as a fresh request.
@@ -641,7 +647,7 @@ its entire input length by the time would overstate GPU throughput.
 
 The cache is off by default. The Muse Metal `run` and `serve` workers retain
 the last successful prompt's IDs and first prediction alongside the KV buffers.
-For a changed prompt, they reuse whole matching 64-token blocks and process
+For a changed prompt, they reuse whole matching blocks (128 tokens, or 64 with FP32 prefill) and process
 a nonempty suffix to obtain the next prediction. For an exact match they
 reuse the whole prompt and recheck its prediction against the new stop list.
 No generated suffix is treated as input. A failed or cancelled generation
@@ -1095,6 +1101,101 @@ took 27.823 → 27.058, 26.113 → 25.347, 24.911 → 26.870 and
 geometric mean was 0.998×, with two pairs faster and two slower. The larger
 window also doubled logits storage without a demonstrated general gain, so
 the 32-token verification batch was retained.
+
+### Four-row decode and FP16 prefill by default
+
+**Decode.** The previous kernel converted each code to an integer vector,
+then applied scale and bias per weight before multiplying by the input. The
+new one multiplies raw codes, sums 32 of them and applies the scale and bias
+once. `unpack4x8unorm` converts four codes in one operation. Each lane covers
+four rows instead of two, and the warps of a workgroup split the columns.
+Weight layout and memory footprint are unchanged. On synthetic
+matrices the largest error against an f64 reference fell from 1.2e-6 to
+3.4e-7 of the row norm.
+
+**Dispatch size.** Speed also depends on how many warps one dispatch launches.
+On synthetic matrices about 600 warps was fastest on this 40-core GPU. Fewer
+left cores idle, and more ran slower, probably because they evict each other's
+inputs. A projection chunk is therefore capped at 19,968 rows, and the
+workgroup shape follows the projection:
+
+| Projection (columns × rows) | Rows per workgroup | Warps | Change from 32 rows, two warps |
+| --- | ---: | ---: | ---: |
+| MLP gate/up, 6,656 × 39,936 in two chunks | 64 | 2 | +19% |
+| MLP down, 19,968 × 6,656 | 32 | 3 | +15% |
+| Q/K/V/gate, 6,656 × 8,704 | 32 | 2 | unchanged |
+| Attention output, 4,096 × 6,656 | 32 | 2 | unchanged |
+
+**Norms.** The RMS norm shader now reads four values per access. In a profile
+that skipped the projections, the rest of a decode step fell from 14.6 to
+10.2 ms. With projections running, skipping the norms altogether no longer
+changed the step time.
+
+**Prefill.** naga bounds every loop, which stops Metal from unrolling the
+64-token tile's inner loops. An unrolled entry point serves the FP16 path.
+The FP32 path keeps its loops because unrolling slowed it by 5–15%.
+
+**End to end.** Four rounds of separate release processes, in varying order, ran
+2,048 input and 128 output tokens at each build's defaults, on AC power in Low
+Power Mode. The [individual runs](muse_warp_decode.csv) feed these medians. The
+middle row has the four-row kernel and FP16 prefill without the dispatch and
+norm changes.
+
+| Build | Prefill (tok/s) | Decode (tok/s) | Useful prefill (TFLOP/s) | Packed weights read in decode (GB/s) |
+| --- | ---: | ---: | ---: | ---: |
+| Previous (FP32 prefill) | 76.53 | 12.69 | 3.86 | 189 |
+| Four-row kernel, FP16 prefill | 113.22 | 13.78 | 5.70 | 206 |
+| Updated | 113.63 | 14.76 | 5.72 | 220 |
+
+Prefill rose 48% and decode 16%. Most of the prefill gain comes from the
+change of default. At 4,096 tokens the FP16 path alone went from 94.31 to
+106.37 tok/s in single runs. Two coding prompts with 128-token limits produced
+byte-identical output in the previous and updated builds. llama.cpp build 13496
+measured 147.19 tok/s for prefill and 12.33 tok/s for decode afterwards.
+
+**Distance to the ceilings.** Probes on the same machine and power mode measured
+328–356 GB/s for reads and 4.95 and 6.97 TFLOP/s for FP32 and FP16
+multiply-adds. Prefill exceeds the FP32 probe and reaches 82% of the FP16 one.
+Decode reaches 62–67% of the read probes. Against the nominal 400 GB/s and
+14.1 TFLOP/s the rates are 55% and 41%.
+
+In all four runs the first three decode steps averaged 53 ms, about 281 GB/s,
+and steps after the twentieth averaged 68 ms. The previous build slowed the
+same way, from 65 to 79 ms. The work per step barely changes over that span, so
+the GPU probably lowers its clock under sustained load. This has not been
+confirmed with clock readings or outside Low Power Mode. On synthetic matrices,
+removing the input loads made the kernel only 10–14% faster, which still left it
+well below the read probe.
+
+**Precision.** Both settings processed 640 tokens from each of 27 source and
+documentation files in this repository, then scored the next 32 positions
+with the FP32 path. All 864 most likely tokens agreed. The mean KL divergence
+was 1.6e-6 and the maximum 4.5e-4. Mean negative log-likelihood differed by
+3e-7 ± 6.5e-5. This compares the two tile formats on one checkpoint. It does
+not establish BF16 parity.
+
+**Rejected variants.**
+
+- FP16 decode arithmetic ran at 0.6–0.9 times the speed of the FP32 kernel
+  with errors about three orders of magnitude larger.
+- Repacking the 6-bit scales for cheaper extraction gave 0.79–1.00 times the
+  speed. Access-ordered weights and precomputed input sums gained 2–5%, too
+  little to justify another layout or dispatch.
+- Packing decode inputs as pairs of halves gained 1–8%, too little for the lost
+  precision. Eight rows per lane was slower on most shapes.
+- Joining each residual norm to the norm that follows it made no measurable
+  difference (60.6 ± 0.9 ms against 61.1 ± 1.0 ms per step).
+- Polling for readback every 50 µs instead of 1 ms made no measurable difference.
+- Subgroup-broadcast prefill operands ran at 0.54–0.92 times the speed of the
+  unrolled tile. 8 × 4 thread blocks and 128-token tiles were no faster.
+
+**Remaining prefill gap.** In the synthetic harness, Metal's
+`simdgroup_matrix` operations ran 3–10% faster than the unrolled FP16 tile
+with FP32 operands and up to 24% faster with FP16 operands. wgpu 26 only
+reaches them through unsafe shader passthrough, and wgpu 30 requires an
+unsafe acknowledgement of experimental features. The
+[Rust policy](../design/rust.md) forbids both. Past 2,048 positions,
+attention takes a further 10–13% of prefill time.
 
 ## Historical measurements and limits
 

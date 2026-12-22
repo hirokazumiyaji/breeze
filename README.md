@@ -35,10 +35,10 @@ The [roofline calculator](docs/results/muse_glimmer_model.md#hardware-and-worklo
 
 For follow-up questions about the same files, keep one Muse Metal process running. Use the interactive command or the local chat completions server.
 
-For faster initial processing of long Q4_K prompts, set `BREEZE_MUSE_F16_PREFILL=1`. This experimental setting rounds temporary GPU tiles to FP16 for batches above 32 tokens. Rounding can change predictions. The default keeps FP32 precision. See the [coding results](docs/results/muse_glimmer_model.md#half-precision-prefill-tiles).
+Q4_K prompt batches above 32 tokens round temporary GPU tiles to FP16 and accumulate in FP32. Rounding can change predictions, although [864 compared positions](docs/results/muse_glimmer_model.md#four-row-decode-and-fp16-prefill-by-default) agreed on every next token. Set `BREEZE_MUSE_F16_PREFILL=0` to keep FP32 tiles at about two thirds of the speed.
 
 ```sh
-BREEZE_MUSE_BACKEND=metal BREEZE_MUSE_F16_PREFILL=1 cargo run --release --locked -p breeze-cli -- run "$model" --context 32768 --max-tokens 2048 --prefix-cache
+BREEZE_MUSE_BACKEND=metal cargo run --release --locked -p breeze-cli -- run "$model" --context 32768 --max-tokens 2048 --prefix-cache
 ```
 
 Muse Metal uses [prompt lookup](docs/results/muse_glimmer_model.md#verified-prompt-lookup) automatically in `run` and `serve`. When generated text matches code in the request or earlier output, the model can verify up to 32 positions together. The benefit depends on how much code recurs. The CLI prints complete UTF-8 text as it becomes available. The standard `bench` command measures serial generation with lookup disabled.
@@ -48,7 +48,7 @@ cargo run --release --locked -p breeze-cli -- run "$model" --context 32768 --max
 cargo run --release --locked -p breeze-cli --features serve -- serve "$model" --context 32768 --prefix-cache
 ```
 
-Put stable instructions and source files first, then the changing question. With `--prefix-cache`, the worker reuses matching blocks of the last successful prompt. Blocks contain 64 tokens by default and 128 with FP16 prefill. For an identical prompt, it reuses the entire input and its first prediction. The cache stays in memory within that worker. Use it only for a trusted single-user session. At 32,768 positions, KV storage for this checkpoint grows from 0.97 to 3.25 GiB. Set `breeze_diagnostics` to `true` on a local chat request to see `cached_prompt_tokens`. The [long-context measurements](docs/results/muse_glimmer_model.md#long-coding-prompts) separate initial processing from reuse.
+Put stable instructions and source files first, then the changing question. With `--prefix-cache`, the worker reuses matching blocks of the last successful prompt. Blocks contain 128 tokens by default and 64 with FP32 prefill. For an identical prompt, it reuses the entire input and its first prediction. The cache stays in memory within that worker. Use it only for a trusted single-user session. At 32,768 positions, KV storage for this checkpoint grows from 0.97 to 3.25 GiB. Set `breeze_diagnostics` to `true` on a local chat request to see `cached_prompt_tokens`. The [long-context measurements](docs/results/muse_glimmer_model.md#long-coding-prompts) separate initial processing from reuse.
 
 ## Implementation rules
 
