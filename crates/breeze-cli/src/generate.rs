@@ -18,21 +18,16 @@ use breeze_models::qwen4::forward::Qwen4State;
 use breeze_models::qwen4::mtp::SpeculativeState;
 
 pub(crate) const PREFILL_BATCH: usize = 512;
-pub(crate) const PROMPT_BLOCK: usize = 128;
-const MIN_WIDE_BATCH: usize = 64;
+pub(crate) const PROMPT_TILE: usize = 64;
 
-/// Muse runs batches below 64 tokens on other kernels, which round differently.
-/// Giving a short tail its own batch keeps results the same when a cached
-/// prefix ends on a block boundary.
+/// Muse runs whole tiles of 64 prompt tokens on other kernels than smaller
+/// batches, which round differently. Giving the tail its own batch keeps results
+/// the same when a cached prefix ends on a tile boundary.
 pub(crate) fn next_batch(remaining: usize) -> usize {
-    if remaining > PREFILL_BATCH {
-        return PREFILL_BATCH;
-    }
-    let tail = remaining % PROMPT_BLOCK;
-    if remaining > PROMPT_BLOCK && (1..MIN_WIDE_BATCH).contains(&tail) {
-        remaining - tail
-    } else {
+    if remaining < PROMPT_TILE {
         remaining
+    } else {
+        remaining.min(PREFILL_BATCH) / PROMPT_TILE * PROMPT_TILE
     }
 }
 

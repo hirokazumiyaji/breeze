@@ -35,7 +35,7 @@ The [roofline calculator](docs/results/muse_glimmer_model.md#hardware-and-worklo
 
 For follow-up questions about the same files, keep one Muse Metal process running. Use the interactive command or the local chat completions server.
 
-Q4_K prompt batches above 32 tokens round temporary GPU tiles to FP16 and accumulate in FP32. The KV cache holds FP16 values. Rounding can change predictions, although [864 compared positions](docs/results/muse_glimmer_model.md#matrix-instructions-for-prefill) agreed on every next token. Set `BREEZE_MUSE_F16_PREFILL=0` to keep FP32 in both at about half the prompt speed.
+Q4_K prompts run in tiles of 64 tokens that round weights and inputs to FP16 and accumulate in FP32. The KV cache holds FP16 values. Rounding can change predictions, although [864 compared positions](docs/results/muse_glimmer_model.md#larger-prompt-tiles-and-matrix-attention) agreed on every next token. Set `BREEZE_MUSE_F16_PREFILL=0` to keep FP32 in both at about half the prompt speed.
 
 ```sh
 BREEZE_MUSE_BACKEND=metal cargo run --release --locked -p breeze-cli -- run "$model" --context 32768 --max-tokens 2048 --prefix-cache
@@ -48,7 +48,7 @@ cargo run --release --locked -p breeze-cli -- run "$model" --context 32768 --max
 cargo run --release --locked -p breeze-cli --features serve -- serve "$model" --context 32768 --prefix-cache
 ```
 
-Put stable instructions and source files first, then the changing question. With `--prefix-cache`, the worker reuses matching blocks of the last successful prompt. Blocks contain 128 tokens by default and 64 with FP32 prefill. For an identical prompt, it reuses the entire input and its first prediction. The cache stays in memory within that worker. Use it only for a trusted single-user session. At 32,768 positions, KV storage for this checkpoint grows from 0.50 to 1.63 GiB. Set `breeze_diagnostics` to `true` on a local chat request to see `cached_prompt_tokens`. The [long-context measurements](docs/results/muse_glimmer_model.md#long-coding-prompts) separate initial processing from reuse.
+Put stable instructions and source files first, then the changing question. With `--prefix-cache`, the worker reuses matching blocks of the last successful prompt. Blocks contain 64 tokens. For an identical prompt, it reuses the entire input and its first prediction. The cache stays in memory within that worker. Use it only for a trusted single-user session. At 32,768 positions, KV storage for this checkpoint grows from 0.50 to 1.63 GiB. Set `breeze_diagnostics` to `true` on a local chat request to see `cached_prompt_tokens`. The [long-context measurements](docs/results/muse_glimmer_model.md#long-coding-prompts) separate initial processing from reuse.
 
 ## Implementation rules
 

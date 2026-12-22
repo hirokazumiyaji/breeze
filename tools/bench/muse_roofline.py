@@ -5,7 +5,7 @@ import math
 import statistics
 from pathlib import Path
 
-PREFILL_BATCH = 128
+PREFILL_BATCH = 512
 
 
 def ceilings(config, prompt, bandwidth_gbs, fp32_tflops, generated=1):

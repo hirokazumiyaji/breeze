@@ -11,23 +11,19 @@ use breeze_models::muse_glimmer::weights::{MuseLayerWeights, MuseMatrix, MuseWei
 use breeze_models::{Checkpoint, Logits, Model, ModelError};
 
 use crate::backend::BackendError;
-use crate::generate::{PREFILL_BATCH, PROMPT_BLOCK, next_batch};
+use crate::generate::{PREFILL_BATCH, PROMPT_TILE, next_batch};
 use crate::muse_backend::{LoadedMuseParts, load_muse_parts};
 use crate::muse_metal::AffineMatrix;
 use crate::muse_tokenizer::MuseTokenizer;
 
-const PREFIX_BLOCK: usize = 64;
 const VERIFY_BATCH: usize = 32;
 const ATTENTION_TILE: u32 = 8;
 const ATTENTION_HEAD_DIM: usize = 128;
-// Smaller batches launch too few attention tiles to fill the GPU.
-const ATTENTION_FULL_BATCH: u32 = 64;
 // Attention sums exp(score) in FP32, which overflows near exp(88).
 const MAX_ATTENTION_SCORE: f32 = 64.0;
 const AFFINE_TILE: u32 = 8;
 const Q4K_TILE_ROWS: usize = 64;
 const Q4K_VEC4S_PER_BLOCK: usize = 576;
-const Q4K_WIDE_TOKENS: u32 = 64;
 // Decode slows down when one dispatch launches more warps than the GPU can hold.
 const Q4K_CHUNK_ROWS: usize = 19_968;
 // Each row takes one of the 65,535 workgroups that a dispatch allows. Multiples
@@ -223,7 +219,6 @@ fn make_bind_group<'a>(
 }
 
 struct Projection {
-    q4k: bool,
     wide: bool,
     columns: u32,
     rows: u32,
@@ -241,23 +236,16 @@ impl Projection {
         columns: usize,
         [input, packed, output, position]: [&wgpu::Buffer; 4],
     ) -> Result<Self, BackendError> {
-        let native: Option<Vec<_>> = matrices
-            .iter()
-            .map(|matrix| match matrix {
-                MuseMatrix::Gguf(m) => m.q4k_bytes(),
-                _ => None,
-            })
-            .collect();
-        let q4k = native.is_some();
+        let q4k = pipelines.native;
         let affine;
-        let mut sources = if let Some(bytes) = native {
-            bytes
+        let mut sources = if q4k {
+            matrices.iter().filter_map(|m| m.q4k_bytes()).collect()
         } else {
             affine = matrices
                 .iter()
                 .map(|m| AffineMatrix::from_muse(m, m.rows(columns)?, columns))
                 .collect::<Result<Vec<_>, BackendError>>()?;
-            affine.iter().map(AffineMatrix::bytes).collect()
+            affine.iter().map(AffineMatrix::bytes).collect::<Vec<_>>()
         };
         let rows = matrices
             .iter()
@@ -367,7 +355,6 @@ impl Projection {
             &[binding(0, input), binding(1, packed), binding(2, &params)],
         );
         Ok(Self {
-            q4k,
             wide: columns > rows,
             columns: columns as u32,
             rows: rows as u32,
@@ -389,8 +376,12 @@ struct Q4kTiles {
     medium: wgpu::ComputePipeline,
     large: wgpu::ComputePipeline,
     wide: wgpu::ComputePipeline,
-    // Converts the activations of a wide tile that reads them as packed FP16.
-    pack: Option<wgpu::ComputePipeline>,
+}
+
+struct Q4kPrompt {
+    // Converts the activations to the packed FP16 that the tile reads.
+    pack: wgpu::ComputePipeline,
+    tile: wgpu::ComputePipeline,
 }
 
 struct Attention {
@@ -400,12 +391,12 @@ struct Attention {
 }
 
 impl Attention {
-    /// Partial results that keep all cores busy. Large batches do so without
+    /// Partial results that keep all cores busy. Whole prompt tiles do so without
     /// splitting, and their results must not depend on the batch size.
     fn splits(batch: u32) -> u32 {
         if batch == 1 {
             40
-        } else if batch < ATTENTION_FULL_BATCH {
+        } else if batch < PROMPT_TILE as u32 {
             20_u32.div_ceil(batch.div_ceil(ATTENTION_TILE))
         } else {
             1
@@ -442,7 +433,9 @@ struct Pipelines {
     prefill: wgpu::ComputePipeline,
     q4k_decode: Q4kDecode,
     q4k: Q4kTiles,
-    q4k_prompt: Option<Q4kTiles>,
+    q4k_prompt: Option<Q4kPrompt>,
+    /// All projections are Q4_K.
+    native: bool,
     projection_layout: wgpu::BindGroupLayout,
     pack_layout: wgpu::BindGroupLayout,
     norm: wgpu::ComputePipeline,
@@ -459,7 +452,11 @@ struct Pipelines {
     silu_layout: wgpu::BindGroupLayout,
 }
 
-fn create_pipelines(device: &wgpu::Device, tiled: bool) -> Result<Pipelines, BackendError> {
+fn create_pipelines(
+    device: &wgpu::Device,
+    native: bool,
+    tiled: bool,
+) -> Result<Pipelines, BackendError> {
     let f16 = device.features().contains(wgpu::Features::SHADER_F16);
     let projection_layout = compute_layout(
         device,
@@ -493,8 +490,7 @@ fn create_pipelines(device: &wgpu::Device, tiled: bool) -> Result<Pipelines, Bac
         small: projection(&q4k, "prefill_tail", 8)?,
         medium: projection(&q4k, "prefill_tail", 16)?,
         large: projection(&q4k, "prefill_tail", 32)?,
-        wide: projection(&q4k, "prefill64", Q4K_WIDE_TOKENS)?,
-        pack: None,
+        wide: projection(&q4k, "prefill64", PROMPT_TILE as u32)?,
     };
     let pack_layout = compute_layout(
         device,
@@ -504,15 +500,11 @@ fn create_pipelines(device: &wgpu::Device, tiled: bool) -> Result<Pipelines, Bac
             uniform_entry(2),
         ],
     );
-    let q4k_prompt = if f16 {
-        let source = format!("enable f16;\nalias TileScalar = f16;\n{Q4K_SOURCE}");
+    let q4k_prompt = if f16 && native {
         let shader = breeze_msl::q4k_prefill(device);
-        Some(Q4kTiles {
-            small: projection(&source, "prefill_tail", 8)?,
-            medium: projection(&source, "prefill_tail", 16)?,
-            large: projection(&source, "prefill_tail", 32)?,
-            wide: module_pipeline(device, &shader, "prefill", &projection_layout),
-            pack: Some(compute_pipeline(device, PACK_SOURCE, "pack", &pack_layout)?),
+        Some(Q4kPrompt {
+            pack: compute_pipeline(device, PACK_SOURCE, "pack", &pack_layout)?,
+            tile: module_pipeline(device, &shader, "prefill", &projection_layout),
         })
     } else {
         None
@@ -608,6 +600,7 @@ fn create_pipelines(device: &wgpu::Device, tiled: bool) -> Result<Pipelines, Bac
         q4k_decode,
         q4k,
         q4k_prompt,
+        native,
         decode,
         prefill,
         projection_layout,
@@ -726,19 +719,32 @@ impl GpuRunner {
         capacity: usize,
         prefix_cache: bool,
     ) -> Result<Self, BackendError> {
-        let f16 = matches!(lm_head, MuseMatrix::Gguf(_))
-            && std::env::var("BREEZE_MUSE_F16_PREFILL").as_deref() != Ok("0");
-        let (device, queue) = open_device(f16)?;
         let hidden = config.hidden_size();
         let intermediate = config.intermediate_size();
         let vocab = config.vocab_size();
         let head_dim = config.head_dim();
         let num_heads = config.num_attention_heads();
         let num_kv_heads = config.num_key_value_heads();
+        let native = layers
+            .iter()
+            .flat_map(MuseLayerWeights::matrices)
+            .chain([lm_head])
+            .all(|matrix| matrix.q4k_bytes().is_some());
         let heads_per_kv = num_heads / num_kv_heads;
         let tiled =
             head_dim == ATTENTION_HEAD_DIM && heads_per_kv.is_multiple_of(ATTENTION_TILE as usize);
-        let pipelines = create_pipelines(&device, tiled)?;
+        let whole_tiles = [hidden, intermediate, num_kv_heads * head_dim]
+            .iter()
+            .all(|rows| rows.is_multiple_of(Q4K_TILE_ROWS));
+        if native && !(tiled && whole_tiles) {
+            return Err(BackendError::Budget(String::from(
+                "Q4_K Muse weights on Metal require 128-channel heads, KV heads that serve \
+                 multiples of 8 query heads, and matrices with multiples of 64 rows",
+            )));
+        }
+        let f16 = std::env::var("BREEZE_MUSE_F16_PREFILL").as_deref() != Ok("0");
+        let (device, queue) = open_device(f16)?;
+        let pipelines = create_pipelines(&device, native, tiled)?;
         if head_dim > 128 || !head_dim.is_multiple_of(4) {
             return Err(BackendError::Budget(String::from(
                 "Muse Metal requires a head width up to 128 that is a multiple of 4",
@@ -1092,56 +1098,53 @@ fn record_pass(
 }
 
 fn record_op(pass: &mut wgpu::ComputePass<'_>, pipelines: &Pipelines, op: &Projection, batch: u32) {
-    let dispatch = |pass: &mut wgpu::ComputePass<'_>, pipeline, rows_per_group, groups| {
-        for (bind, rows) in &op.chunks {
-            record_pass(pass, pipeline, bind, rows.div_ceil(rows_per_group), groups);
-        }
-    };
-    if !op.q4k {
-        if batch < 4 {
-            dispatch(pass, &pipelines.decode, 1, batch);
+    if !pipelines.native {
+        let (pipeline, tile) = if batch < 4 {
+            (&pipelines.decode, 1)
         } else {
-            dispatch(pass, &pipelines.prefill, 1, batch.div_ceil(AFFINE_TILE));
+            (&pipelines.prefill, AFFINE_TILE)
+        };
+        for (bind, count) in &op.chunks {
+            record_pass(pass, pipeline, bind, *count, batch.div_ceil(tile));
         }
         return;
     }
     let tile_rows = Q4K_TILE_ROWS as u32;
+    if let Some(prompt) = pipelines
+        .q4k_prompt
+        .as_ref()
+        .filter(|_| batch >= PROMPT_TILE as u32)
+    {
+        let tiles = batch.div_ceil(PROMPT_TILE as u32);
+        let groups = tiles * PROMPT_TILE as u32 / 8;
+        record_pass(pass, &prompt.pack, &op.pack, op.columns / 256, groups);
+        record_pass(pass, &prompt.tile, &op.packed, op.rows / tile_rows, tiles);
+        return;
+    }
     if batch < 4 {
         let decode = &pipelines.q4k_decode;
-        for (bind, rows) in &op.chunks {
-            let (pipeline, rows_per_group) = if *rows > Q4K_CHUNK_ROWS as u32 / 2 {
+        for (bind, count) in &op.chunks {
+            let (pipeline, rows_per_group) = if *count > Q4K_CHUNK_ROWS as u32 / 2 {
                 (&decode.tall, tile_rows)
             } else if op.wide {
                 (&decode.wide, 32)
             } else {
                 (&decode.square, 32)
             };
-            record_pass(pass, pipeline, bind, rows.div_ceil(rows_per_group), batch);
+            record_pass(pass, pipeline, bind, count.div_ceil(rows_per_group), batch);
         }
         return;
     }
-    let whole_tiles = op.rows.is_multiple_of(tile_rows);
-    // Keep one precision across the whole batch, including a short final tile.
-    let tiles = match &pipelines.q4k_prompt {
-        Some(prompt) if whole_tiles && batch as usize > VERIFY_BATCH => prompt,
-        _ => &pipelines.q4k,
+    let tiles = &pipelines.q4k;
+    let tile = match batch {
+        ..=8 => &tiles.small,
+        9..=16 => &tiles.medium,
+        17..=32 => &tiles.large,
+        _ => &tiles.wide,
     };
-    // A wide tile costs less than two smaller ones, even when it is not full.
-    let wide = (batch + Q4K_WIDE_TOKENS / 2 - 1) / Q4K_WIDE_TOKENS;
-    if wide > 0 {
-        if let Some(pack) = &tiles.pack {
-            let groups = wide * Q4K_WIDE_TOKENS / 8;
-            record_pass(pass, pack, &op.pack, op.columns / 256, groups);
-            record_pass(pass, &tiles.wide, &op.packed, op.rows / tile_rows, wide);
-        } else {
-            dispatch(pass, &tiles.wide, tile_rows, wide);
-        }
-    }
-    match batch.saturating_sub(wide * Q4K_WIDE_TOKENS) {
-        0 => {}
-        1..=8 => dispatch(pass, &tiles.small, tile_rows, 1),
-        9..=16 => dispatch(pass, &tiles.medium, tile_rows, 1),
-        _ => dispatch(pass, &tiles.large, tile_rows, 1),
+    for (bind, count) in &op.chunks {
+        let groups = count.div_ceil(tile_rows);
+        record_pass(pass, tile, bind, groups, batch.div_ceil(PROMPT_TILE as u32));
     }
 }
 
@@ -1329,18 +1332,12 @@ impl MuseGpuModel {
             capacity,
             prefix_cache,
         )?;
-        // A cache hit must not change which tail tokens use full precision.
-        let block = if runner.pipelines.q4k_prompt.is_some() {
-            PROMPT_BLOCK
-        } else {
-            PREFIX_BLOCK
-        };
         Ok(Self {
             config,
             embed: embed_tokens,
             runner,
             capacity,
-            prefix_block: prefix_cache.then_some(block),
+            prefix_block: prefix_cache.then_some(PROMPT_TILE),
         })
     }
 
