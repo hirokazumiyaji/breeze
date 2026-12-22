@@ -21,7 +21,10 @@ const VERIFY_BATCH: usize = 32;
 const AFFINE_TILE: u32 = 8;
 const Q4K_TILE_ROWS: usize = 64;
 const Q4K_VEC4S_PER_BLOCK: usize = 576;
+// Decode slows down when one dispatch launches more warps than the GPU can hold.
+const Q4K_CHUNK_ROWS: usize = 19_968;
 const Q4K_SOURCE: &str = include_str!("../shaders/q4k.wgsl");
+const Q4K_DECODE_SOURCE: &str = include_str!("../shaders/q4k_decode.wgsl");
 const AFFINE_SOURCE: &str = include_str!("../shaders/affine4.wgsl");
 const RMS_NORM_SOURCE: &str = include_str!("../shaders/rms_norm.wgsl");
 const QK_ROPE_KV_SOURCE: &str = include_str!("../shaders/qk_rope_kv.wgsl");
@@ -193,6 +196,7 @@ fn make_bind_group<'a>(
 
 struct Projection {
     q4k: bool,
+    wide: bool,
     chunks: Vec<(wgpu::BindGroup, u32)>,
 }
 
@@ -242,6 +246,7 @@ impl Projection {
                 )));
             }
             // Chunks must start on a 64-row tile boundary.
+            max_rows = max_rows.min(Q4K_CHUNK_ROWS);
             max_rows -= max_rows % Q4K_TILE_ROWS;
             if max_rows == 0 {
                 max_rows = rows;
@@ -331,8 +336,18 @@ impl Projection {
             );
             chunks.push((bind, count as u32));
         }
-        Ok(Self { chunks, q4k })
+        Ok(Self {
+            chunks,
+            q4k,
+            wide: columns > rows,
+        })
     }
+}
+
+struct Q4kDecode {
+    tall: wgpu::ComputePipeline,
+    square: wgpu::ComputePipeline,
+    wide: wgpu::ComputePipeline,
 }
 
 struct Q4kTiles {
@@ -346,7 +361,7 @@ struct Q4kTiles {
 struct Pipelines {
     decode: wgpu::ComputePipeline,
     prefill: wgpu::ComputePipeline,
-    q4k_decode: wgpu::ComputePipeline,
+    q4k_decode: Q4kDecode,
     q4k: Q4kTiles,
     q4k_prompt: Option<Q4kTiles>,
     projection_layout: wgpu::BindGroupLayout,
@@ -379,7 +394,17 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
     let decode = projection(AFFINE_SOURCE, "project", 1)?;
     let prefill = projection(AFFINE_SOURCE, "project", AFFINE_TILE)?;
     let q4k = format!("alias TileScalar = f32;\n{Q4K_SOURCE}");
-    let q4k_decode = projection(&q4k, "decode", 32)?;
+    let q4k_decode = |rows: u32, warps: u32| {
+        let source = format!(
+            "{q4k}\n{Q4K_DECODE_SOURCE}\nconst DECODE_ROWS: u32 = {rows}u;\nconst DECODE_WARPS: u32 = {warps}u;"
+        );
+        projection(&source, "decode", 32)
+    };
+    let q4k_decode = Q4kDecode {
+        tall: q4k_decode(64, 2)?,
+        square: q4k_decode(32, 2)?,
+        wide: q4k_decode(32, 3)?,
+    };
     let tiles = |source: &str| -> Result<Q4kTiles, BackendError> {
         Ok(Q4kTiles {
             small: projection(source, "prefill_tail", 8)?,
@@ -891,7 +916,17 @@ fn record_op(pass: &mut wgpu::ComputePass<'_>, pipelines: &Pipelines, op: &Proje
         return;
     }
     if batch < 4 {
-        dispatch(&pipelines.q4k_decode, 8, batch);
+        let decode = &pipelines.q4k_decode;
+        for (bind, rows) in &op.chunks {
+            let (pipeline, rows_per_group) = if *rows > Q4K_CHUNK_ROWS as u32 / 2 {
+                (&decode.tall, 64)
+            } else if op.wide {
+                (&decode.wide, 32)
+            } else {
+                (&decode.square, 32)
+            };
+            record_pass(pass, pipeline, bind, rows.div_ceil(rows_per_group), batch);
+        }
         return;
     }
     // Keep one precision across the whole batch, including a short final tile.

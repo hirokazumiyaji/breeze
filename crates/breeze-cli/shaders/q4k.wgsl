@@ -53,12 +53,6 @@ fn column(k: u32) -> u32 {
     return (k / 2u) * 16u + (k & 1u) * 4u;
 }
 
-fn pair_dot(a: u32, b: u32, f0: Factors, f1: Factors, base: u32) -> vec2<f32> {
-    let lo = mat2x4<f32>(low(a, f0), low(b, f1));
-    let hi = mat2x4<f32>(high(a, f0), high(b, f1));
-    return transpose(lo) * x[base] + transpose(hi) * x[base + 8u];
-}
-
 fn header_slot(within: u32) -> u32 {
     return (within / 8u) * 8u + (within & 1u) * 4u + (within % 8u) / 2u;
 }
@@ -66,48 +60,6 @@ fn header_slot(within: u32) -> u32 {
 fn code_slot(within: u32, plane: u32) -> u32 {
     return CODE_PLANE + (within / 8u) * 64u + (within & 1u) * 32u + plane * 4u
         + (within % 8u) / 2u;
-}
-
-@compute @workgroup_size(32)
-fn decode(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(subgroup_id) subgroup: u32,
-    @builtin(subgroup_invocation_id) lane: u32,
-    @builtin(subgroup_size) width: u32,
-) {
-    let blocks = params.columns / 256u;
-    // Interleave four pairs of rows so each group of four lanes can reuse one input slice.
-    let row = wg.x * 8u + (lane % 4u) * 2u;
-    let part = lane / 4u;
-    let lanes = min(width, 32u);
-    let local = min(row, params.chunk_rows - 1u);
-    let tile_base = (local / TILE_ROWS) * blocks * VEC4S_PER_BLOCK;
-    let within = local % TILE_ROWS;
-    let next = select(within, within + 1u, row + 1u < params.chunk_rows);
-    var acc = vec2<f32>(0.0);
-    for (var k = part; k < params.columns / 32u; k += lanes / 4u) {
-        let base = tile_base + (k / 8u) * VEC4S_PER_BLOCK;
-        let group = (k / 2u) & 3u;
-        let f0 = factors(weights[base + header_slot(within)], group);
-        let f1 = factors(weights[base + header_slot(next)], group);
-        let a = weights[base + code_slot(within, k & 7u)];
-        let b = weights[base + code_slot(next, k & 7u)];
-        let input_base = wg.y * (params.columns / 4u) + column(k);
-        acc += pair_dot(a.x, b.x, f0, f1, input_base);
-        acc += pair_dot(a.y, b.y, f0, f1, input_base + 1u);
-        acc += pair_dot(a.z, b.z, f0, f1, input_base + 2u);
-        acc += pair_dot(a.w, b.w, f0, f1, input_base + 3u);
-    }
-    for (var step = lanes / 2u; step >= 4u; step /= 2u) {
-        acc += subgroupShuffleXor(acc, step);
-    }
-    if (subgroup == 0u && part == 0u && row < params.chunk_rows) {
-        let dst = wg.y * params.rows + params.first_row + row;
-        output[dst] = acc.x;
-        if (row + 1u < params.chunk_rows) {
-            output[dst + 1u] = acc.y;
-        }
-    }
 }
 
 const ROWS = 64u;
