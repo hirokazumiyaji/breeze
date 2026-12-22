@@ -1,3 +1,53 @@
+struct Params {
+    columns: u32,
+    rows: u32,
+    first_row: u32,
+    chunk_rows: u32,
+}
+
+// Weights are stored in 64-row tiles. Each tile is split into eight groups of
+// eight rows. Headers are ordered even rows then odd rows within each group.
+// Codes are ordered by group, row parity, code index and row pair, so the 32
+// lanes of a decode warp read one contiguous 512-byte region for each row of
+// its row pair.
+//
+// Two code words hold 64 columns of a row, the first 32 in the low nibbles.
+// Each eight bytes hold two neighboring columns of all four 8-column groups,
+// which are the codes that a lane needs to fill its share of 8 by 8 matrices.
+const TILE_ROWS: u32 = 64u;
+const VEC4S_PER_BLOCK: u32 = 576u;
+const CODE_PLANE: u32 = 64u;
+@group(0) @binding(0) var<storage, read> weights: array<vec4<u32>>;
+@group(0) @binding(1) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
+@group(0) @binding(3) var<uniform> params: Params;
+
+struct Factors {
+    scale: vec2<f32>,
+    bias: vec2<f32>,
+}
+
+fn factors(header: vec4<u32>, group: u32) -> Factors {
+    let d = unpack2x16float(header.x);
+    let shift = (group & 1u) * 16u;
+    let s = header.y >> shift;
+    let m = header.z >> shift;
+    let sm = header.w >> shift;
+    let scales = select(s & 0x3f3fu, (sm & 0x0f0fu) | ((s >> 2u) & 0x3030u), group >= 2u);
+    let mins = select(m & 0x3f3fu, ((sm >> 4u) & 0x0f0fu) | ((m >> 2u) & 0x3030u), group >= 2u);
+    return Factors(d.x * vec2<f32>(f32(scales & 63u), f32(scales >> 8u)),
+                   d.y * vec2<f32>(f32(mins & 63u), f32(mins >> 8u)));
+}
+
+fn header_slot(within: u32) -> u32 {
+    return (within / 8u) * 8u + (within & 1u) * 4u + (within % 8u) / 2u;
+}
+
+fn code_slot(within: u32, plane: u32) -> u32 {
+    return CODE_PLANE + (within / 8u) * 64u + (within & 1u) * 32u + plane * 4u
+        + (within % 8u) / 2u;
+}
+
 // Unorm conversion scales each byte by 1/255 in the same operation as the
 // unpack. The caller folds the inverse into the group scale.
 fn code_dot(a: vec4<u32>, b: vec4<u32>, mask: u32, x0: mat4x4<f32>, x1: mat4x4<f32>) -> f32 {

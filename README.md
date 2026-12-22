@@ -35,7 +35,7 @@ The [roofline calculator](docs/results/muse_glimmer_model.md#hardware-and-worklo
 
 For follow-up questions about the same files, keep one Muse Metal process running. Use the interactive command or the local chat completions server.
 
-Q4_K prompts run in tiles of 64 tokens that round weights and inputs to FP16 and accumulate in FP32. The KV cache holds FP16 values. Rounding can change predictions, although [864 compared positions](docs/results/muse_glimmer_model.md#larger-prompt-tiles-and-matrix-attention) agreed on every next token. Set `BREEZE_MUSE_F16_PREFILL=0` to keep FP32 in both at about half the prompt speed.
+Q4_K prompts run in tiles of 64 tokens that round weights and inputs to FP16 and accumulate in FP32. The KV cache holds FP16 values. Rounding can change predictions, although [864 compared positions](docs/results/muse_glimmer_model.md#larger-prompt-tiles-and-matrix-attention) agreed on every next token. Set `BREEZE_MUSE_F16_PREFILL=0` to keep FP32 in both at 63% of the prompt speed.
 
 ```sh
 BREEZE_MUSE_BACKEND=metal cargo run --release --locked -p breeze-cli -- run "$model" --context 32768 --max-tokens 2048 --prefix-cache

@@ -50,7 +50,9 @@
   Q4_K projections into mapped weight buffers as lane-ordered 64-row tiles.
   Headers are grouped by eight rows with even rows before odd rows; each code
   plane is ordered so a decode warp reads one contiguous 512-byte region for
-  each row of its row pair. The prefill shader reads the same tiles.
+  each row of its row pair. Every eight bytes hold two neighboring columns of
+  each of the four 8-column groups, and the kernels that write projection inputs
+  use the same order. All projection kernels read the same tiles.
   Q/K/V/gate and MLP gate/up are fused, and each projection has one weights
   buffer. A model with matrices in other formats uses affine4 throughout.
   Embeddings retain the source representation.
@@ -58,19 +60,18 @@
   parsing runs concurrently with weight loading. Layers retain
   their original order. Each GPU submission processes up to 512 tokens.
   Whole tiles of 64 prompt tokens and the rest of a prompt run in separate
-  batches. Below four tokens, a Q4_K workgroup computes 32 or 64 rows with two or
+  batches. For a single token, a Q4_K workgroup computes 32 or 64 rows with two or
   three warps, chosen from the projection's shape.
   Every lane scores four rows against one read of its inputs, and the
   warps split the columns. Codes are multiplied and summed before the group
   scale and bias apply. Subgroup shuffles and shared memory combine the
   partial sums in f32.
-  Batches of 4 to 63 tokens share decoded weights in one FP32 tile of 64 output
-  rows by 8, 16, 32 or 64 tokens. The high nibbles stay in their original bit
-  positions, with their scale divided by 16.
 - Whole prompt tiles run on a [Metal
   kernel](#larger-prompt-tiles-and-matrix-attention) that works in FP16 and
-  reads activations packed as FP16. `BREEZE_MUSE_F16_PREFILL=0` replaces it with
-  an FP32 tile in WGSL.
+  reads activations packed as FP16. Smaller batches use [another Metal
+  kernel](#small-batches-on-matrix-instructions), which computes 16 rows for
+  eight tokens in FP32. With `BREEZE_MUSE_F16_PREFILL=0` it covers whole prompt
+  tiles too.
 - Each layer writes the batch's keys and values before applying causal
   attention. By default, sliding layers keep the window plus up to 512 positions so
   the last write cannot overwrite a key still needed by the first query.
@@ -1441,6 +1442,50 @@ Reading the next codes one step ahead did not help these tiles, and neither did
 limiting how many workgroups run at once. For decode, spare workgroups read the
 next weights into the system cache while the norms and attention ran. That saved
 at most 0.2 of 43.9 ms.
+
+### Small batches on matrix instructions
+
+Checking a draft takes a batch of a few tokens, and most prompts end with one. The
+WGSL tiles needed more time for eight tokens than five decode steps take. A Metal
+kernel now runs every batch between a single token and a whole prompt tile.
+
+Times at position 2,048, including readback. They are means of two
+[rounds](muse_small_batches.csv), each the median of six repeats:
+
+| Tokens | WGSL tiles (ms) | Metal kernel (ms) |
+| ---: | ---: | ---: |
+| 1 | 43.6 | 43.8 |
+| 2 | 55.8 | 48.3 |
+| 4 | 245.7 | 48.6 |
+| 8 | 243.9 | 48.9 |
+| 16 | 231.6 | 87.6 |
+| 24 | 384.4 | 128.6 |
+| 32 | 386.1 | 168.1 |
+| 48 | 650.2 | 250.4 |
+| 63 | 655.0 | 331.4 |
+
+Eight tokens take only 12% longer than one, because they share each read of the
+weights. Every further eight add about 40 ms, so drafts should not be longer.
+
+A workgroup computes 16 rows for eight tokens. Each of its 13 SIMD groups takes
+every 13th block of 256 columns, unpacks the codes in registers and multiplies
+them as 8 × 8 matrices. The partial sums meet once, at the end.
+
+- **No staging.** The WGSL tiles copy each step's weights to workgroup memory
+  behind a barrier, so all threads wait for the slowest read. SIMD groups without
+  shared data only wait for their own.
+- **Matching orders.** An 8 × 8 matrix is spread over the lanes of a SIMD group.
+  Codes and inputs are stored so that each lane finds its share at consecutive
+  addresses.
+
+**FP32 prompts.** Whole prompt tiles run on this kernel with
+`BREEZE_MUSE_F16_PREFILL=0`. That reaches 162 tok/s for 2,048 tokens. The FP32 tile
+in WGSL reached 129. Over the same 864 positions as above, the mean KL divergence
+between the old and the new FP32 kernels was 5e-11.
+
+**Rejected.** A tile of 32 rows that staged its weights one step ahead took 67 ms
+for eight tokens. Exact integer codes in FP16 were slower and needed twice the
+code. A tile of 16 tokens was no faster than two of eight.
 
 ## Historical measurements and limits
 
