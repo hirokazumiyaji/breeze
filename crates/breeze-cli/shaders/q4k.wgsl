@@ -15,6 +15,10 @@ struct Batch {
 // Codes are ordered by group, row parity, code index and row pair, so the 32
 // lanes of a decode warp read one contiguous 512-byte region for each row of
 // its row pair.
+//
+// Two code words hold 64 columns of a row, the first 32 in the low nibbles.
+// Each eight bytes hold two neighboring columns of all four 8-column groups,
+// which are the codes that a lane needs to fill its share of 8 by 8 matrices.
 const TILE_ROWS: u32 = 64u;
 const VEC4S_PER_BLOCK: u32 = 576u;
 const CODE_PLANE: u32 = 64u;

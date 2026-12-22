@@ -9,7 +9,7 @@ struct Params {
 @group(0) @binding(2) var<storage, read> residual_in: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> pre_weight: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> hidden: array<vec4<f32>>;
-@group(0) @binding(5) var<storage, read_write> output: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> output: array<f32>;
 @group(0) @binding(6) var<uniform> params: Params;
 
 // Apple GPUs run 32 lanes per warp.
@@ -22,6 +22,7 @@ var<workgroup> partials: array<vec4<f32>, 16>;
 // Both norms therefore need only one reduction.
 @compute @workgroup_size(512)
 fn rms_norm_pair(
+    @builtin(num_workgroups) grid: vec3<u32>,
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) tid: u32,
     @builtin(subgroup_id) group: u32,
@@ -53,6 +54,11 @@ fn rms_norm_pair(
     for (var i = tid; i < width; i += 512u) {
         let value = input[base + i] * (post_weight[i] + 1.0) * post + residual_in[base + i];
         hidden[base + i] = value;
-        output[base + i] = value * pre * (pre_weight[i] + 1.0);
+        let normed = value * pre * (pre_weight[i] + 1.0);
+        let slots = input_slots(grid.y, wg.y, i * 4u, params.n);
+        output[slots.x] = normed.x;
+        output[slots.y] = normed.y;
+        output[slots.z] = normed.z;
+        output[slots.w] = normed.w;
     }
 }

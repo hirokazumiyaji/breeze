@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// attention() in lib.rs defines Cached ahead of this source.
+// attention() in lib.rs defines Cached and LANES ahead of this source.
 typedef vec<Cached, 2> Cached2;
 typedef vec<Cached, 4> Cached4;
 
@@ -196,6 +196,12 @@ kernel void merge_attention(
         const uint head = own.head + (pair * 2 + odd) * own.head_step;
         const uint channel = head * HEAD_DIM + simdgroup * 32 + c * 8 + r;
         const float open = 1.0f + exp(-gate[token * gate_row + params.q_dim + 2 * params.kv_dim + channel]);
-        output[token * params.q_dim + channel] = (i < 4 ? low[i] : high[i - 4]) / total[odd] / open;
+        uint slot = token * params.q_dim + channel;
+        if (LANES) {
+            // The order that lanes.wgsl describes.
+            const uint block = head * HEAD_DIM + simdgroup * 32;
+            slot = batch.tokens == 1 ? block + r / 2 * 8 + c * 2 + r % 2 : (group.y * params.q_dim + block + lane) * 8 + i;
+        }
+        output[slot] = (i < 4 ? low[i] : high[i - 4]) / total[odd] / open;
     }
 }

@@ -163,7 +163,8 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
             tie_word_embeddings: false,
             vocab_size: 17,
             hidden_size: 256,
-            intermediate_size: 512,
+            // More column blocks than a small-batch workgroup has simdgroups.
+            intermediate_size: 14 * 256,
             num_hidden_layers: 2,
             num_attention_heads: 16,
             num_key_value_heads: 2,
@@ -213,9 +214,9 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
                     v_proj: matrix(256, 256),
                     attention_gate: matrix(2048, 256),
                     o_proj: matrix(256, 2048),
-                    mlp_gate: matrix(512, 256),
-                    mlp_up: matrix(512, 256),
-                    mlp_down: matrix(256, 512),
+                    mlp_gate: matrix(14 * 256, 256),
+                    mlp_up: matrix(14 * 256, 256),
+                    mlp_down: matrix(256, 14 * 256),
                 })
                 .collect(),
         }

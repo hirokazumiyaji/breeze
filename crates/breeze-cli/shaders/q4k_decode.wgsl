@@ -12,6 +12,7 @@ fn code_dot(a: vec4<u32>, b: vec4<u32>, mask: u32, x0: mat4x4<f32>, x1: mat4x4<f
     return dot(sum, vec4<f32>(1.0));
 }
 
+// The inputs are stored in the order of the codes, see lanes.wgsl.
 fn inputs(i: u32) -> mat4x4<f32> {
     return mat4x4<f32>(x[i], x[i + 1u], x[i + 2u], x[i + 3u]);
 }
@@ -62,7 +63,7 @@ fn decode(
     for (var pair = part; pair < params.columns / 64u; pair += PARTS) {
         let base = tile_base + (pair / 4u) * VEC4S_PER_BLOCK;
         let group = pair & 3u;
-        let input_base = wg.y * (params.columns / 4u) + pair * 16u;
+        let input_base = pair * 16u;
         let low0 = inputs(input_base);
         let low1 = inputs(input_base + 4u);
         let high0 = inputs(input_base + 8u);
@@ -86,7 +87,7 @@ fn decode(
         for (var i = 1u; i < DECODE_WARPS; i++) {
             acc += partials[i * ROW_GROUPS + lane];
         }
-        let dst = wg.y * params.rows + params.first_row + row;
+        let dst = params.first_row + row;
         for (var r = 0u; r < 4u && row + r < params.chunk_rows; r++) {
             output[dst + r] = acc[r];
         }
