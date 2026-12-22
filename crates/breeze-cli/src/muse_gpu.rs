@@ -891,7 +891,7 @@ fn record_op(pass: &mut wgpu::ComputePass<'_>, pipelines: &Pipelines, op: &Proje
         return;
     }
     if batch < 4 {
-        dispatch(&pipelines.q4k_decode, 8, batch);
+        dispatch(&pipelines.q4k_decode, 32, batch);
         return;
     }
     // Keep one precision across the whole batch, including a short final tile.
