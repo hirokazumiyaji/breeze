@@ -14,7 +14,7 @@ use breeze_metal as _;
 use breeze_models::{Model, ModelError};
 
 use crate::backend::{BackendError, load_source_with_budget, load_source_with_hardware};
-use crate::generate::PREFILL_BATCH;
+use crate::generate::next_batch;
 use crate::json::{JsonValue, OrderedJson};
 use crate::muse_backend::{is_muse_model, load_muse};
 use crate::muse_tokenizer::stop_token_ids as muse_stop_token_ids;
@@ -562,13 +562,15 @@ fn run_iteration<M: Model>(
     let mut stop_reason = "length";
     let mut first = None;
     let mut prefill_tokens = 0_usize;
-    for chunk in prompt.chunks(PREFILL_BATCH) {
+    while prefill_tokens < prompt.len() {
         if cancel.load(Ordering::SeqCst) {
             status = "cancelled";
             stop_reason = "cancel";
             break;
         }
-        if prefill_tokens + chunk.len() == prompt.len() {
+        let rest = &prompt[prefill_tokens..];
+        let chunk = &rest[..next_batch(rest.len())];
+        if chunk.len() == rest.len() {
             first = Some(model.advance_greedy(&mut state, chunk)?);
         } else {
             model.prefill(&mut state, chunk)?;

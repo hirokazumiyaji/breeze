@@ -247,6 +247,17 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
             assert!((a - b).abs() < 5e-5, "split at {split}: {a} vs {b}");
         }
     }
+    let long: Vec<_> = (0..320).map(|i| (i * 5 + i / 11) % 17).collect();
+    for length in [257, 300, 320] {
+        let mut state = gpu.start().unwrap();
+        let cold = gpu.advance(&mut state, &long[..length]).unwrap();
+        for cached in [128, 256] {
+            let mut state = gpu.start().unwrap();
+            gpu.prefill(&mut state, &long[..cached]).unwrap();
+            let warm = gpu.advance(&mut state, &long[cached..length]).unwrap();
+            assert_eq!(cold.values(), warm.values(), "{length} after {cached}");
+        }
+    }
     let mut state = gpu.start().unwrap();
     let mut expected = vec![gpu.advance_greedy(&mut state, &ids).unwrap()];
     for i in 0..33 {

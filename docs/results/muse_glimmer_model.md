@@ -1273,8 +1273,8 @@ these rates in Low Power Mode:
 
 The decode kernel starts at about 96% of the read probe and settles at about
 77%. Removing wgpu's bounds checks and loop limits made no clear difference on
-any projection shape. The drop points to a power or clock limit, but no run has
-been made with Low Power Mode off.
+any projection shape. [Turning Low Power Mode off](#full-power-measurements)
+removed the drop.
 
 **Precision.** With the final kernels, FP32 and FP16 prefill processed 640
 tokens from each of 27 source and documentation files, then scored the next 32
@@ -1285,6 +1285,61 @@ before this series.
 
 **Rejected variants.** FP32 operands kept about half of the gain. Tiles of
 64 tokens, 64-column steps and staging one step ahead were no faster.
+
+### Full-power measurements
+
+With Low Power Mode off, the synthetic decode kernel held 340–359 GB/s for the
+whole run and the read probe 366–372 GB/s. Low Power Mode therefore explains the
+sustained drop. Repeated runs also agree to within about 0.1 ms per decode step,
+which exposed costs that were lost in noise before.
+
+**Fixed decode costs.** These changes cut a step from 47.38 to 44.88 ms in
+interleaved runs. Projections alone take about 41 ms.
+
+| Change | Saved per step |
+| --- | ---: |
+| Poll for completion every 50 µs; wgpu's blocking wait sleeps for 1 ms | 1.35 ms |
+| Fuse each residual norm with the norm that follows it | 0.71 ms |
+| Submit the first layer before recording the others | 0.44 ms |
+
+The first two had shown no measurable gain in Low Power Mode.
+
+**Prompt batches of 512 tokens.** Each dispatch leaves cores idle at its end, so
+fewer, larger dispatches are faster. On synthetic matrices, 512 tokens ran 6–12%
+faster than 128. A final part of fewer than 64 tokens past a 128-token block
+gets its own batch, and attention now sums keys in blocks at fixed positions. As
+a result a cached 128-token prefix gives bit-identical logits to a cold run.
+Activation buffers grow from about 60 to 240 MB.
+
+Four alternating rounds with 2,048 input and 128 output tokens, on AC power with
+Low Power Mode off, gave these medians
+([individual runs](muse_warp_decode.csv), rounds 9–12):
+
+| Build | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: |
+| Before this series | 113.25 | 19.43 |
+| Matrix kernel | 201.80 | 20.59 |
+| Updated | 214.88 | 21.84 |
+| llama.cpp build 13496 | 215.26 | 22.23 |
+
+Prefill matches llama.cpp and decode is 2% slower. llama-bench decodes from an
+empty context, while Breeze decodes after the 2,048-token prompt.
+
+**Distance to the ceilings.** Decode reads about 326 GB/s of weights, 88% of the
+read probe. Prefill runs at 10.8 TFLOP/s, 77% of the nominal 14.1 TFLOP/s. The
+matrix operations alone, without unpacking or barriers, reached 11.2–12.2
+TFLOP/s on synthetic matrices. The largest remaining costs outside the
+projections are attention, at 1.8–2.0 ms per decode step and 4–10% of prefill,
+and the norms.
+
+**Precision.** The 864-position comparison again agreed on every most likely
+token, with a mean KL divergence of 4.2e-7 and a maximum of 3.9e-5. Both coding
+prompts still matched the output from before this series.
+
+**Rejected.** Attention on `simdgroup_matrix` was up to three times slower when
+it reread queries for every key block. The best variant took 5% less attention
+time at 512 tokens, about 0.5% of prefill, which does not justify a second Metal
+kernel.
 
 ## Historical measurements and limits
 

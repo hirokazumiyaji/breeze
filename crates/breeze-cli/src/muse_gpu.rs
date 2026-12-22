@@ -11,13 +11,14 @@ use breeze_models::muse_glimmer::weights::{MuseLayerWeights, MuseMatrix, MuseWei
 use breeze_models::{Checkpoint, Logits, Model, ModelError};
 
 use crate::backend::BackendError;
-use crate::generate::PREFILL_BATCH;
+use crate::generate::{PREFILL_BATCH, PROMPT_BLOCK, next_batch};
 use crate::muse_backend::{LoadedMuseParts, load_muse_parts};
 use crate::muse_metal::AffineMatrix;
 use crate::muse_tokenizer::MuseTokenizer;
 
 const PREFIX_BLOCK: usize = 64;
 const VERIFY_BATCH: usize = 32;
+const MAX_ATTENTION_SPLITS: usize = 63;
 const AFFINE_TILE: u32 = 8;
 const Q4K_TILE_ROWS: usize = 64;
 const Q4K_VEC4S_PER_BLOCK: usize = 576;
@@ -1073,7 +1074,7 @@ impl GpuRunner {
     ) -> Result<Vec<f32>, BackendError> {
         // One partial needs a head vector and two scalars, at most two spare batch rows.
         let splits = if batch == 1 {
-            (position + 1).div_ceil(128).min((PREFILL_BATCH - 1) / 2) as u32
+            (position + 1).div_ceil(128).min(MAX_ATTENTION_SPLITS) as u32
         } else {
             1
         };
@@ -1251,7 +1252,7 @@ impl MuseGpuModel {
         )?;
         // A cache hit must not change which tail tokens use full precision.
         let block = if runner.pipelines.q4k_prompt.is_some() {
-            PREFILL_BATCH
+            PROMPT_BLOCK
         } else {
             PREFIX_BLOCK
         };
@@ -1294,7 +1295,10 @@ impl MuseGpuModel {
         let mut raw = Vec::new();
         let mut hidden =
             Vec::with_capacity(ids.len().min(PREFILL_BATCH) * self.config.hidden_size() * 4);
-        for tokens in ids.chunks(PREFILL_BATCH) {
+        let mut rest = ids;
+        while !rest.is_empty() {
+            let tokens;
+            (tokens, rest) = rest.split_at(next_batch(rest.len()));
             hidden.clear();
             for &id in tokens {
                 let embed = self.embed.row(id as usize, self.config.hidden_size())?;
