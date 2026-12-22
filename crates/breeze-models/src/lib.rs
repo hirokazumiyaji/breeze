@@ -180,6 +180,12 @@ pub trait Model {
         Err(ModelError::Unsupported)
     }
 
+    /// Guess the tokens after `id`, which the next step commits. Without a draft
+    /// model there is no result. Otherwise it starts with `id`.
+    fn draft(&mut self, _state: &Self::State, _id: u32) -> Result<Option<Vec<u32>>, ModelError> {
+        Ok(None)
+    }
+
     /// Commit input positions whose predictions will be discarded.
     fn prefill(&mut self, state: &mut Self::State, ids: &[u32]) -> Result<(), ModelError> {
         self.advance(state, ids).map(drop)

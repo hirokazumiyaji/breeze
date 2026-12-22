@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// attention() in lib.rs defines Cached and LANES ahead of this source.
+// attention() in lib.rs defines Cached, DRAFT and LANES ahead of this source.
 typedef vec<Cached, 2> Cached2;
 typedef vec<Cached, 4> Cached4;
 
@@ -98,6 +98,8 @@ kernel void attention(
 
     const uint position = batch.position + own.token;
     const uint2 at = position + (pair * 2 + uint2(0, 1)) * own.token_step;
+    // Draft tokens also see the tokens after them in their block.
+    const uint2 last = DRAFT ? position + QUERIES - 1 : at;
     const uint first_block = (position + 1 - min(position + 1, params.window)) / 8;
     const uint blocks = (position + (QUERIES - 1) * own.token_step) / 8 + 1 - first_block;
     float2 total = 0.0f;
@@ -128,7 +130,7 @@ kernel void attention(
             simdgroup_multiply_accumulate(scores, matrix_of(Cached2(key[c].zw)), query[c * 2 + 1], scores);
         }
         const uint row = first_key + r;
-        const float2 weight = select(0.0f, exp(held(scores)), row <= at && row + params.window > at);
+        const float2 weight = select(0.0f, exp(held(scores)), row <= last && row + params.window > at);
         total += weight;
         const simdgroup_float8x8 weights = matrix_of(weight);
         #pragma clang loop unroll(full)
@@ -195,13 +197,16 @@ kernel void merge_attention(
         const uint token = own.token + (pair * 2 + odd) * own.token_step;
         const uint head = own.head + (pair * 2 + odd) * own.head_step;
         const uint channel = head * HEAD_DIM + simdgroup * 32 + c * 8 + r;
-        const float open = 1.0f + exp(-gate[token * gate_row + params.q_dim + 2 * params.kv_dim + channel]);
+        float value = (i < 4 ? low[i] : high[i - 4]) / total[odd];
+        if (!DRAFT) {
+            value /= 1.0f + exp(-gate[token * gate_row + params.q_dim + 2 * params.kv_dim + channel]);
+        }
         uint slot = token * params.q_dim + channel;
         if (LANES) {
             // The order that lanes.wgsl describes.
             const uint block = head * HEAD_DIM + simdgroup * 32;
             slot = batch.tokens == 1 ? block + r / 2 * 8 + c * 2 + r % 2 : (group.y * params.q_dim + block + lane) * 8 + i;
         }
-        output[slot] = (i < 4 ? low[i] : high[i - 4]) / total[odd] / open;
+        output[slot] = value;
     }
 }

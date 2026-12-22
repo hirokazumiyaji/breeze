@@ -1,8 +1,12 @@
+#![cfg(target_os = "macos")]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use breeze_cli::muse_backend::load_muse_parts;
 use breeze_cli::muse_gguf::load_draft;
+use breeze_cli::muse_gpu::load_muse_gpu;
+use breeze_models::Model;
 
 const F32: u32 = 0;
 const Q4_K: u32 = 12;
@@ -162,5 +166,27 @@ fn draft_file_loads_with_its_target() {
     assert_eq!((draft.target_layers, draft.mask_token), (vec![0, 1], 13));
     let converted = &draft.layers[0].attention_conv_offsets;
     assert!(converted.q4k_bytes().is_some());
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn draft_model_follows_the_context() {
+    let directory = tiny_model("run");
+    let prompt: Vec<u32> = (0..100).map(|i| (i * 7 + i / 5) % 13).collect();
+    write_draft(&directory, 13);
+    let mut model = load_muse_gpu(&directory, 640).unwrap().model;
+    let mut guess = |prompt: &[u32], size| {
+        let mut state = model.start().unwrap();
+        for batch in prompt.chunks(size) {
+            model.prefill(&mut state, batch).unwrap();
+        }
+        model.draft(&state, 3).unwrap().unwrap()
+    };
+    let guesses = guess(&prompt, 100);
+    assert_eq!((guesses.len(), guesses[0]), (8, 3));
+    assert_ne!(guess(&[1; 100], 100), guesses);
+    for size in [8, 1] {
+        assert_eq!(guess(&prompt, size), guesses);
+    }
     fs::remove_dir_all(&directory).unwrap();
 }
