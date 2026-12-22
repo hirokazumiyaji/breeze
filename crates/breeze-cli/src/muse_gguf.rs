@@ -1,8 +1,9 @@
 //! GGUF reader and Muse Glimmer text-weight loader.
 //!
 //! Supports the GGUF v3 container used by Unsloth's Muse Glimmer 1.5
-//! `UD-Q4_K_XL` export: F32 norms and GGML Q4_K language matrices. BF16 matrices
-//! load too. The Q4_K payload is kept packed and dequantized per row during matvec.
+//! `UD-Q4_K_XL` export and its DFlash2 draft model: F32 norms with GGML Q4_K
+//! and BF16 matrices. The Q4_K payload is kept packed and dequantized per row
+//! during matvec.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -16,6 +17,9 @@ use breeze_models::muse_glimmer::weights::{
 };
 
 use crate::backend::BackendError;
+use crate::muse_draft::{
+    DRAFT_KV_HEADS, DraftLayerWeights, DraftWeights, SELECTOR_RANK, SelectorWeights,
+};
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const MAX_HEADER_BYTES: usize = 256 * 1024 * 1024;
@@ -24,6 +28,9 @@ const GGML_TYPE_Q4_K: u32 = 12;
 const GGML_TYPE_BF16: u32 = 30;
 const Q4_K_BLOCK_BYTES: u64 = 144;
 const Q4_K_BLOCK_ELEMENTS: u64 = 256;
+
+const DRAFT_CONV_TAPS: usize = 2;
+const DRAFT_CONV_GROUP: usize = 16;
 
 struct GgufTensor {
     dims: Vec<u64>,
@@ -36,6 +43,8 @@ struct GgufFile {
     file: File,
     data_start: u64,
     tensors: BTreeMap<String, GgufTensor>,
+    numbers: BTreeMap<String, u32>,
+    draft_target_layers: Vec<u32>,
 }
 
 struct HeaderReader<'a> {
@@ -85,6 +94,16 @@ impl<'a> HeaderReader<'a> {
             .map_err(|_| BackendError::Json(String::from("GGUF string is too large")))?;
         let _ = self.read(len)?;
         Ok(())
+    }
+
+    fn u32_array(&mut self) -> Result<Vec<u32>, BackendError> {
+        let kind = self.u32()?;
+        if !matches!(kind, 4 | 5) {
+            return Err(BackendError::Json(format!(
+                "GGUF array holds type {kind} instead of 32-bit integers"
+            )));
+        }
+        (0..self.u64()?).map(|_| self.u32()).collect()
     }
 
     fn skip_scalar(kind: u32) -> Option<usize> {
@@ -147,10 +166,7 @@ fn tensor_element_count(dims: &[u64]) -> Result<u64, BackendError> {
     Ok(total)
 }
 
-fn parse_header(
-    file: &File,
-    len: u64,
-) -> Result<(BTreeMap<String, GgufTensor>, u64), BackendError> {
+fn parse_header(file: File, len: u64) -> Result<GgufFile, BackendError> {
     let read_len = usize::try_from(len.min(MAX_HEADER_BYTES as u64))
         .map_err(|_| BackendError::Json(String::from("GGUF file is too large")))?;
     let mut bytes = vec![0_u8; read_len];
@@ -171,16 +187,21 @@ fn parse_header(
     }
     let tensor_count = reader.u64()?;
     let metadata_count = reader.u64()?;
-    let mut alignment = 32_u64;
+    let mut numbers = BTreeMap::new();
+    let mut draft_target_layers = Vec::new();
     for _ in 0..metadata_count {
         let key = reader.string()?;
-        let kind = reader.u32()?;
-        if key == "general.alignment" && kind == 4 {
-            alignment = u64::from(reader.u32()?);
-        } else {
-            reader.skip_value(kind)?;
+        match reader.u32()? {
+            4 => {
+                numbers.insert(key, reader.u32()?);
+            }
+            9 if key == "dflash.target_layers" => draft_target_layers = reader.u32_array()?,
+            kind => reader.skip_value(kind)?,
         }
     }
+    let alignment = numbers
+        .get("general.alignment")
+        .map_or(32, |&n| u64::from(n));
     if alignment == 0 || !alignment.is_power_of_two() {
         return Err(BackendError::Json(String::from(
             "GGUF alignment must be a nonzero power of two",
@@ -257,10 +278,19 @@ fn parse_header(
             )));
         }
     }
-    Ok((tensors, data_start))
+    Ok(GgufFile {
+        file,
+        data_start,
+        tensors,
+        numbers,
+        draft_target_layers,
+    })
 }
 
-pub(crate) fn find_gguf(directory: &Path) -> Result<Option<PathBuf>, BackendError> {
+fn find_file(
+    directory: &Path,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<Option<PathBuf>, BackendError> {
     let entries = fs::read_dir(directory).map_err(|error| BackendError::Io(error.to_string()))?;
     let mut candidates = Vec::new();
     for entry in entries {
@@ -273,10 +303,9 @@ pub(crate) fn find_gguf(directory: &Path) -> Result<Option<PathBuf>, BackendErro
             .file_name()
             .and_then(|value| value.to_str())
             .unwrap_or("model.gguf");
-        if name.starts_with("mmproj") || name.starts_with("dflash") {
-            continue;
+        if wanted(name) {
+            candidates.push(path);
         }
-        candidates.push(path);
     }
     candidates.sort();
     match candidates.len() {
@@ -286,6 +315,12 @@ pub(crate) fn find_gguf(directory: &Path) -> Result<Option<PathBuf>, BackendErro
             "multiple GGUF model files in directory",
         ))),
     }
+}
+
+pub(crate) fn find_gguf(directory: &Path) -> Result<Option<PathBuf>, BackendError> {
+    find_file(directory, |name| {
+        !name.starts_with("mmproj") && !name.starts_with("dflash")
+    })
 }
 
 /// True when the directory contains a Muse GGUF model file.
@@ -311,6 +346,15 @@ fn split_rotary_pairs(data: &mut [u8], rows: usize, head_dim: usize) -> Result<(
 }
 
 impl GgufFile {
+    fn open(path: &Path) -> Result<Self, BackendError> {
+        let file = File::open(path).map_err(|error| BackendError::Io(error.to_string()))?;
+        let len = file
+            .metadata()
+            .map_err(|error| BackendError::Io(error.to_string()))?
+            .len();
+        parse_header(file, len)
+    }
+
     fn read_tensor(&self, name: &str, expected_kind: u32) -> Result<Vec<u8>, BackendError> {
         let tensor = self
             .tensors
@@ -372,6 +416,17 @@ impl GgufFile {
         columns: usize,
         rotary_head: Option<usize>,
     ) -> Result<MuseMatrix, BackendError> {
+        self.stored_matrix(name, rows, columns, rotary_head)
+            .map(MuseMatrix::Gguf)
+    }
+
+    fn stored_matrix(
+        &self,
+        name: &str,
+        rows: usize,
+        columns: usize,
+        rotary_head: Option<usize>,
+    ) -> Result<MuseGgufMatrix, BackendError> {
         let tensor = self
             .tensors
             .get(name)
@@ -396,8 +451,18 @@ impl GgufFile {
             }
             _ => Err(ModelError::InvalidTensor),
         }
-        .map(MuseMatrix::Gguf)
         .map_err(BackendError::Model)
+    }
+
+    /// The fast Metal kernels need Q4_K, which draft files do not use for every matrix.
+    fn quantized_matrix(
+        &self,
+        name: &str,
+        rows: usize,
+        columns: usize,
+    ) -> Result<MuseMatrix, BackendError> {
+        let matrix = self.stored_matrix(name, rows, columns, None)?;
+        Ok(MuseMatrix::Gguf(matrix.quantized()?))
     }
 
     fn validate_qk_norm(
@@ -491,6 +556,83 @@ impl GgufFile {
     }
 }
 
+impl GgufFile {
+    fn draft_layer(
+        &self,
+        index: usize,
+        config: &MuseGlimmerConfig,
+    ) -> Result<DraftLayerWeights, BackendError> {
+        let hidden = config.hidden_size();
+        let intermediate = config.intermediate_size();
+        let head_dim = config.head_dim();
+        let q_dim = config.num_attention_heads() * head_dim;
+        let kv_dim = DRAFT_KV_HEADS * head_dim;
+        let offsets = 2 * DRAFT_CONV_TAPS * hidden / DRAFT_CONV_GROUP;
+        let name = |tensor: &str| format!("blk.{index}.{tensor}");
+        let matrix = |tensor, rows, columns| self.quantized_matrix(&name(tensor), rows, columns);
+        let mut qk_norm = self.f32_values(&name("attn_q_norm.weight"), head_dim)?;
+        qk_norm.extend(self.f32_values(&name("attn_k_norm.weight"), head_dim)?);
+        let conv = 2 * DRAFT_CONV_TAPS * hidden;
+        Ok(DraftLayerWeights {
+            attention_norm: self.f32_values(&name("attn_norm.weight"), hidden)?,
+            attention_conv: self.f32_values(&name("attn_conv_base"), conv)?,
+            attention_conv_offsets: matrix("attn_conv_proj.weight", offsets, hidden)?,
+            qk_norm,
+            q_proj: matrix("attn_q.weight", q_dim, hidden)?,
+            k_proj: matrix("attn_k.weight", kv_dim, hidden)?,
+            v_proj: matrix("attn_v.weight", kv_dim, hidden)?,
+            o_proj: matrix("attn_output.weight", hidden, q_dim)?,
+            mlp_norm: self.f32_values(&name("ffn_norm.weight"), hidden)?,
+            mlp_conv: self.f32_values(&name("ffn_conv_base"), conv)?,
+            mlp_conv_offsets: matrix("ffn_conv_proj.weight", offsets, hidden)?,
+            mlp_gate: matrix("ffn_gate.weight", intermediate, hidden)?,
+            mlp_up: matrix("ffn_up.weight", intermediate, hidden)?,
+            mlp_down: matrix("ffn_down.weight", hidden, intermediate)?,
+        })
+    }
+}
+
+/// Load the DFlash2 draft model that lies next to the GGUF model file, if any.
+pub fn load_draft(
+    directory: &Path,
+    config: &MuseGlimmerConfig,
+) -> Result<Option<DraftWeights>, BackendError> {
+    let Some(path) = find_file(directory, |name| name.starts_with("dflash"))? else {
+        return Ok(None);
+    };
+    let gguf = GgufFile::open(&path)?;
+    let number = |key| {
+        let missing = || BackendError::Json(format!("draft model has no {key}"));
+        gguf.numbers.get(key).copied().ok_or_else(missing)
+    };
+    let layers = number("dflash.block_count")? as usize;
+    let mask_token = number("tokenizer.ggml.mask_token_id")?;
+    let target_layers = gguf.draft_target_layers.iter();
+    let target_layers: Vec<_> = target_layers.map(|&layer| layer as usize).collect();
+    let hidden = config.hidden_size();
+    let vocab = config.vocab_size();
+    let count = config.num_hidden_layers();
+    if mask_token as usize >= vocab || target_layers.iter().any(|&layer| layer >= count) {
+        return Err(BackendError::Json(String::from(
+            "draft model needs tokens or layers that its target does not have",
+        )));
+    }
+    let captured = target_layers.len() * hidden;
+    Ok(Some(DraftWeights {
+        target_layers,
+        mask_token,
+        features: gguf.quantized_matrix("fc.weight", hidden, captured)?,
+        feature_norm: gguf.f32_values("enc.output_norm.weight", hidden)?,
+        layers: crate::muse_backend::map_layers(0..layers, |i| gguf.draft_layer(i, config))?,
+        final_norm: gguf.f32_values("output_norm.weight", hidden)?,
+        selector: SelectorWeights {
+            hidden: gguf.quantized_matrix("selector_hidden.weight", SELECTOR_RANK, hidden)?,
+            predecessors: gguf.matrix("selector_predecessor.weight", vocab, SELECTOR_RANK, None)?,
+            successors: gguf.matrix("selector_successor.weight", vocab, SELECTOR_RANK, None)?,
+        },
+    }))
+}
+
 /// Load Muse Glimmer text weights from the directory's GGUF model file.
 pub fn load_weights(
     directory: &Path,
@@ -498,17 +640,7 @@ pub fn load_weights(
 ) -> Result<MuseWeights, BackendError> {
     let path = find_gguf(directory)?
         .ok_or_else(|| BackendError::Io(String::from("no GGUF model file")))?;
-    let file = File::open(&path).map_err(|error| BackendError::Io(error.to_string()))?;
-    let len = file
-        .metadata()
-        .map_err(|error| BackendError::Io(error.to_string()))?
-        .len();
-    let (tensors, data_start) = parse_header(&file, len)?;
-    let gguf = GgufFile {
-        file,
-        data_start,
-        tensors,
-    };
+    let gguf = GgufFile::open(&path)?;
     let hidden = config.hidden_size();
     let vocab = config.vocab_size();
     let count = config.num_hidden_layers();
