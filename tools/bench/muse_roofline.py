@@ -37,7 +37,7 @@ def ceilings(config, prompt, bandwidth_gbs, fp32_tflops, generated=1):
         return full * t + sliding * min(t, config["sliding_window"])
 
     # The next layer and the vocabulary projection depend on completed hidden states.
-    last_tail = h * (q + 3 * f)
+    last_tail = h * (3 * q + 3 * f)
     last_full = config["layer_types"][-1] == "full_attention"
     prefill_bytes = head_bytes
     prefill_s = seconds(head_bytes, 2 * head)

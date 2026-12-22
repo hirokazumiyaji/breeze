@@ -34,14 +34,14 @@ class MuseRooflineTests(unittest.TestCase):
 
     def test_three_batches_with_a_partial_tail_use_one_readout(self):
         peak = ceilings(CONFIG, 1025, 1, 1000)
-        size = 2 * 147456 + 294912 + 73728
+        size = 2 * 73728 + 294912 + 73728
         self.assertEqual(peak["prefill_min_weight_bytes"], size)
         self.assertAlmostEqual(peak["prefill_tok_s"], 1025 * 1e9 / size)
 
     def test_last_layer_only_builds_kv_for_intermediate_batches(self):
         for kind, pairs in [("full_attention", 513), ("sliding_attention", 2)]:
             peak = ceilings(dict(CONFIG, layer_types=[kind]), 513, 400, 14.1)
-            dense = 2 * (512 * 4 + 8 + 2) * 256**2
+            dense = 2 * (512 * 2 + 8 + 2) * 256**2
             self.assertEqual(peak["prefill_flops"], dense + 4 * 256 * pairs)
 
     def test_median_and_comparability(self):
