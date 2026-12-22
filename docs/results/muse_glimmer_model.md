@@ -1262,6 +1262,20 @@ the same matrix operations without weight unpacking or barriers. Prefill at 6.81
 TFLOP/s is 48% of the nominal 14.1 TFLOP/s, which assumes the full GPU clock.
 Low Power Mode was on, so the two figures are not directly comparable.
 
+Decode loses speed under sustained load rather than in the kernel. Three
+synthetic runs each, on 6,656 × 19,968 matrices after 20 idle seconds, gave
+these rates in Low Power Mode:
+
+| Loop | First three batches (GB/s) | After about two seconds (GB/s) |
+| --- | ---: | ---: |
+| Decode kernel | 371–372 | 226–232 |
+| Read only | 385–390 | 294–301 |
+
+The decode kernel starts at about 96% of the read probe and settles at about
+77%. Removing wgpu's bounds checks and loop limits made no clear difference on
+any projection shape. The drop points to a power or clock limit, but no run has
+been made with Low Power Mode off.
+
 **Precision.** With the final kernels, FP32 and FP16 prefill processed 640
 tokens from each of 27 source and documentation files, then scored the next 32
 positions with the FP32 path. All 864 most likely tokens agreed. The mean KL
