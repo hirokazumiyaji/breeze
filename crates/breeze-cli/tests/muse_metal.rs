@@ -169,7 +169,7 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
             num_key_value_heads: 2,
             head_dim: 128,
             hidden_activation: "silu".into(),
-            max_position_embeddings: 320,
+            max_position_embeddings: 640,
             rms_norm_eps: 1e-5,
             post_norm_eps: 1e-8,
             sliding_window: 3,
@@ -221,20 +221,47 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
         }
     }
 
-    let mut gpu = MuseGpuModel::new(config(), weights(), 320).unwrap();
+    // Batches above 32 tokens may round to FP16, and later tokens read their KV.
+    const F32_TOLERANCE: f32 = 1e-5;
+    const F16_TOLERANCE: f32 = 4e-4;
+    let assert_close = |a: &[f32], b: &[f32], tolerance: f32, label: &str| {
+        assert_eq!(a.len(), b.len());
+        for (a, b) in a.iter().zip(b) {
+            assert!((a - b).abs() < tolerance, "{label}: {a} vs {b}");
+        }
+    };
+    let mut gpu = MuseGpuModel::new(config(), weights(), 640).unwrap();
     let mut cpu = MuseModel::new(config(), weights()).unwrap();
     let mut device_state = gpu.start().unwrap();
     let mut reference = cpu.start().unwrap();
     let ids: Vec<_> = (0..251).map(|i| (i * 3 + i / 7) % 17).collect();
+    let mut tolerance = F32_TOLERANCE;
     for end in [4, 12, 21, 37, 54, 86, 119, 247, 250, 251] {
         let tokens = &ids[device_state.position()..end];
+        if tokens.len() > 32 {
+            tolerance = F16_TOLERANCE;
+        }
         let actual = gpu.advance(&mut device_state, tokens).unwrap();
         let expected = cpu.advance(&mut reference, tokens).unwrap();
-        assert_eq!(actual.len(), expected.len());
-        for (a, b) in actual.values().iter().zip(expected.values()) {
-            assert!((a - b).abs() < 2e-4, "position {end}: {a} vs {b}");
-        }
+        let label = format!("position {end}");
+        assert_close(actual.values(), expected.values(), tolerance, &label);
     }
+    // The sliding layer keeps 514 positions, so this prompt wraps around its ring.
+    let wrapped: Vec<_> = (0..600).map(|i| (i * 11 + i / 5) % 17).collect();
+    let mut whole = gpu.start().unwrap();
+    let expected = gpu.advance(&mut whole, &wrapped).unwrap();
+    device_state = gpu.start().unwrap();
+    let (others, last) = wrapped.split_last_chunk::<24>().unwrap();
+    for tokens in others.chunks(32) {
+        gpu.prefill(&mut device_state, tokens).unwrap();
+    }
+    let actual = gpu.advance(&mut device_state, last).unwrap();
+    assert_close(
+        actual.values(),
+        expected.values(),
+        F16_TOLERANCE,
+        "wrapped ring",
+    );
     // Keep both batches above the precision cutoff while exercising each tile boundary.
     let mut whole = gpu.start().unwrap();
     let full = gpu.advance(&mut whole, &ids[..128]).unwrap();
@@ -242,10 +269,9 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
         let mut state = gpu.start().unwrap();
         gpu.prefill(&mut state, &ids[..split]).unwrap();
         let tail = gpu.advance(&mut state, &ids[split..128]).unwrap();
-        // Batches of 64 or more sum attention in a different order.
-        for (a, b) in tail.values().iter().zip(full.values()) {
-            assert!((a - b).abs() < 5e-5, "split at {split}: {a} vs {b}");
-        }
+        // Rounding depends on the position in a 64-token tile and on the batch size.
+        let label = format!("split at {split}");
+        assert_close(tail.values(), full.values(), F16_TOLERANCE, &label);
     }
     let long: Vec<_> = (0..320).map(|i| (i * 5 + i / 11) % 17).collect();
     for length in [257, 300, 320] {

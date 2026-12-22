@@ -1,10 +1,11 @@
 //! Metal Shading Language kernels that WGSL cannot express.
 #![cfg(target_os = "macos")]
 
-/// Q4_K prompt tile of 64 rows by 32 tokens built on `simdgroup_matrix`.
+/// Q4_K prompt tile of 64 rows by 64 tokens built on `simdgroup_matrix`.
 ///
-/// The pipeline must use the Q4_K projection bind group layout. Row counts must
-/// be multiples of 64, and buffers must hold a multiple of 32 tokens.
+/// The pipeline must use the Q4_K projection bind group layout with packed FP16
+/// activations. Row counts must be multiples of 64, and buffers must hold a
+/// multiple of 64 tokens.
 #[allow(unsafe_code)]
 pub fn q4k_prefill(device: &wgpu::Device) -> wgpu::ShaderModule {
     // SAFETY: The source is fixed, its loops are bounded by the column count, and

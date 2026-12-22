@@ -24,6 +24,7 @@ const MAX_ATTENTION_SCORE: f32 = 64.0;
 const AFFINE_TILE: u32 = 8;
 const Q4K_TILE_ROWS: usize = 64;
 const Q4K_VEC4S_PER_BLOCK: usize = 576;
+const Q4K_WIDE_TOKENS: u32 = 64;
 // Decode slows down when one dispatch launches more warps than the GPU can hold.
 const Q4K_CHUNK_ROWS: usize = 19_968;
 // Each row takes one of the 65,535 workgroups that a dispatch allows. Multiples
@@ -31,6 +32,7 @@ const Q4K_CHUNK_ROWS: usize = 19_968;
 const AFFINE_CHUNK_ROWS: usize = 65_472;
 const Q4K_SOURCE: &str = include_str!("../shaders/q4k.wgsl");
 const Q4K_DECODE_SOURCE: &str = include_str!("../shaders/q4k_decode.wgsl");
+const PACK_SOURCE: &str = include_str!("../shaders/pack.wgsl");
 const AFFINE_SOURCE: &str = include_str!("../shaders/affine4.wgsl");
 const RMS_NORM_SOURCE: &str = include_str!("../shaders/rms_norm.wgsl");
 const RMS_NORM_PAIR_SOURCE: &str = include_str!("../shaders/rms_norm_pair.wgsl");
@@ -224,6 +226,10 @@ fn make_bind_group<'a>(
 struct Projection {
     q4k: bool,
     wide: bool,
+    columns: u32,
+    rows: u32,
+    pack: wgpu::BindGroup,
+    packed: wgpu::BindGroup,
     chunks: Vec<(wgpu::BindGroup, u32)>,
 }
 
@@ -231,10 +237,10 @@ impl Projection {
     fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layout: &wgpu::BindGroupLayout,
+        pipelines: &Pipelines,
         matrices: &[&MuseMatrix],
         columns: usize,
-        [input, output, position]: [&wgpu::Buffer; 3],
+        [input, packed, output, position]: [&wgpu::Buffer; 4],
     ) -> Result<Self, BackendError> {
         let native: Option<Vec<_>> = matrices
             .iter()
@@ -308,14 +314,7 @@ impl Projection {
         }
         drop(mapped);
         weights.unmap();
-        let max_rows = if q4k {
-            Q4K_CHUNK_ROWS
-        } else {
-            AFFINE_CHUNK_ROWS
-        };
-        let mut chunks = Vec::new();
-        for first in (0..rows).step_by(max_rows) {
-            let count = max_rows.min(rows - first);
+        let bind = |input, first: usize, count: usize| {
             let params = create_buffer(
                 device,
                 queue,
@@ -332,7 +331,7 @@ impl Projection {
             };
             let bind = make_bind_group(
                 device,
-                layout,
+                &pipelines.projection_layout,
                 &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -344,12 +343,38 @@ impl Projection {
                     binding(4, position),
                 ],
             );
-            chunks.push((bind, count as u32));
-        }
+            (bind, count as u32)
+        };
+        let max_rows = if q4k {
+            Q4K_CHUNK_ROWS
+        } else {
+            AFFINE_CHUNK_ROWS
+        };
+        let chunks = (0..rows)
+            .step_by(max_rows)
+            .map(|first| bind(input, first, max_rows.min(rows - first)))
+            .collect();
+        let (packed_bind, _) = bind(packed, 0, rows);
+        let params = create_buffer(
+            device,
+            queue,
+            16,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            &uniform_bytes(&[columns as u32]),
+        );
+        let pack = make_bind_group(
+            device,
+            &pipelines.pack_layout,
+            &[binding(0, input), binding(1, packed), binding(2, &params)],
+        );
         Ok(Self {
-            chunks,
             q4k,
             wide: columns > rows,
+            columns: columns as u32,
+            rows: rows as u32,
+            pack,
+            packed: packed_bind,
+            chunks,
         })
     }
 }
@@ -363,13 +388,10 @@ struct Q4kDecode {
 struct Q4kTiles {
     small: wgpu::ComputePipeline,
     medium: wgpu::ComputePipeline,
-    full: wgpu::ComputePipeline,
-    wide: Option<Q4kWide>,
-}
-
-struct Q4kWide {
-    tile: wgpu::ComputePipeline,
-    after: wgpu::ComputePipeline,
+    large: wgpu::ComputePipeline,
+    wide: wgpu::ComputePipeline,
+    // Converts the activations of a wide tile that reads them as packed FP16.
+    pack: Option<wgpu::ComputePipeline>,
 }
 
 struct Pipelines {
@@ -379,6 +401,7 @@ struct Pipelines {
     q4k: Q4kTiles,
     q4k_prompt: Option<Q4kTiles>,
     projection_layout: wgpu::BindGroupLayout,
+    pack_layout: wgpu::BindGroupLayout,
     norm: wgpu::ComputePipeline,
     norm_layout: wgpu::BindGroupLayout,
     norm_pair: wgpu::ComputePipeline,
@@ -425,20 +448,27 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
     let q4k = Q4kTiles {
         small: projection(&q4k, "prefill_tail", 8)?,
         medium: projection(&q4k, "prefill_tail", 16)?,
-        full: projection(&q4k, "prefill", 32)?,
-        wide: Some(Q4kWide {
-            tile: projection(&q4k, "prefill64", 64)?,
-            after: projection(&q4k, "prefill_after64", 32)?,
-        }),
+        large: projection(&q4k, "prefill_tail", 32)?,
+        wide: projection(&q4k, "prefill64", Q4K_WIDE_TOKENS)?,
+        pack: None,
     };
+    let pack_layout = compute_layout(
+        device,
+        &[
+            storage_entry(0, true),
+            storage_entry(1, false),
+            uniform_entry(2),
+        ],
+    );
     let q4k_prompt = if device.features().contains(wgpu::Features::SHADER_F16) {
         let source = format!("enable f16;\nalias TileScalar = f16;\n{Q4K_SOURCE}");
         let shader = breeze_msl::q4k_prefill(device);
         Some(Q4kTiles {
             small: projection(&source, "prefill_tail", 8)?,
             medium: projection(&source, "prefill_tail", 16)?,
-            full: module_pipeline(device, &shader, "prefill", &projection_layout),
-            wide: None,
+            large: projection(&source, "prefill_tail", 32)?,
+            wide: module_pipeline(device, &shader, "prefill", &projection_layout),
+            pack: Some(compute_pipeline(device, PACK_SOURCE, "pack", &pack_layout)?),
         })
     } else {
         None
@@ -521,6 +551,7 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
         decode,
         prefill,
         projection_layout,
+        pack_layout,
         norm,
         norm_layout,
         norm_pair,
@@ -556,6 +587,7 @@ struct Shared {
     hidden0: wgpu::Buffer,
     hidden1: wgpu::Buffer,
     normed: wgpu::Buffer,
+    packed: wgpu::Buffer,
     qkv: wgpu::Buffer,
     q_out: wgpu::Buffer,
     attention: wgpu::Buffer,
@@ -681,6 +713,7 @@ impl GpuRunner {
             hidden0: hidden_buf(hidden),
             hidden1: hidden_buf(hidden),
             normed: hidden_buf(hidden),
+            packed: hidden_buf(intermediate.max(hidden).max(q_dim).div_ceil(2)),
             qkv: hidden_buf(qkv_len),
             q_out: hidden_buf(q_dim),
             attention: hidden_buf(q_dim),
@@ -795,10 +828,10 @@ impl GpuRunner {
                 Projection::new(
                     &device,
                     &queue,
-                    &pipelines.projection_layout,
+                    &pipelines,
                     matrices,
                     columns,
-                    [input, output, &shared.position],
+                    [input, &shared.packed, output, &shared.position],
                 )
             };
         let gpu_layers =
@@ -990,24 +1023,25 @@ fn record_pass(
 }
 
 fn record_op(pass: &mut wgpu::ComputePass<'_>, pipelines: &Pipelines, op: &Projection, batch: u32) {
-    let mut dispatch = |pipeline, rows_per_group, groups| {
+    let dispatch = |pass: &mut wgpu::ComputePass<'_>, pipeline, rows_per_group, groups| {
         for (bind, rows) in &op.chunks {
             record_pass(pass, pipeline, bind, rows.div_ceil(rows_per_group), groups);
         }
     };
     if !op.q4k {
         if batch < 4 {
-            dispatch(&pipelines.decode, 1, batch);
+            dispatch(pass, &pipelines.decode, 1, batch);
         } else {
-            dispatch(&pipelines.prefill, 1, batch.div_ceil(AFFINE_TILE));
+            dispatch(pass, &pipelines.prefill, 1, batch.div_ceil(AFFINE_TILE));
         }
         return;
     }
+    let tile_rows = Q4K_TILE_ROWS as u32;
     if batch < 4 {
         let decode = &pipelines.q4k_decode;
         for (bind, rows) in &op.chunks {
             let (pipeline, rows_per_group) = if *rows > Q4K_CHUNK_ROWS as u32 / 2 {
-                (&decode.tall, 64)
+                (&decode.tall, tile_rows)
             } else if op.wide {
                 (&decode.wide, 32)
             } else {
@@ -1017,33 +1051,28 @@ fn record_op(pass: &mut wgpu::ComputePass<'_>, pipelines: &Pipelines, op: &Proje
         }
         return;
     }
-    let whole_tiles = op
-        .chunks
-        .iter()
-        .all(|(_, rows)| rows.is_multiple_of(Q4K_TILE_ROWS as u32));
+    let whole_tiles = op.rows.is_multiple_of(tile_rows);
     // Keep one precision across the whole batch, including a short final tile.
     let tiles = match &pipelines.q4k_prompt {
         Some(prompt) if whole_tiles && batch as usize > VERIFY_BATCH => prompt,
         _ => &pipelines.q4k,
     };
-    let mut remaining = batch;
-    let mut full_tile = &tiles.full;
-    if let Some(wide) = &tiles.wide
-        && batch >= 64
-    {
-        dispatch(&wide.tile, 64, batch / 64);
-        remaining %= 64;
-        full_tile = &wide.after;
+    // A wide tile costs less than two smaller ones, even when it is not full.
+    let wide = (batch + Q4K_WIDE_TOKENS / 2 - 1) / Q4K_WIDE_TOKENS;
+    if wide > 0 {
+        if let Some(pack) = &tiles.pack {
+            let groups = wide * Q4K_WIDE_TOKENS / 8;
+            record_pass(pass, pack, &op.pack, op.columns / 256, groups);
+            record_pass(pass, &tiles.wide, &op.packed, op.rows / tile_rows, wide);
+        } else {
+            dispatch(pass, &tiles.wide, tile_rows, wide);
+        }
     }
-    let tail = remaining % 32;
-    let full = remaining / 32 + u32::from(tail > 16);
-    if full > 0 {
-        dispatch(full_tile, 64, full);
-    }
-    match tail {
-        1..=8 => dispatch(&tiles.small, 64, 1),
-        9..=16 => dispatch(&tiles.medium, 64, 1),
-        _ => {}
+    match batch.saturating_sub(wide * Q4K_WIDE_TOKENS) {
+        0 => {}
+        1..=8 => dispatch(pass, &tiles.small, tile_rows, 1),
+        9..=16 => dispatch(pass, &tiles.medium, tile_rows, 1),
+        _ => dispatch(pass, &tiles.large, tile_rows, 1),
     }
 }
 

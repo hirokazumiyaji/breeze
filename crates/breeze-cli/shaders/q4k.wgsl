@@ -135,20 +135,13 @@ fn project_tile(first: u32, start: u32, tid: u32) {
     }
 }
 
-@compute @workgroup_size(THREADS)
-fn prefill(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_index) tid: u32,
-) {
-    project_tile(wg.x * ROWS, wg.y * TILE, tid);
-}
-
+// Covers the tokens that follow the last wide tile.
 @compute @workgroup_size(THREADS)
 fn prefill_tail(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) tid: u32,
 ) {
-    project_tile(wg.x * ROWS, batch.count / 32u * 32u, tid);
+    project_tile(wg.x * ROWS, batch.count / 64u * 64u, tid);
 }
 
 // Full 64-token tile with 128 threads. Each thread keeps the proven 4-row by
@@ -208,13 +201,4 @@ fn prefill64(
     }
     store_tile(first + r, start + t, a);
     store_tile(first + r, start + t + 4u, b);
-}
-
-@compute @workgroup_size(THREADS)
-fn prefill_after64(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_index) tid: u32,
-) {
-    let offset = batch.count / 64u * 64u;
-    project_tile(wg.x * ROWS, offset + wg.y * TILE, tid);
 }
