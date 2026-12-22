@@ -18,7 +18,9 @@ use crate::muse_tokenizer::MuseTokenizer;
 
 const PREFIX_BLOCK: usize = 64;
 const VERIFY_BATCH: usize = 32;
-const MAX_ATTENTION_SPLITS: usize = 63;
+const ATTENTION_SPLITS: u32 = 16;
+// Attention sums exp(score) in FP32, which overflows near exp(88).
+const MAX_ATTENTION_SCORE: f32 = 64.0;
 const AFFINE_TILE: u32 = 8;
 const Q4K_TILE_ROWS: usize = 64;
 const Q4K_VEC4S_PER_BLOCK: usize = 576;
@@ -90,6 +92,8 @@ fn open_device(f16_prefill: bool) -> Result<(wgpu::Device, wgpu::Queue), Backend
         required_features,
         required_limits: wgpu::Limits {
             max_compute_workgroup_storage_size: 20 * 1024,
+            max_compute_invocations_per_workgroup: 512,
+            max_compute_workgroup_size_x: 512,
             ..wgpu::Limits::default()
         },
         memory_hints: wgpu::MemoryHints::Performance,
@@ -658,6 +662,11 @@ impl GpuRunner {
                 "Muse Metal requires a head width up to 128 that is a multiple of 4",
             )));
         }
+        if config.qk_scale_factor() * (head_dim as f32).sqrt() > MAX_ATTENTION_SCORE {
+            return Err(BackendError::Budget(String::from(
+                "Muse attention scores exceed the Metal softmax range",
+            )));
+        }
         let q_dim = num_heads * head_dim;
         let kv_dim = num_kv_heads * head_dim;
         let qkv_len = q_dim * 2 + kv_dim * 2;
@@ -1061,7 +1070,7 @@ impl GpuRunner {
             if status.is_queue_empty() {
                 return Ok(());
             }
-            std::thread::sleep(std::time::Duration::from_micros(50));
+            std::thread::sleep(std::time::Duration::from_micros(20));
         }
     }
 
@@ -1072,12 +1081,8 @@ impl GpuRunner {
         batch: u32,
         outputs: u32,
     ) -> Result<Vec<f32>, BackendError> {
-        // One partial needs a head vector and two scalars, at most two spare batch rows.
-        let splits = if batch == 1 {
-            (position + 1).div_ceil(128).min(MAX_ATTENTION_SPLITS) as u32
-        } else {
-            1
-        };
+        // The partials of a split decode step fit in the unused batch rows.
+        let splits = if batch == 1 { ATTENTION_SPLITS } else { 1 };
         self.queue.write_buffer(&self.shared.hidden0, 0, hidden);
         self.queue.write_buffer(
             &self.shared.position,

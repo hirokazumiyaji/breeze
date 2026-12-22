@@ -1025,6 +1025,16 @@ fn greedy_checks_nonfinite_values_and_keeps_the_first_transformed_tie() {
     assert_eq!(logits.greedy_monotonic(5, cap), Err(ModelError::NonFinite));
     assert_eq!(greedy_token(&logits), Err(GenerateError::NonFinite));
     assert_eq!(greedy_token_masked(&logits, 4), Ok(2));
+    let long = |last| {
+        let mut values = vec![1.0; 600];
+        values[300] = 4.0;
+        values[599] = last;
+        Logits::new(values).greedy_monotonic(600, cap)
+    };
+    assert_eq!(long(4.0), Ok(300));
+    assert_eq!(long(4.5), Ok(599));
+    assert_eq!(long(f32::NAN), Err(ModelError::NonFinite));
+    assert_eq!(long(f32::NEG_INFINITY), Err(ModelError::NonFinite));
     assert_eq!(greedy_token(&Logits::new(vec![0.0, -0.0])), Ok(0));
     assert_eq!(
         greedy_token(&Logits::new(vec![1.0, f32::NEG_INFINITY])),
