@@ -11,3 +11,11 @@ prompt_tokens,generated_tokens,round,variant,prefill_tok_s,decode_tok_s
 2048,128,4,updated,112.979,14.700
 2048,128,4,previous,76.639,12.783
 2048,128,4,four_row,113.083,13.825
+4096,32,1,updated,113.081,15.280
+4096,32,1,tiled_attention,114.744,15.069
+4096,32,2,tiled_attention,114.477,15.043
+4096,32,2,updated,111.821,14.803
+4096,32,3,updated,110.984,14.985
+4096,32,3,tiled_attention,113.165,14.760
+4096,32,4,tiled_attention,113.534,14.949
+4096,32,4,updated,111.501,14.972

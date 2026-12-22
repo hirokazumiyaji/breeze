@@ -242,7 +242,10 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
         let mut state = gpu.start().unwrap();
         gpu.prefill(&mut state, &ids[..split]).unwrap();
         let tail = gpu.advance(&mut state, &ids[split..128]).unwrap();
-        assert_eq!(tail.values(), full.values(), "split at {split}");
+        // Batches of 64 or more sum attention in a different order.
+        for (a, b) in tail.values().iter().zip(full.values()) {
+            assert!((a - b).abs() < 5e-5, "split at {split}: {a} vs {b}");
+        }
     }
     let mut state = gpu.start().unwrap();
     let mut expected = vec![gpu.advance_greedy(&mut state, &ids).unwrap()];

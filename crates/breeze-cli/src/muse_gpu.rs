@@ -29,6 +29,9 @@ const AFFINE_SOURCE: &str = include_str!("../shaders/affine4.wgsl");
 const RMS_NORM_SOURCE: &str = include_str!("../shaders/rms_norm.wgsl");
 const QK_ROPE_KV_SOURCE: &str = include_str!("../shaders/qk_rope_kv.wgsl");
 const ATTENTION_SOURCE: &str = include_str!("../shaders/attention.wgsl");
+const ATTENTION_TILE_SOURCE: &str = include_str!("../shaders/attention_tile.wgsl");
+// Smaller batches launch too few tiled workgroups to fill the GPU.
+const ATTENTION_TILE_BATCH: u32 = 64;
 const SILU_MUL_SOURCE: &str = include_str!("../shaders/silu_mul.wgsl");
 
 struct ThreadWake {
@@ -80,7 +83,10 @@ fn open_device(f16_prefill: bool) -> Result<(wgpu::Device, wgpu::Queue), Backend
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("breeze-muse-gpu"),
         required_features,
-        required_limits: wgpu::Limits::default(),
+        required_limits: wgpu::Limits {
+            max_compute_workgroup_storage_size: 20 * 1024,
+            ..wgpu::Limits::default()
+        },
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
     }))
@@ -371,6 +377,7 @@ struct Pipelines {
     qk_layout: wgpu::BindGroupLayout,
     attn: wgpu::ComputePipeline,
     merge_attn: wgpu::ComputePipeline,
+    attn_tile: wgpu::ComputePipeline,
     attn_layout: wgpu::BindGroupLayout,
     silu: wgpu::ComputePipeline,
     silu_layout: wgpu::BindGroupLayout,
@@ -459,6 +466,12 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
     );
     let attn = compute_pipeline(device, ATTENTION_SOURCE, "attention", &attn_layout)?;
     let merge_attn = compute_pipeline(device, ATTENTION_SOURCE, "merge_attention", &attn_layout)?;
+    let attn_tile = compute_pipeline(
+        device,
+        ATTENTION_TILE_SOURCE,
+        "attention_tile",
+        &attn_layout,
+    )?;
     let silu_layout = compute_layout(
         device,
         &[
@@ -481,6 +494,7 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
         qk_layout,
         attn,
         merge_attn,
+        attn_tile,
         attn_layout,
         silu,
         silu_layout,
@@ -596,9 +610,9 @@ impl GpuRunner {
         let head_dim = config.head_dim();
         let num_heads = config.num_attention_heads();
         let num_kv_heads = config.num_key_value_heads();
-        if head_dim > 128 || !head_dim.is_multiple_of(2) {
+        if head_dim > 128 || !head_dim.is_multiple_of(4) {
             return Err(BackendError::Budget(String::from(
-                "Muse Metal requires an even head width up to 128",
+                "Muse Metal requires a head width up to 128 that is a multiple of 4",
             )));
         }
         let q_dim = num_heads * head_dim;
@@ -1010,9 +1024,14 @@ impl GpuRunner {
                 if outputs == 0 && index + 1 == self.layers.len() {
                     break;
                 }
-                pass.set_pipeline(&p.attn);
                 pass.set_bind_group(0, &layer.attention, &[]);
-                pass.dispatch_workgroups(attn_groups as u32, batch, splits);
+                if batch >= ATTENTION_TILE_BATCH {
+                    pass.set_pipeline(&p.attn_tile);
+                    pass.dispatch_workgroups(attn_groups as u32, batch.div_ceil(8), 1);
+                } else {
+                    pass.set_pipeline(&p.attn);
+                    pass.dispatch_workgroups(attn_groups as u32, batch, splits);
+                }
                 if splits > 1 {
                     pass.set_pipeline(&p.merge_attn);
                     pass.dispatch_workgroups(self.num_heads as u32, 1, 1);

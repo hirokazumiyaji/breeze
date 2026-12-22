@@ -98,6 +98,9 @@
   They store partial sums and maxima in unused batch rows. A second
   dispatch rescales the sums to the common maximum before normalizing
   and applying the output gate.
+- Batches of 64 or more prompt tokens use a separate attention shader that
+  computes scores and value sums as 4 × 4 matrix products. Each workgroup
+  covers eight tokens and four query heads and stages 64 keys at a time.
 - On intermediate prompt batches, the last layer stops after storing its
   keys and values. Only the final batch needs its attention, output projection
   and MLP. Only the final position needs the vocabulary projection and CPU
@@ -1153,11 +1156,38 @@ change of default. At 4,096 tokens the FP16 path alone went from 94.31 to
 byte-identical output in the previous and updated builds. llama.cpp build 13496
 measured 147.19 tok/s for prefill and 12.33 tok/s for decode afterwards.
 
-**Distance to the ceilings.** Probes on the same machine and power mode measured
-328–356 GB/s for reads and 4.95 and 6.97 TFLOP/s for FP32 and FP16
-multiply-adds. Prefill exceeds the FP32 probe and reaches 82% of the FP16 one.
-Decode reaches 62–67% of the read probes. Against the nominal 400 GB/s and
-14.1 TFLOP/s the rates are 55% and 41%.
+**Tiled attention.** Attention took 10–11% of prefill time. Scoring each token
+separately needs a subgroup reduction for every key. The tiled shader replaces
+those reductions with matrix products. Paired batches with the same resident
+weights, in random order, gave these prefill changes:
+
+| Batch | Start position | Change |
+| ---: | ---: | ---: |
+| 128 | 128–1,536 | +2.7% ± 0.4 |
+| 128 | from 1,920 | +4.1% ± 0.3 |
+| 96 | from 4,096 | +1.6% to +2.2% |
+| 64 | from 4,096 | +0.8% ± 0.2 |
+| 8–32 | from 4,096 | −3.7% to −5.7% |
+
+Small batches launch too few of the larger workgroups, so they keep the earlier
+shader. In four alternating pairs of release processes with 4,096 input tokens,
+the median prefill rate rose from 111.7 to 114.0 tok/s and every pair improved.
+The table above predates this change. The new summation order moves logits by up
+to 6e-7 in FP32 and 2e-5 in FP16 when a prompt is split at a different point.
+Both coding prompts still matched the previous build's output. Another
+application was using the GPU during these runs, so only the comparisons between
+variants are meaningful.
+
+**Distance to the ceilings.** Decode reaches 62–67% of read probes that measured
+328–356 GB/s on the same machine and power mode, or 55% of the nominal 400 GB/s.
+Prefill at 5.72 TFLOP/s is 41% of the nominal 14.1 TFLOP/s.
+
+Arithmetic probes vary by up to 1.8 times with the GPU clock, so they only give
+a ceiling when interleaved with the kernel. Measured that way, the FP16 tile ran
+at 84–89% of the fastest FP16 multiply-add loop we found in WGSL. A kernel
+modelled on llama.cpp's, using Metal's `simdgroup_matrix`, ran 26–32% faster than
+the tile and also beat that loop. The multiply-add loop is therefore a limit for
+shaders without matrix operations, not for the hardware.
 
 In all four runs the first three decode steps averaged 53 ms, about 281 GB/s,
 and steps after the twentieth averaged 68 ms. The previous build slowed the
@@ -1167,7 +1197,8 @@ confirmed with clock readings or outside Low Power Mode. On synthetic matrices,
 removing the input loads made the kernel only 10–14% faster, which still left it
 well below the read probe.
 
-**Precision.** Both settings processed 640 tokens from each of 27 source and
+**Precision.** Before the dispatch, norm and attention changes, both settings
+processed 640 tokens from each of 27 source and
 documentation files in this repository, then scored the next 32 positions
 with the FP32 path. All 864 most likely tokens agreed. The mean KL divergence
 was 1.6e-6 and the maximum 4.5e-4. Mean negative log-likelihood differed by
@@ -1186,16 +1217,16 @@ not establish BF16 parity.
 - Joining each residual norm to the norm that follows it made no measurable
   difference (60.6 ± 0.9 ms against 61.1 ± 1.0 ms per step).
 - Polling for readback every 50 µs instead of 1 ms made no measurable difference.
+- Sharing key and value loads between two tokens in the earlier attention shader
+  made no clear difference, and four tokens doubled its time.
+- Disabling automatic zeroing of workgroup memory made no measurable difference.
 - Subgroup-broadcast prefill operands ran at 0.54–0.92 times the speed of the
   unrolled tile. 8 × 4 thread blocks and 128-token tiles were no faster.
 
-**Remaining prefill gap.** In the synthetic harness, Metal's
-`simdgroup_matrix` operations ran 3–10% faster than the unrolled FP16 tile
-with FP32 operands and up to 24% faster with FP16 operands. wgpu 26 only
-reaches them through unsafe shader passthrough, and wgpu 30 requires an
-unsafe acknowledgement of experimental features. The
-[Rust policy](../design/rust.md) forbids both. Past 2,048 positions,
-attention takes a further 10–13% of prefill time.
+**Remaining prefill gap.** Closing most of the distance to llama.cpp needs
+`simdgroup_matrix`. wgpu 26 only reaches it through unsafe shader passthrough,
+and wgpu 30 requires an unsafe acknowledgement of experimental features. The
+[Rust policy](../design/rust.md) forbids both.
 
 ## Historical measurements and limits
 
