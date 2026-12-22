@@ -405,19 +405,19 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
         square: q4k_decode(32, 2)?,
         wide: q4k_decode(32, 3)?,
     };
-    let tiles = |source: &str| -> Result<Q4kTiles, BackendError> {
+    let tiles = |source: &str, wide: &str| -> Result<Q4kTiles, BackendError> {
         Ok(Q4kTiles {
             small: projection(source, "prefill_tail", 8)?,
             medium: projection(source, "prefill_tail", 16)?,
             full: projection(source, "prefill", 32)?,
-            wide64: projection(source, "prefill64", 64)?,
+            wide64: projection(source, wide, 64)?,
             after64: projection(source, "prefill_after64", 32)?,
         })
     };
-    let q4k = tiles(&q4k)?;
+    let q4k = tiles(&q4k, "prefill64")?;
     let q4k_prompt = if device.features().contains(wgpu::Features::SHADER_F16) {
         let source = format!("enable f16;\nalias TileScalar = f16;\n{Q4K_SOURCE}");
-        Some(tiles(&source)?)
+        Some(tiles(&source, "prefill64_unrolled")?)
     } else {
         None
     };
