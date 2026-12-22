@@ -17,7 +17,24 @@ use breeze_models::qwen4::forward::Qwen4State;
 #[cfg(feature = "structured")]
 use breeze_models::qwen4::mtp::SpeculativeState;
 
-pub(crate) const PREFILL_BATCH: usize = 128;
+pub(crate) const PREFILL_BATCH: usize = 512;
+pub(crate) const PROMPT_BLOCK: usize = 128;
+const MIN_WIDE_BATCH: usize = 64;
+
+/// Muse runs batches below 64 tokens on other kernels, which round differently.
+/// Giving a short tail its own batch keeps results the same when a cached
+/// prefix ends on a block boundary.
+pub(crate) fn next_batch(remaining: usize) -> usize {
+    if remaining > PREFILL_BATCH {
+        return PREFILL_BATCH;
+    }
+    let tail = remaining % PROMPT_BLOCK;
+    if remaining > PROMPT_BLOCK && (1..MIN_WIDE_BATCH).contains(&tail) {
+        remaining - tail
+    } else {
+        remaining
+    }
+}
 
 /// Why generation finished.
 #[derive(Debug, PartialEq, Eq)]
@@ -205,12 +222,13 @@ fn prompt_tail<'a, M: Model>(
     mut prompt: &'a [u32],
     cancel: &AtomicBool,
 ) -> Result<&'a [u32], GenerateError> {
-    while prompt.len() > PREFILL_BATCH {
+    while next_batch(prompt.len()) < prompt.len() {
         if cancel.load(Ordering::SeqCst) {
             return Err(GenerateError::Cancelled);
         }
-        model.prefill(state, &prompt[..PREFILL_BATCH])?;
-        prompt = &prompt[PREFILL_BATCH..];
+        let (batch, rest) = prompt.split_at(next_batch(prompt.len()));
+        model.prefill(state, batch)?;
+        prompt = rest;
     }
     if cancel.load(Ordering::SeqCst) {
         return Err(GenerateError::Cancelled);

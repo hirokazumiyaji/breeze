@@ -11,13 +11,14 @@ use breeze_models::muse_glimmer::weights::{MuseLayerWeights, MuseMatrix, MuseWei
 use breeze_models::{Checkpoint, Logits, Model, ModelError};
 
 use crate::backend::BackendError;
-use crate::generate::PREFILL_BATCH;
+use crate::generate::{PREFILL_BATCH, PROMPT_BLOCK, next_batch};
 use crate::muse_backend::{LoadedMuseParts, load_muse_parts};
 use crate::muse_metal::AffineMatrix;
 use crate::muse_tokenizer::MuseTokenizer;
 
 const PREFIX_BLOCK: usize = 64;
 const VERIFY_BATCH: usize = 32;
+const MAX_ATTENTION_SPLITS: usize = 63;
 const AFFINE_TILE: u32 = 8;
 const Q4K_TILE_ROWS: usize = 64;
 const Q4K_VEC4S_PER_BLOCK: usize = 576;
@@ -27,6 +28,7 @@ const Q4K_SOURCE: &str = include_str!("../shaders/q4k.wgsl");
 const Q4K_DECODE_SOURCE: &str = include_str!("../shaders/q4k_decode.wgsl");
 const AFFINE_SOURCE: &str = include_str!("../shaders/affine4.wgsl");
 const RMS_NORM_SOURCE: &str = include_str!("../shaders/rms_norm.wgsl");
+const RMS_NORM_PAIR_SOURCE: &str = include_str!("../shaders/rms_norm_pair.wgsl");
 const QK_ROPE_KV_SOURCE: &str = include_str!("../shaders/qk_rope_kv.wgsl");
 const ATTENTION_SOURCE: &str = include_str!("../shaders/attention.wgsl");
 const ATTENTION_TILE_SOURCE: &str = include_str!("../shaders/attention_tile.wgsl");
@@ -387,6 +389,8 @@ struct Pipelines {
     projection_layout: wgpu::BindGroupLayout,
     norm: wgpu::ComputePipeline,
     norm_layout: wgpu::BindGroupLayout,
+    norm_pair: wgpu::ComputePipeline,
+    norm_pair_layout: wgpu::BindGroupLayout,
     qk: wgpu::ComputePipeline,
     qk_layout: wgpu::BindGroupLayout,
     attn: wgpu::ComputePipeline,
@@ -459,6 +463,24 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
         ],
     );
     let norm = compute_pipeline(device, RMS_NORM_SOURCE, "rms_norm", &norm_layout)?;
+    let norm_pair_layout = compute_layout(
+        device,
+        &[
+            storage_entry(0, true),
+            storage_entry(1, true),
+            storage_entry(2, true),
+            storage_entry(3, true),
+            storage_entry(4, false),
+            storage_entry(5, false),
+            uniform_entry(6),
+        ],
+    );
+    let norm_pair = compute_pipeline(
+        device,
+        RMS_NORM_PAIR_SOURCE,
+        "rms_norm_pair",
+        &norm_pair_layout,
+    )?;
     let qk_layout = compute_layout(
         device,
         &[
@@ -509,6 +531,8 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
         projection_layout,
         norm,
         norm_layout,
+        norm_pair,
+        norm_pair_layout,
         qk,
         qk_layout,
         attn,
@@ -557,10 +581,9 @@ struct Shared {
 }
 
 struct LayerGpu {
-    input_norm: wgpu::BindGroup,
-    pre_ffn_norm: wgpu::BindGroup,
-    post_attn_norm: wgpu::BindGroup,
-    post_ffn_norm: wgpu::BindGroup,
+    attn_norms: wgpu::BindGroup,
+    // Pairs with the next layer's input norm, except in the last layer.
+    ffn_norms: wgpu::BindGroup,
     qk: wgpu::BindGroup,
     attention: wgpu::BindGroup,
     qkv: Projection,
@@ -574,6 +597,7 @@ struct GpuRunner {
     queue: wgpu::Queue,
     pipelines: Pipelines,
     shared: Shared,
+    first_norm: wgpu::BindGroup,
     layers: Vec<LayerGpu>,
     final_norm: wgpu::BindGroup,
     lm_head: Projection,
@@ -729,6 +753,45 @@ impl GpuRunner {
                 ],
             )
         };
+        let norm_pair_params = create_buffer(
+            &device,
+            &queue,
+            16,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            &uniform_bytes(&[
+                hidden as u32,
+                config.post_norm_eps().to_bits(),
+                config.rms_norm_eps().to_bits(),
+                0,
+            ]),
+        );
+        let norm_pair = |buffers: [&wgpu::Buffer; 6]| {
+            let [input, post_weight, residual, pre_weight, sum, output] = buffers;
+            make_bind_group(
+                &device,
+                &pipelines.norm_pair_layout,
+                &[
+                    binding(0, input),
+                    binding(1, post_weight),
+                    binding(2, residual),
+                    binding(3, pre_weight),
+                    binding(4, sum),
+                    binding(5, output),
+                    binding(6, &norm_pair_params),
+                ],
+            )
+        };
+        let input_norm_weights: Vec<_> = layers
+            .iter()
+            .map(|layer| upload_f32(&device, &queue, &layer.input_layernorm))
+            .collect();
+        let first_norm = norm(
+            &shared.hidden0,
+            &input_norm_weights[0],
+            &shared.hidden0,
+            &shared.normed,
+            &shared.input_norm_params,
+        );
         let scale = 1.0_f32 / (head_dim as f32).sqrt();
         let project =
             |matrices: &[&MuseMatrix], columns, input: &wgpu::Buffer, output: &wgpu::Buffer| {
@@ -744,7 +807,7 @@ impl GpuRunner {
         let gpu_layers =
             crate::muse_backend::map_layers(layers.into_iter().enumerate(), |(index, layer)| {
                 let MuseLayerWeights {
-                    input_layernorm,
+                    input_layernorm: _,
                     post_attention_layernorm,
                     pre_feedforward_layernorm,
                     post_feedforward_layernorm,
@@ -757,38 +820,34 @@ impl GpuRunner {
                     mlp_up,
                     mlp_down,
                 } = layer;
-                let input_norm_weight = upload_f32(&device, &queue, &input_layernorm);
                 let post_attn_weight = upload_f32(&device, &queue, &post_attention_layernorm);
                 let pre_ffn_weight = upload_f32(&device, &queue, &pre_feedforward_layernorm);
                 let post_ffn_weight = upload_f32(&device, &queue, &post_feedforward_layernorm);
-                let input_norm = norm(
-                    &shared.hidden0,
-                    &input_norm_weight,
-                    &shared.hidden0,
-                    &shared.normed,
-                    &shared.input_norm_params,
-                );
-                let pre_ffn_norm = norm(
-                    &shared.hidden1,
-                    &pre_ffn_weight,
-                    &shared.hidden1,
-                    &shared.pre_mlp,
-                    &shared.input_norm_params,
-                );
-                let post_attn_norm = norm(
+                let attn_norms = norm_pair([
                     &shared.projected,
                     &post_attn_weight,
                     &shared.hidden0,
+                    &pre_ffn_weight,
                     &shared.hidden1,
-                    &shared.post_norm_params,
-                );
-                let post_ffn_norm = norm(
-                    &shared.down,
-                    &post_ffn_weight,
-                    &shared.hidden1,
-                    &shared.hidden0,
-                    &shared.post_norm_params,
-                );
+                    &shared.pre_mlp,
+                ]);
+                let ffn_norms = match input_norm_weights.get(index + 1) {
+                    Some(next_weight) => norm_pair([
+                        &shared.down,
+                        &post_ffn_weight,
+                        &shared.hidden1,
+                        next_weight,
+                        &shared.hidden0,
+                        &shared.normed,
+                    ]),
+                    None => norm(
+                        &shared.down,
+                        &post_ffn_weight,
+                        &shared.hidden1,
+                        &shared.hidden0,
+                        &shared.post_norm_params,
+                    ),
+                };
                 let qkv_op = project(
                     &[&q_proj, &k_proj, &v_proj, &attention_gate],
                     hidden,
@@ -879,10 +938,8 @@ impl GpuRunner {
                 let attention_bind =
                     make_bind_group(&device, &pipelines.attn_layout, &attn_entries);
                 Ok(LayerGpu {
-                    input_norm,
-                    pre_ffn_norm,
-                    post_attn_norm,
-                    post_ffn_norm,
+                    attn_norms,
+                    ffn_norms,
                     qk: qk_bind,
                     attention: attention_bind,
                     qkv: qkv_op,
@@ -911,6 +968,7 @@ impl GpuRunner {
             queue,
             pipelines,
             shared,
+            first_norm,
             layers: gpu_layers,
             final_norm,
             lm_head,
@@ -994,10 +1052,17 @@ fn record_op(pass: &mut wgpu::ComputePass<'_>, pipelines: &Pipelines, op: &Proje
 
 impl GpuRunner {
     fn wait(&self) -> Result<(), BackendError> {
-        self.device
-            .poll(wgpu::PollType::Wait)
-            .map_err(|error| BackendError::Io(format!("Metal poll failed: {error}")))
-            .map(|_| ())
+        // PollType::Wait checks once per millisecond, which delays every token.
+        loop {
+            let status = self
+                .device
+                .poll(wgpu::PollType::Poll)
+                .map_err(|error| BackendError::Io(format!("Metal poll failed: {error}")))?;
+            if status.is_queue_empty() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
     }
 
     fn advance_hidden(
@@ -1009,7 +1074,7 @@ impl GpuRunner {
     ) -> Result<Vec<f32>, BackendError> {
         // One partial needs a head vector and two scalars, at most two spare batch rows.
         let splits = if batch == 1 {
-            (position + 1).div_ceil(128).min((PREFILL_BATCH - 1) / 2) as u32
+            (position + 1).div_ceil(128).min(MAX_ATTENTION_SPLITS) as u32
         } else {
             1
         };
@@ -1019,26 +1084,33 @@ impl GpuRunner {
             0,
             &uniform_bytes(&[position as u32, batch, splits]),
         );
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("breeze-muse-gpu-batch"),
-            });
         let qk_groups = (self.num_heads + self.num_kv_heads) as u32;
         let attn_groups = self.num_kv_heads * (self.num_heads / self.num_kv_heads).div_ceil(4);
         let silu_groups = (self.intermediate as u32).div_ceil(256);
         let p = &self.pipelines;
-        {
+        let layer_count = self.layers.len();
+        // The GPU starts on the first layer while the CPU records the others.
+        for part in [0..1, 1..layer_count] {
+            let is_tail = part.start == 1;
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("breeze-muse-gpu-batch"),
+                });
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("breeze-muse-gpu-batch"),
                 timestamp_writes: None,
             });
-            for (index, layer) in self.layers.iter().enumerate() {
-                record_pass(&mut pass, &p.norm, &layer.input_norm, 1, batch);
+            if !is_tail {
+                record_pass(&mut pass, &p.norm, &self.first_norm, 1, batch);
+            }
+            for index in part {
+                let layer = &self.layers[index];
+                let is_last = index + 1 == layer_count;
                 record_op(&mut pass, p, &layer.qkv, batch);
                 record_pass(&mut pass, &p.qk, &layer.qk, qk_groups, batch);
                 // Later positions only need the last layer's cached keys and values.
-                if outputs == 0 && index + 1 == self.layers.len() {
+                if outputs == 0 && is_last {
                     break;
                 }
                 pass.set_bind_group(0, &layer.attention, &[]);
@@ -1054,19 +1126,20 @@ impl GpuRunner {
                     pass.dispatch_workgroups(self.num_heads as u32, 1, 1);
                 }
                 record_op(&mut pass, p, &layer.o_proj, batch);
-                record_pass(&mut pass, &p.norm, &layer.post_attn_norm, 1, batch);
-                record_pass(&mut pass, &p.norm, &layer.pre_ffn_norm, 1, batch);
+                record_pass(&mut pass, &p.norm_pair, &layer.attn_norms, 1, batch);
                 record_op(&mut pass, p, &layer.mlp_gate_up, batch);
                 record_pass(&mut pass, &p.silu, &self.silu_bind, silu_groups, batch);
                 record_op(&mut pass, p, &layer.mlp_down, batch);
-                record_pass(&mut pass, &p.norm, &layer.post_ffn_norm, 1, batch);
+                let norms = if is_last { &p.norm } else { &p.norm_pair };
+                record_pass(&mut pass, norms, &layer.ffn_norms, 1, batch);
             }
-            if outputs != 0 {
+            if is_tail && outputs != 0 {
                 record_pass(&mut pass, &p.norm, &self.final_norm, 1, outputs);
                 record_op(&mut pass, p, &self.lm_head, outputs);
             }
+            drop(pass);
+            self.queue.submit(Some(encoder.finish()));
         }
-        self.queue.submit(Some(encoder.finish()));
         if outputs == 0 {
             return Ok(Vec::new());
         }
@@ -1179,7 +1252,7 @@ impl MuseGpuModel {
         )?;
         // A cache hit must not change which tail tokens use full precision.
         let block = if runner.pipelines.q4k_prompt.is_some() {
-            PREFILL_BATCH
+            PROMPT_BLOCK
         } else {
             PREFIX_BLOCK
         };
@@ -1222,7 +1295,10 @@ impl MuseGpuModel {
         let mut raw = Vec::new();
         let mut hidden =
             Vec::with_capacity(ids.len().min(PREFILL_BATCH) * self.config.hidden_size() * 4);
-        for tokens in ids.chunks(PREFILL_BATCH) {
+        let mut rest = ids;
+        while !rest.is_empty() {
+            let tokens;
+            (tokens, rest) = rest.split_at(next_batch(rest.len()));
             hidden.clear();
             for &id in tokens {
                 let embed = self.embed.row(id as usize, self.config.hidden_size())?;

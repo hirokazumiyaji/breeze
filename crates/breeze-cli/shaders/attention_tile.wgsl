@@ -94,10 +94,11 @@ fn attention_tile(
     var total = vec4<f32>(0.0);
     var acc0 = mat4x4<f32>();
     var acc1 = mat4x4<f32>();
-    var absolute = position + 1u - min(position + 1u, params.window);
+    // Fixed key blocks keep the summation order independent of batch boundaries.
+    var absolute = (position + 1u - min(position + 1u, params.window)) / KEYS * KEYS;
     while (absolute < end) {
         let slot = absolute % params.slots;
-        let count = min(KEYS, min(end - absolute, params.slots - slot));
+        let count = min(KEYS - absolute % KEYS, min(end - absolute, params.slots - slot));
         // naga does not reset a variable declared in a loop without an initializer.
         var s = mat4x4<f32>();
         for (var c = 0u; c < 4u; c++) {
