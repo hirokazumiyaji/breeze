@@ -23,7 +23,7 @@
   tiny-model logits against the Python reference across prefill, decode,
   multi-token and checkpoint/restore paths, sliding-window behavior, invalid
   input/context/weight rejection, packed INT4 matvec and GGUF Q4_K block
-  dequantization (5 integration tests).
+  dequantization, and the conversion of BF16 matrices (6 integration tests).
 - `crates/breeze-cli/src/muse_tokenizer.rs` loads Muse's `tokenizer.json`
   through the host `tokenizers` crate, recognizes the 200k BPE vocabulary plus
   2048 added tokens, and renders the text-only Muse chat markers.
@@ -118,7 +118,7 @@
 
 ## Verified
 
-- `cargo test -p breeze-models --test muse_glimmer` passes 5 tests.
+- `cargo test -p breeze-models --test muse_glimmer` passes 6 tests.
 - `muse_run` checks the GGUF norm offsets and Q/K ordering against the dense
   fixture. `muse_metal` compares native Q4_K GPU logits with a synthetic CPU
   reference on a two-layer model with sliding and full attention. The test
@@ -1540,7 +1540,6 @@ token for token.
   kernel gap.
 - Activations remain F32. Quality parity with the trained INT8 activation
   setup still needs evaluation.
-  The GGUF Q4_K path only implements the types present in Unsloth's
-  `UD-Q4_K_XL` (F32 norms, Q4_K matrices) and does not implement k-quants such
-  as Q6_K/Q5_K/Q8_0.
+  The GGUF path only implements F32, BF16 and Q4_K. It does not implement other
+  k-quants such as Q6_K/Q5_K/Q8_0.
 - Vision input is intentionally out of scope for the first text-only port.

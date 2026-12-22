@@ -355,3 +355,24 @@ fn gguf_q4k_block_dequantizes_and_matmuls() {
     wrapped.matvec(&input, &mut output).expect("matvec");
     assert!((output[0] - 384.0).abs() < 1e-3);
 }
+
+#[test]
+fn bf16_matrix_converts_to_q4k() {
+    let values: Vec<f32> = (0..512)
+        .map(|i| ((i * 37 % 101) as f32 - 30.0) * (1 + i / 32) as f32)
+        .collect();
+    let raw = values
+        .iter()
+        .flat_map(|value| ((value.to_bits() >> 16) as u16).to_le_bytes())
+        .collect();
+    let matrix = MuseGgufMatrix::from_bf16(2, 256, raw).unwrap();
+    let matrix = matrix.quantized().unwrap();
+    assert!(matrix.q4k_bytes().is_some());
+    let matrix = MuseMatrix::Gguf(matrix);
+    for (row, expected) in values.chunks_exact(256).enumerate() {
+        let largest = expected.iter().fold(0.0_f32, |high, v| high.max(v.abs()));
+        for (got, want) in matrix.row(row, 256).unwrap().iter().zip(expected) {
+            assert!((got - want).abs() < largest / 15.0, "{got} vs {want}");
+        }
+    }
+}

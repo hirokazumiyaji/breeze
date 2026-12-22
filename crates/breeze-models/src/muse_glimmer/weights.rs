@@ -1,8 +1,9 @@
 //! Dense and packed-INT4 weight storage for the Muse Glimmer 1.5 text model.
 
+use alloc::vec;
 use alloc::vec::Vec;
 
-use breeze_core::quant::f16_to_f32;
+use breeze_core::quant::{bf16_to_f32, f16_to_f32, f32_to_f16};
 
 use crate::ModelError;
 
@@ -131,9 +132,10 @@ pub enum MuseMatrix {
     Quant(MuseQuantMatrix),
     Gguf(MuseGgufMatrix),
 }
-/// Raw GGUF tensor data for a Muse matrix (F32 or GGML Q4_K).
+/// Raw GGUF tensor data for a Muse matrix.
 pub enum MuseGgufData {
     F32(Vec<f32>),
+    Bf16(Vec<u8>),
     Q4K(Vec<u8>),
 }
 
@@ -142,6 +144,39 @@ pub struct MuseGgufMatrix {
     rows: usize,
     columns: usize,
     data: MuseGgufData,
+}
+
+fn quantize_block(values: &[f32], block: &mut [u8]) {
+    let mut minimums = [0.0_f32; 8];
+    let mut scales = [0.0_f32; 8];
+    for (j, group) in values.chunks_exact(32).enumerate() {
+        minimums[j] = -group.iter().copied().fold(0.0, f32::min);
+        scales[j] = (group.iter().copied().fold(0.0, f32::max) + minimums[j]) / 15.0;
+    }
+    let mut step = |at: usize, values: &[f32; 8]| {
+        let bits = f32_to_f16(values.iter().copied().fold(0.0, f32::max) / 63.0);
+        block[at..at + 2].copy_from_slice(&bits.to_le_bytes());
+        f16_to_f32(bits).max(f32::MIN_POSITIVE)
+    };
+    let (d, dmin) = (step(0, &scales), step(2, &minimums));
+    for (j, group) in values.chunks_exact(32).enumerate() {
+        let scale = (scales[j] / d + 0.5).min(63.0) as u8;
+        let minimum = (minimums[j] / dmin + 0.5).min(63.0) as u8;
+        if j < 4 {
+            block[4 + j] |= scale;
+            block[8 + j] |= minimum;
+        } else {
+            block[j] |= scale >> 4 << 6;
+            block[4 + j] |= minimum >> 4 << 6;
+            block[8 + j] = (scale & 15) | minimum << 4;
+        }
+        let inverse = (d * f32::from(scale)).max(f32::MIN_POSITIVE).recip();
+        let offset = dmin * f32::from(minimum);
+        for (i, value) in group.iter().enumerate() {
+            let code = ((value + offset) * inverse + 0.5).min(15.0) as u8;
+            block[16 + j / 2 * 32 + i] |= code << (j % 2 * 4);
+        }
+    }
 }
 
 impl MuseGgufMatrix {
@@ -159,6 +194,17 @@ impl MuseGgufMatrix {
             rows,
             columns,
             data: MuseGgufData::F32(values),
+        })
+    }
+
+    pub fn from_bf16(rows: usize, columns: usize, raw: Vec<u8>) -> Result<Self, ModelError> {
+        if rows == 0 || columns == 0 || raw.len() != rows * columns * 2 {
+            return Err(ModelError::InvalidWeights);
+        }
+        Ok(Self {
+            rows,
+            columns,
+            data: MuseGgufData::Bf16(raw),
         })
     }
 
@@ -181,6 +227,22 @@ impl MuseGgufMatrix {
         })
     }
 
+    /// Converts the matrix to Q4_K with a plain range fit of every group.
+    pub fn quantized(self) -> Result<Self, ModelError> {
+        if self.q4k_bytes().is_some() {
+            return Ok(self);
+        }
+        let mut raw = vec![0; self.rows * self.columns / 256 * 144];
+        let mut blocks = raw.chunks_exact_mut(144);
+        for row in 0..self.rows {
+            let values = self.row_values(row)?;
+            for (values, block) in values.chunks_exact(256).zip(&mut blocks) {
+                quantize_block(values, block);
+            }
+        }
+        Self::from_q4k(self.rows, self.columns, raw)
+    }
+
     pub fn rows(&self) -> usize {
         self.rows
     }
@@ -192,7 +254,7 @@ impl MuseGgufMatrix {
     pub fn q4k_bytes(&self) -> Option<&[u8]> {
         match &self.data {
             MuseGgufData::Q4K(bytes) => Some(bytes),
-            MuseGgufData::F32(_) => None,
+            MuseGgufData::F32(_) | MuseGgufData::Bf16(_) => None,
         }
     }
 
@@ -250,6 +312,13 @@ impl MuseGgufMatrix {
                 let mut output = Vec::with_capacity(self.columns);
                 output.extend_from_slice(&values[start..start + self.columns]);
                 Ok(output)
+            }
+            MuseGgufData::Bf16(raw) => {
+                let start = row * self.columns * 2;
+                let values = raw[start..start + self.columns * 2].chunks_exact(2);
+                Ok(values
+                    .map(|v| bf16_to_f32(u16::from_le_bytes([v[0], v[1]])))
+                    .collect())
             }
             MuseGgufData::Q4K(raw) => {
                 let blocks = self.columns / 256;
@@ -396,7 +465,7 @@ impl MuseMatrix {
             Self::Quant(matrix) => matrix.packed.len() + matrix.scales.len() + matrix.offsets.len(),
             Self::Gguf(matrix) => match &matrix.data {
                 MuseGgufData::F32(values) => values.len(),
-                MuseGgufData::Q4K(raw) => raw.len(),
+                MuseGgufData::Bf16(raw) | MuseGgufData::Q4K(raw) => raw.len(),
             },
         }
     }
