@@ -26,6 +26,9 @@ const Q4K_TILE_ROWS: usize = 64;
 const Q4K_VEC4S_PER_BLOCK: usize = 576;
 // Decode slows down when one dispatch launches more warps than the GPU can hold.
 const Q4K_CHUNK_ROWS: usize = 19_968;
+// Each row takes one of the 65,535 workgroups that a dispatch allows. Multiples
+// of 64 rows keep the binding offsets aligned.
+const AFFINE_CHUNK_ROWS: usize = 65_472;
 const Q4K_SOURCE: &str = include_str!("../shaders/q4k.wgsl");
 const Q4K_DECODE_SOURCE: &str = include_str!("../shaders/q4k_decode.wgsl");
 const AFFINE_SOURCE: &str = include_str!("../shaders/affine4.wgsl");
@@ -94,6 +97,8 @@ fn open_device(f16_prefill: bool) -> Result<(wgpu::Device, wgpu::Queue), Backend
             max_compute_workgroup_storage_size: 20 * 1024,
             max_compute_invocations_per_workgroup: 512,
             max_compute_workgroup_size_x: 512,
+            max_buffer_size: adapter.limits().max_buffer_size,
+            max_storage_buffer_binding_size: adapter.limits().max_storage_buffer_binding_size,
             ..wgpu::Limits::default()
         },
         memory_hints: wgpu::MemoryHints::Performance,
@@ -253,91 +258,64 @@ impl Projection {
             .iter()
             .try_fold(0, |sum, m| m.rows(columns).map(|n| sum + n))?;
         let stride = sources.iter().map(|s| s.len()).sum::<usize>() / rows;
-        let limits = device.limits();
-        let mut max_rows = (limits.max_storage_buffer_binding_size as usize / stride)
-            .min(limits.max_compute_workgroups_per_dimension as usize);
-        if max_rows == 0 {
+        let padded_rows = rows.next_multiple_of(Q4K_TILE_ROWS);
+        let size = (padded_rows * stride) as u64;
+        if size > u64::from(device.limits().max_storage_buffer_binding_size) {
             return Err(BackendError::Budget(String::from(
-                "projection row exceeds Metal limits",
+                "projection exceeds the Metal binding limit",
             )));
         }
+        let weights = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("breeze-projection-weights"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_WRITE,
+            mapped_at_creation: true,
+        });
+        let mut mapped = weights.slice(..).get_mapped_range_mut();
         if q4k {
-            if max_rows < Q4K_TILE_ROWS && rows > max_rows {
-                return Err(BackendError::Budget(String::from(
-                    "projection tile exceeds the Metal binding limit",
-                )));
+            let blocks = columns / 256;
+            let row_stride = blocks * 144;
+            let source_rows = sources
+                .iter()
+                .flat_map(|bytes| bytes.chunks_exact(row_stride));
+            for (row, src_row) in source_rows.enumerate() {
+                let tile = row / Q4K_TILE_ROWS;
+                let within = row % Q4K_TILE_ROWS;
+                let group = within / 8;
+                let sub = within % 8;
+                let parity = sub & 1;
+                let pair = sub / 2;
+                let header = group * 8 + parity * 4 + pair;
+                for (block, src) in src_row.as_chunks::<144>().0.iter().enumerate() {
+                    let dest = (tile * blocks + block) * Q4K_VEC4S_PER_BLOCK * 16;
+                    let header_dst = dest + header * 16;
+                    mapped[header_dst..header_dst + 16].copy_from_slice(&src[..16]);
+                    for plane in 0..8 {
+                        let slot = 64 + group * 64 + parity * 32 + plane * 4 + pair;
+                        let dst = dest + slot * 16;
+                        mapped[dst..dst + 16]
+                            .copy_from_slice(&src[16 + plane * 16..16 + plane * 16 + 16]);
+                    }
+                }
             }
-            // Chunks must start on a 64-row tile boundary.
-            max_rows = max_rows.min(Q4K_CHUNK_ROWS);
-            max_rows -= max_rows % Q4K_TILE_ROWS;
-            if max_rows == 0 {
-                max_rows = rows;
+        } else {
+            let mut rest = &mut mapped[..];
+            for source in &mut sources {
+                let target;
+                (target, rest) = rest.split_at_mut(source.len());
+                source.read_exact(target)?;
             }
         }
+        drop(mapped);
+        weights.unmap();
+        let max_rows = if q4k {
+            Q4K_CHUNK_ROWS
+        } else {
+            AFFINE_CHUNK_ROWS
+        };
         let mut chunks = Vec::new();
-        let mut source = 0;
         for first in (0..rows).step_by(max_rows) {
             let count = max_rows.min(rows - first);
-            let padded_rows = if q4k {
-                count.div_ceil(Q4K_TILE_ROWS) * Q4K_TILE_ROWS
-            } else {
-                count
-            };
-            let weights = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("breeze-projection-weights"),
-                size: (padded_rows * stride) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_WRITE,
-                mapped_at_creation: true,
-            });
-            if q4k {
-                let blocks = columns / 256;
-                let row_stride = blocks * 144;
-                let mut mapped = weights.slice(..).get_mapped_range_mut();
-                let mut matrix_row = 0_usize;
-                for bytes in &sources {
-                    let matrix_rows = bytes.len() / row_stride;
-                    let start = first.max(matrix_row);
-                    let end = (first + count).min(matrix_row + matrix_rows);
-                    for row in start..end {
-                        let local = row - first;
-                        let tile = local / Q4K_TILE_ROWS;
-                        let within = local % Q4K_TILE_ROWS;
-                        let group = within / 8;
-                        let sub = within % 8;
-                        let parity = sub & 1;
-                        let pair = sub / 2;
-                        let header = group * 8 + parity * 4 + pair;
-                        let src_row = &bytes[(row - matrix_row) * row_stride..][..row_stride];
-                        for block in 0..blocks {
-                            let src = &src_row[block * 144..block * 144 + 144];
-                            let dest = (tile * blocks * Q4K_VEC4S_PER_BLOCK
-                                + block * Q4K_VEC4S_PER_BLOCK)
-                                * 16;
-                            let header_dst = dest + header * 16;
-                            mapped[header_dst..header_dst + 16].copy_from_slice(&src[..16]);
-                            for plane in 0..8 {
-                                let slot = 64 + group * 64 + parity * 32 + plane * 4 + pair;
-                                let dst = dest + slot * 16;
-                                mapped[dst..dst + 16]
-                                    .copy_from_slice(&src[16 + plane * 16..16 + plane * 16 + 16]);
-                            }
-                        }
-                    }
-                    matrix_row += matrix_rows;
-                }
-            } else {
-                let mut mapped = weights.slice(..).get_mapped_range_mut();
-                let mut dest = &mut mapped[..];
-                while !dest.is_empty() {
-                    let n = sources[source].len().min(dest.len());
-                    sources[source].read_exact(&mut dest[..n])?;
-                    dest = &mut dest[n..];
-                    if sources[source].is_empty() {
-                        source += 1;
-                    }
-                }
-            }
-            weights.unmap();
             let params = create_buffer(
                 device,
                 queue,
@@ -345,11 +323,21 @@ impl Projection {
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 &uniform_bytes(&[columns as u32, rows as u32, first as u32, count as u32]),
             );
+            let slice = wgpu::BufferBinding {
+                buffer: &weights,
+                offset: (first * stride) as u64,
+                size: std::num::NonZeroU64::new(
+                    (count.next_multiple_of(Q4K_TILE_ROWS) * stride) as u64,
+                ),
+            };
             let bind = make_bind_group(
                 device,
                 layout,
                 &[
-                    binding(0, &weights),
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(slice),
+                    },
                     binding(1, input),
                     binding(2, output),
                     binding(3, &params),
