@@ -395,7 +395,7 @@ fn execute_muse(
                 return run_muse_model(loaded.model, &loaded.tokenizer, arguments, stdin, stdout);
             }
             Err(error) if strict_metal => return Err(RunError::Backend(error)),
-            Err(_) => {}
+            Err(error) => eprintln!("Metal failed, running on the CPU instead: {error}"),
         }
     }
     let loaded = load_muse(&arguments.model)?;

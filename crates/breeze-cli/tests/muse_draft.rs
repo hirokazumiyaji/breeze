@@ -2,7 +2,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
+use breeze_cli::generate::Worker;
 use breeze_cli::muse_backend::load_muse_parts;
 use breeze_cli::muse_gguf::load_draft;
 use breeze_cli::muse_gpu::load_muse_gpu;
@@ -67,10 +69,10 @@ fn layer(index: usize, tensors: &[(&str, u32, usize, usize)]) -> Vec<(String, u3
     tensors.iter().map(named).collect()
 }
 
-fn write_target(directory: &Path) {
+fn write_target(directory: &Path, output_kind: u32) {
     let mut tensors = vec![
         ("token_embd.weight".into(), Q4_K, 256, 14),
-        ("output.weight".into(), Q4_K, 256, 14),
+        ("output.weight".into(), output_kind, 256, 14),
         ("output_norm.weight".into(), F32, 256, 1),
     ];
     for index in 0..2 {
@@ -150,7 +152,7 @@ fn tiny_model(test: &str) -> PathBuf {
     fs::write(directory.join("config.json"), config).unwrap();
     let tokenizer = "tokenizer.json";
     fs::copy(fixture.join(tokenizer), directory.join(tokenizer)).unwrap();
-    write_target(&directory);
+    write_target(&directory, Q4_K);
     directory
 }
 
@@ -170,10 +172,23 @@ fn draft_file_loads_with_its_target() {
 }
 
 #[test]
-fn draft_model_follows_the_context() {
+fn draft_model_follows_the_context_and_keeps_the_output() {
     let directory = tiny_model("run");
+    let cancel = AtomicBool::new(false);
     let prompt: Vec<u32> = (0..100).map(|i| (i * 7 + i / 5) % 13).collect();
+    let generate = |model| {
+        let mut worker = Worker::new(model);
+        let (output, _) = worker
+            .run_stream(&prompt, 60, &[], &cancel, &mut |_| true)
+            .unwrap();
+        output.tokens
+    };
+    let expected = generate(load_muse_gpu(&directory, 640).unwrap().model);
+
     write_draft(&directory, 13);
+    write_target(&directory, F32);
+    assert!(load_muse_gpu(&directory, 640).is_err());
+    write_target(&directory, Q4_K);
     let mut model = load_muse_gpu(&directory, 640).unwrap().model;
     let mut guess = |prompt: &[u32], size| {
         let mut state = model.start().unwrap();
@@ -188,5 +203,6 @@ fn draft_model_follows_the_context() {
     for size in [8, 1] {
         assert_eq!(guess(&prompt, size), guesses);
     }
+    assert_eq!(generate(model), expected);
     fs::remove_dir_all(&directory).unwrap();
 }

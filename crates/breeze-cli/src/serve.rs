@@ -1131,7 +1131,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                         eprintln!("{error}");
                         return 1;
                     }
-                    Err(_) => {}
+                    Err(error) => eprintln!("Metal failed, running on the CPU instead: {error}"),
                 }
             }
         }

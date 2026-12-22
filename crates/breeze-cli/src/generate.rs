@@ -19,6 +19,8 @@ use breeze_models::qwen4::mtp::SpeculativeState;
 
 pub(crate) const PREFILL_BATCH: usize = 512;
 pub(crate) const PROMPT_TILE: usize = 64;
+/// Copies of this much text are right as often as a draft model's guesses.
+const RELIABLE_MATCH: usize = 8;
 
 /// Muse runs whole tiles of 64 prompt tokens on other kernels than smaller
 /// batches, which round differently. Giving the tail its own batch keeps results
@@ -237,9 +239,9 @@ struct GreedyInput<'a> {
     first: Option<u32>,
 }
 
-/// Finds the latest copy of the longest possible end of `text`. Returns the last
-/// token and guesses for the next ones.
-fn lookup(text: &[u32], limit: usize) -> Vec<u32> {
+/// Finds the latest copy of the longest possible end of `text`. Returns how many
+/// tokens match, and the last token with guesses for the next ones.
+fn lookup(text: &[u32], limit: usize) -> (usize, Vec<u32>) {
     const MAX_MATCH: usize = 16;
     let last = text.len() - 1;
     let mut longest = 0;
@@ -254,7 +256,7 @@ fn lookup(text: &[u32], limit: usize) -> Vec<u32> {
     // A copy that reaches the end of the text goes on with its own beginning.
     let copied = text[start..last].iter().cycle().skip(1);
     let guesses = text[last..].iter().chain(copied).take(limit);
-    guesses.copied().collect()
+    (longest, guesses.copied().collect())
 }
 
 fn generate_greedy_timed<M: Model>(
@@ -323,8 +325,14 @@ where
         next = if let Some(token) = pending.next() {
             token
         } else if limit > 1 {
+            let (matched, copied) = lookup(&text, limit);
+            let guesses = if matched < RELIABLE_MATCH && limit == window {
+                model.draft(state, next)?
+            } else {
+                None
+            };
             pending = model
-                .verify_greedy(state, &lookup(&text, limit))
+                .verify_greedy(state, &guesses.unwrap_or(copied))
                 .map_err(greedy_error)?
                 .into_iter();
             pending.next().ok_or(ModelError::InvalidState)?
@@ -737,8 +745,8 @@ where
 #[test]
 fn lookup_copies_the_latest_text_after_the_longest_match() {
     let text = [1, 2, 3, 4, 9, 2, 3, 5, 8, 3, 6, 1, 2, 3];
-    assert_eq!(lookup(&text, 8), [3, 4, 9, 2, 3, 5, 8, 3]);
-    assert_eq!(lookup(&text, 3), [3, 4, 9]);
-    assert_eq!(lookup(&text[..10], 8), [3, 5, 8, 3, 5, 8, 3, 5]);
-    assert_eq!(lookup(&text[..9], 8), [8]);
+    assert_eq!(lookup(&text, 8), (3, vec![3, 4, 9, 2, 3, 5, 8, 3]));
+    assert_eq!(lookup(&text, 3), (3, vec![3, 4, 9]));
+    assert_eq!(lookup(&text[..10], 8), (1, vec![3, 5, 8, 3, 5, 8, 3, 5]));
+    assert_eq!(lookup(&text[..9], 8), (0, vec![8]));
 }
