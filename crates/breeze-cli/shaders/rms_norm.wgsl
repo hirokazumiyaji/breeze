@@ -5,10 +5,10 @@ struct Params {
     eps: f32,
 }
 
-@group(0) @binding(0) var<storage, read> input: array<f32>;
-@group(0) @binding(1) var<storage, read> weight: array<f32>;
-@group(0) @binding(2) var<storage, read> residual_in: array<f32>;
-@group(0) @binding(3) var<storage, read_write> output: array<f32>;
+@group(0) @binding(0) var<storage, read> input: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> weight: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> residual_in: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> output: array<vec4<f32>>;
 @group(0) @binding(4) var<uniform> params: Params;
 
 struct Batch {
@@ -28,11 +28,12 @@ fn rms_norm(
     @builtin(num_subgroups) groups: u32,
     @builtin(subgroup_invocation_id) lane: u32,
 ) {
-    let base = (batch.count - grid.y + wg.y) * params.n;
+    let width = params.n / 4u;
+    let base = (batch.count - grid.y + wg.y) * width;
     var sum = 0.0;
-    for (var i = tid; i < params.n; i += 256u) {
+    for (var i = tid; i < width; i += 256u) {
         let value = input[base + i];
-        sum += value * value;
+        sum += dot(value, value);
     }
     let partial = subgroupAdd(sum);
     if (lane == 0u) {
@@ -44,12 +45,12 @@ fn rms_norm(
         total += partials[i];
     }
     let inv = 1.0 / sqrt(total / f32(params.n) + params.eps);
-    for (var i = tid; i < params.n; i += 256u) {
-        let scale = weight[i] + f32(params.centered);
+    for (var i = tid; i < width; i += 256u) {
+        let scale = weight[i] + vec4<f32>(f32(params.centered));
         var value = input[base + i] * inv * scale;
         if (params.residual != 0u) {
             value += residual_in[base + i];
         }
-        output[wg.y * params.n + i] = value;
+        output[wg.y * width + i] = value;
     }
 }
