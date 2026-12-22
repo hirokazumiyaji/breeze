@@ -18,9 +18,10 @@ use crate::muse_tokenizer::MuseTokenizer;
 
 const PREFIX_BLOCK: usize = 64;
 const VERIFY_BATCH: usize = 32;
-const ATTENTION_SPLITS: u32 = 16;
 const ATTENTION_TILE: u32 = 8;
 const ATTENTION_HEAD_DIM: usize = 128;
+// Smaller batches launch too few attention tiles to fill the GPU.
+const ATTENTION_FULL_BATCH: u32 = 64;
 // Attention sums exp(score) in FP32, which overflows near exp(88).
 const MAX_ATTENTION_SCORE: f32 = 64.0;
 const AFFINE_TILE: u32 = 8;
@@ -40,9 +41,6 @@ const RMS_NORM_SOURCE: &str = include_str!("../shaders/rms_norm.wgsl");
 const RMS_NORM_PAIR_SOURCE: &str = include_str!("../shaders/rms_norm_pair.wgsl");
 const QK_ROPE_KV_SOURCE: &str = include_str!("../shaders/qk_rope_kv.wgsl");
 const ATTENTION_SOURCE: &str = include_str!("../shaders/attention.wgsl");
-const ATTENTION_TILE_SOURCE: &str = include_str!("../shaders/attention_tile.wgsl");
-// Smaller batches launch too few tiled workgroups to fill the GPU.
-const ATTENTION_TILE_BATCH: u32 = 64;
 const SILU_MUL_SOURCE: &str = include_str!("../shaders/silu_mul.wgsl");
 
 struct ThreadWake {
@@ -398,7 +396,7 @@ struct Q4kTiles {
 struct Attention {
     score: wgpu::ComputePipeline,
     /// Adds up the partial results of attention.metal.
-    merge: wgpu::ComputePipeline,
+    merge: Option<wgpu::ComputePipeline>,
 }
 
 impl Attention {
@@ -407,15 +405,26 @@ impl Attention {
     fn splits(batch: u32) -> u32 {
         if batch == 1 {
             40
-        } else if batch < ATTENTION_TILE_BATCH {
+        } else if batch < ATTENTION_FULL_BATCH {
             20_u32.div_ceil(batch.div_ceil(ATTENTION_TILE))
         } else {
             1
         }
     }
 
-    fn record(&self, pass: &mut wgpu::ComputePass<'_>, heads: u32, batch: u32) {
+    fn record(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        bind: &wgpu::BindGroup,
+        heads: u32,
+        batch: u32,
+    ) {
+        pass.set_bind_group(0, bind, &[]);
         pass.set_pipeline(&self.score);
+        let Some(merge) = &self.merge else {
+            pass.dispatch_workgroups(heads, batch, 1);
+            return;
+        };
         // A tile holds eight tokens of one head, or eight heads of one token.
         let (columns, rows) = if batch == 1 {
             (heads / ATTENTION_TILE, 1)
@@ -423,7 +432,7 @@ impl Attention {
             (heads, batch.div_ceil(ATTENTION_TILE))
         };
         pass.dispatch_workgroups(columns, rows, Self::splits(batch));
-        pass.set_pipeline(&self.merge);
+        pass.set_pipeline(merge);
         pass.dispatch_workgroups(columns, rows, 1);
     }
 }
@@ -442,11 +451,7 @@ struct Pipelines {
     norm_pair_layout: wgpu::BindGroupLayout,
     qk: wgpu::ComputePipeline,
     qk_layout: wgpu::BindGroupLayout,
-    attn: wgpu::ComputePipeline,
-    merge_attn: wgpu::ComputePipeline,
-    attn_tile: wgpu::ComputePipeline,
-    /// Replaces the three kernels above if the heads fit attention.metal.
-    attention: Option<Attention>,
+    attention: Attention,
     /// The KV cache holds FP16 instead of FP32.
     f16_cache: bool,
     attn_layout: wgpu::BindGroupLayout,
@@ -575,24 +580,21 @@ fn create_pipelines(device: &wgpu::Device, tiled: bool) -> Result<Pipelines, Bac
             uniform_entry(6),
         ],
     );
-    let attn = compute_pipeline(device, ATTENTION_SOURCE, "attention", &attn_layout)?;
-    let merge_attn = compute_pipeline(device, ATTENTION_SOURCE, "merge_attention", &attn_layout)?;
-    let attn_tile = compute_pipeline(
-        device,
-        ATTENTION_TILE_SOURCE,
-        "attention_tile",
-        &attn_layout,
-    )?;
-    let attention = tiled.then(|| {
+    let attention = if tiled {
         let pipeline = |entry| {
             let shader = breeze_msl::attention(device, entry, f16_cache);
             module_pipeline(device, &shader, entry, &attn_layout)
         };
         Attention {
             score: pipeline("attention"),
-            merge: pipeline("merge_attention"),
+            merge: Some(pipeline("merge_attention")),
         }
-    });
+    } else {
+        Attention {
+            score: compute_pipeline(device, ATTENTION_SOURCE, "attention", &attn_layout)?,
+            merge: None,
+        }
+    };
     let silu_layout = compute_layout(
         device,
         &[
@@ -616,9 +618,6 @@ fn create_pipelines(device: &wgpu::Device, tiled: bool) -> Result<Pipelines, Bac
         norm_pair_layout,
         qk,
         qk_layout,
-        attn,
-        merge_attn,
-        attn_tile,
         attention,
         f16_cache,
         attn_layout,
@@ -1169,24 +1168,15 @@ impl GpuRunner {
         outputs: u32,
     ) -> Result<Vec<f32>, BackendError> {
         self.queue.write_buffer(&self.shared.hidden0, 0, hidden);
-        let p = &self.pipelines;
-        // The partials of a split decode step fit in the unused batch rows.
-        let splits = if p.attention.is_some() {
-            Attention::splits(batch)
-        } else if batch == 1 {
-            ATTENTION_SPLITS
-        } else {
-            1
-        };
         self.queue.write_buffer(
             &self.shared.position,
             0,
-            &uniform_bytes(&[position as u32, batch, splits]),
+            &uniform_bytes(&[position as u32, batch, Attention::splits(batch)]),
         );
         let heads = self.num_heads as u32;
         let qk_groups = heads + self.num_kv_heads as u32;
-        let attn_groups = self.num_kv_heads * (self.num_heads / self.num_kv_heads).div_ceil(4);
         let silu_groups = (self.intermediate as u32).div_ceil(256);
+        let p = &self.pipelines;
         let layer_count = self.layers.len();
         // The GPU starts on the first layer while the CPU records the others.
         for part in [0..1, 1..layer_count] {
@@ -1212,20 +1202,8 @@ impl GpuRunner {
                 if outputs == 0 && is_last {
                     break;
                 }
-                pass.set_bind_group(0, &layer.attention, &[]);
-                if let Some(attention) = &p.attention {
-                    attention.record(&mut pass, heads, batch);
-                } else if batch >= ATTENTION_TILE_BATCH {
-                    pass.set_pipeline(&p.attn_tile);
-                    pass.dispatch_workgroups(attn_groups as u32, batch.div_ceil(8), 1);
-                } else {
-                    pass.set_pipeline(&p.attn);
-                    pass.dispatch_workgroups(attn_groups as u32, batch, splits);
-                }
-                if p.attention.is_none() && splits > 1 {
-                    pass.set_pipeline(&p.merge_attn);
-                    pass.dispatch_workgroups(heads, 1, 1);
-                }
+                p.attention
+                    .record(&mut pass, &layer.attention, heads, batch);
                 record_op(&mut pass, p, &layer.o_proj, batch);
                 record_pass(&mut pass, &p.norm_pair, &layer.attn_norms, 1, batch);
                 record_op(&mut pass, p, &layer.mlp_gate_up, batch);
