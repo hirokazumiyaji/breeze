@@ -1,21 +1,80 @@
 //! Metal Shading Language kernels that WGSL cannot express.
 #![cfg(target_os = "macos")]
 
-/// Q4_K prompt tile of 64 rows by 32 tokens built on `simdgroup_matrix`.
+/// Q4_K prompt tile of 64 rows by 64 tokens built on `simdgroup_matrix`.
 ///
-/// The pipeline must use the Q4_K projection bind group layout. Row counts must
-/// be multiples of 64, and buffers must hold a multiple of 32 tokens.
-#[allow(unsafe_code)]
+/// The pipeline must use the Q4_K projection bind group layout with packed FP16
+/// activations. Matrices must have multiples of 64 rows and 256 columns, and
+/// buffers must hold a multiple of 64 tokens.
 pub fn q4k_prefill(device: &wgpu::Device) -> wgpu::ShaderModule {
-    // SAFETY: The source is fixed, its loops are bounded by the column count, and
-    // it stays in bounds for buffers that meet the shape requirements above.
+    module(
+        device,
+        "prefill",
+        128,
+        include_str!("../shaders/q4k_prefill.metal"),
+    )
+}
+
+/// Q4_K tile of 16 rows by 8 tokens for batches too small for `q4k_prefill`.
+///
+/// The pipeline must use the Q4_K projection bind group layout. Matrices must have
+/// a multiple of 256 columns and be padded to a multiple of 64 rows. Buffers must
+/// hold a multiple of 8 tokens.
+pub fn q4k_batch(device: &wgpu::Device) -> wgpu::ShaderModule {
+    module(
+        device,
+        "project_batch",
+        416,
+        include_str!("../shaders/q4k_batch.metal"),
+    )
+}
+
+/// How `attention` reads and writes the buffers it shares with other kernels.
+pub struct AttentionLayout {
+    /// Keys and values are cached in FP16.
+    pub f16_cache: bool,
+    /// Outputs follow the order of Q4_K projection inputs.
+    pub lanes: bool,
+    /// All tokens of a batch see each other, and outputs are not gated.
+    pub draft: bool,
+}
+
+/// Attention of eight queries per threadgroup built on `simdgroup_matrix`. The
+/// entry `attention` leaves partial sums for the entry `merge_attention`.
+///
+/// The pipelines must use the attention bind group layout. Heads must have 128
+/// channels, and each KV head must serve a multiple of 8 query heads unless every
+/// batch has several tokens. The KV cache must have a multiple of 8 slots, and
+/// buffers must hold a multiple of 8 tokens. The output buffer also needs room for
+/// 1,040 floats per eight queries and split. There must be at least one split.
+pub fn attention(
+    device: &wgpu::Device,
+    entry: &str,
+    layout: &AttentionLayout,
+) -> wgpu::ShaderModule {
+    let threads = if entry == "attention" { 32 } else { 128 };
+    let source = format!(
+        "typedef {} Cached;\nconstant bool LANES = {};\nconstant bool DRAFT = {};\n{}",
+        if layout.f16_cache { "half" } else { "float" },
+        layout.lanes,
+        layout.draft,
+        include_str!("../shaders/attention.metal"),
+    );
+    module(device, entry, threads, &source)
+}
+
+#[allow(unsafe_code)]
+fn module(device: &wgpu::Device, entry: &str, threads: u32, source: &str) -> wgpu::ShaderModule {
+    // SAFETY: Only the fixed sources above reach this call. Their loops are bounded
+    // by the shape parameters, and they stay in bounds for buffers that meet the
+    // documented requirements.
     unsafe {
         device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough::Msl(
             wgpu::ShaderModuleDescriptorMsl {
-                entry_point: String::from("prefill"),
-                label: Some("breeze-q4k-prefill"),
-                num_workgroups: (128, 1, 1),
-                source: include_str!("../shaders/q4k_prefill.metal").into(),
+                entry_point: String::from(entry),
+                label: Some(entry),
+                num_workgroups: (threads, 1, 1),
+                source: source.into(),
             },
         ))
     }

@@ -23,7 +23,7 @@
   tiny-model logits against the Python reference across prefill, decode,
   multi-token and checkpoint/restore paths, sliding-window behavior, invalid
   input/context/weight rejection, packed INT4 matvec and GGUF Q4_K block
-  dequantization (5 integration tests).
+  dequantization, and the conversion of BF16 matrices (6 integration tests).
 - `crates/breeze-cli/src/muse_tokenizer.rs` loads Muse's `tokenizer.json`
   through the host `tokenizers` crate, recognizes the 200k BPE vocabulary plus
   2048 added tokens, and renders the text-only Muse chat markers.
@@ -50,61 +50,55 @@
   Q4_K projections into mapped weight buffers as lane-ordered 64-row tiles.
   Headers are grouped by eight rows with even rows before odd rows; each code
   plane is ordered so a decode warp reads one contiguous 512-byte region for
-  each row of its row pair. The prefill shader reads the same tiles. It fuses
-  Q/K/V/gate and MLP gate/up across binding-sized chunks. Projections with
-  other formats use affine4. Embeddings retain the source representation.
+  each row of its row pair. Every eight bytes hold two neighboring columns of
+  each of the four 8-column groups, and the kernels that write projection inputs
+  use the same order. All projection kernels read the same tiles.
+  Q/K/V/gate and MLP gate/up are fused, and each projection has one weights
+  buffer. A model with matrices in other formats uses affine4 throughout.
+  Embeddings retain the source representation.
 - GGUF reads and Metal uploads each use up to eight workers, and tokenizer
   parsing runs concurrently with weight loading. Layers retain
-  their original order. Each GPU submission processes up to 128 tokens.
-  Below four tokens, a Q4_K workgroup computes 32 or 64 rows with two or
+  their original order. Each GPU submission processes up to 512 tokens.
+  Whole tiles of 64 prompt tokens and the rest of a prompt run in separate
+  batches. For a single token, a Q4_K workgroup computes 32 or 64 rows with two or
   three warps, chosen from the projection's shape.
   Every lane scores four rows against one read of its inputs, and the
   warps split the columns. Codes are multiplied and summed before the group
   scale and bias apply. Subgroup shuffles and shared memory combine the
   partial sums in f32.
-  Larger batches share decoded weights across 64 output rows. A full
-  64-token tile uses 128 threads, each accumulating the same 4 × 8 output
-  block in two 4 × 4 f32 matrices; each weight row is unpacked once for 64
-  tokens instead of once per 32 tokens. The two halves of the workgroup
-  unpack the low and high nibble tiles in parallel. Smaller tiles use 8, 16
-  or 32 tokens per workgroup. After the full 64-token tiles, a remainder of
-  1–8 tokens uses an 8-token tile, 9–16 uses a 16-token tile, 17–31 uses one
-  more full tile and 32–63 uses one or two full tiles plus an optional short
-  tail.
-  The high nibbles stay in their original bit positions, with their scale
-  divided by 16.
-- [FP16 prefill tiles](#half-precision-prefill-tiles) halve temporary tile
-  storage for Q4_K batches above 32 tokens. `BREEZE_MUSE_F16_PREFILL=0`
-  restores FP32 tiles.
+- Whole prompt tiles run on a [Metal
+  kernel](#larger-prompt-tiles-and-matrix-attention) that works in FP16 and
+  reads activations packed as FP16. Smaller batches use [another Metal
+  kernel](#small-batches-on-matrix-instructions), which computes 16 rows for
+  eight tokens in FP32. With `BREEZE_MUSE_F16_PREFILL=0` it covers whole prompt
+  tiles too.
 - Each layer writes the batch's keys and values before applying causal
-  attention. By default, sliding layers keep the window plus up to 127 positions so
+  attention. By default, sliding layers keep the window plus up to 512 positions so
   the last write cannot overwrite a key still needed by the first query.
-  Full layers retain the configured context. For this checkpoint, a 32,768-token
-  context allocates 0.97 GiB for keys and values. With `--prefix-cache`,
-  sliding layers retain the full context so that the worker can reuse
-  matching 128-token blocks by default or 64-token blocks with FP32 prefill.
-  Attention still respects the configured window.
-  The KV buffers use 3.25 GiB at 32,768 positions or 0.81 GiB at 8,192.
-- Each workgroup serves up to four query heads from one KV head. A vector
-  holds an independent score, maximum, denominator or accumulator for each
-  query head. The workgroup can reuse each key and value across these heads.
-  Each of the 64 threads tracks two scores 64 positions apart and applies
-  the same attention weights to two adjacent value channels. Reducing the
-  two score totals separately preserves the original summation order.
-  Each subgroup evaluates eight independent keys per iteration when they
-  fit, then scores the remaining keys individually. Online softmax reads up
-  to 128 positions per tile. For single-token generation past 128 positions,
-  up to 63 workgroups per group of query heads process separate ranges.
-  They store partial sums and maxima in unused batch rows. A second
-  dispatch rescales the sums to the common maximum before normalizing
-  and applying the output gate.
-- Batches of 64 or more prompt tokens use a separate attention shader that
-  computes scores and value sums as 4 × 4 matrix products. Each workgroup
-  covers eight tokens and four query heads and stages 64 keys at a time.
-- On intermediate prompt batches, the last layer stops after storing its
-  keys and values. Only the final batch needs its attention, output projection
+  Full layers retain the configured context. The cache holds FP16 values. For
+  this checkpoint, a 32,768-token context allocates 0.50 GiB for keys and values.
+  With `--prefix-cache`, sliding layers retain the full context so that the worker
+  can reuse matching 64-token blocks. Attention still respects the configured
+  window. The KV buffers then use 1.63 GiB at 32,768 positions or 0.41 GiB at
+  8,192. `BREEZE_MUSE_F16_PREFILL=0` keeps the cache in FP32, which doubles these
+  sizes.
+- One [Metal attention kernel](#larger-prompt-tiles-and-matrix-attention) serves
+  every batch size. A SIMD group scores eight queries that share their keys:
+  eight tokens of one head, or eight heads of a single token. [Scores are
+  bounded](#bounded-softmax-and-shared-norm-reductions), so the softmax needs no
+  running maximum and the keys can be split into partial sums. A second dispatch
+  adds the sums, normalizes and applies the output gate. Heads that do not have
+  128 channels, or KV heads that do not serve a multiple of eight query heads, use
+  a plain WGSL kernel.
+- On intermediate prompt batches, the last layer only computes its keys and
+  values. Only the final batch needs its attention, output projection
   and MLP. Only the final position needs the vocabulary projection and CPU
-  readback. Cancellation checks still occur every 128 input tokens.
+  readback. Cancellation checks occur between batches.
+- A [DFlash2 draft model](#dflash2-draft-model) in a `dflash-*.gguf` file next to
+  the model guesses seven tokens per pass. `muse_draft.rs` holds its weights and
+  the selector, and `muse_gpu/draft.rs` runs it on the kernels and buffers of its
+  target. Its KV cache adds 50 MiB, or 0.63 GiB with `--prefix-cache` at 32,768
+  positions.
 - The CPU maps the logits buffer directly. Greedy inference scans the full
   valid vocabulary and applies the monotonic softcap to new maxima. Comparing
   the transformed scores preserves the first ID on rounded ties. The full
@@ -129,20 +123,25 @@
 
 ## Verified
 
-- `cargo test -p breeze-models --test muse_glimmer` passes 5 tests.
+- `cargo test -p breeze-models --test muse_glimmer` passes 6 tests.
 - `muse_run` checks the GGUF norm offsets and Q/K ordering against the dense
   fixture. `muse_metal` compares native Q4_K GPU logits with a synthetic CPU
   reference on a two-layer model with sliding and full attention. The test
-  covers the 8/9, 16/17 and 32/33 cutoffs, a full 128-token batch, KV ring wraparound
-  and single-token decoding. Eleven splits of the same 128-token input
-  check exact logit agreement with a single submission across tile sizes.
+  covers batches of 1 to 128 tokens on both sides of each tile size. Drafts of 2
+  and 8 tokens must be accepted up to their first error. Logits must agree within
+  4e-4, or 1e-5 with `BREEZE_MUSE_F16_PREFILL=0`. A 600-token prompt that wraps
+  around the KV ring must match the same prompt in batches of 32, and eleven splits
+  of a 128-token input must match a single submission.
   The dense fixture also checks batched against
   serial Metal execution across batch and attention tile boundaries. A
   4,096-token test compares the last token of a full batch against a separate
-  decode using 32 attention splits. The cache tests cover an exact
+  decode step. The cache tests cover an exact
   match, edits on either side of a batch boundary, a shortened input,
   cancellation, external model access and context overflow. Streaming
   tests cover multi-token UTF-8 and cache accounting in diagnostics.
+- `muse_draft` writes a tiny model and a draft model to GGUF files. The draft model
+  must load with its BF16 matrices converted, follow its context independently of
+  the batch sizes, and leave the generated tokens unchanged.
 - The portable reference test uses 4 layers, hidden 16, 4 Q heads, 2 KV heads, head width 4,
   intermediate 24, vocab 32 and window 3; expected logits are stored in the test
   from the Python reference.
@@ -183,20 +182,21 @@ execution without speculative decoding or concurrent requests. The estimate
 omits activation and KV traffic, normalization, unpacking, scheduling and
 sampling. The effective weight bandwidth below is inferred from throughput.
 
-**Prefill.** Each GPU batch contains up to 128 input tokens. For a batch of
+**Prefill.** Each GPU batch contains up to 512 input tokens. For a batch of
 `b` tokens, count `2 × body × b` projection FLOPs and
 `4 × Q × sum(13t + 39 × min(t, 2048))` attention FLOPs, where `t` is each
 one-based position in the entire prompt. The latter covers query-key and weighted
 value products for 13 full and 39 sliding layers. For each intermediate
 batch, subtract the last layer's attention products and the cost of
-`H × (Q + 3F)` output and MLP weights. The fused input projection still
-computes all its rows. For each batch, take the larger of the ideal
+`H × (3Q + 3F)` query, gate, output and MLP weights. For each batch, take the larger of the ideal
 one-read weight time and the FP32 time. Add the vocabulary projection
 once per prompt. This assumes perfect reuse across the batch and omits
-work on padded positions. At 256 tokens the current estimate is 12.81
-TFLOP and 281.36 tok/s. The earlier measurements below used all layers
-for every position and a readout per 128 tokens including the tail
-(12.92 TFLOP and 278.41 tok/s at 256 tokens).
+work on padded positions. At 2,048 tokens the current estimate is 103.37
+TFLOP and 279.30 tok/s. It was 103.53 TFLOP while the last layer still
+computed its queries. Measurements below from before the 512-token batches
+used 128 (12.81 TFLOP and 281.36 tok/s at 256 tokens). The earliest ones also
+used all layers for every position and a readout per 128 tokens including the
+tail (12.92 TFLOP and 278.41 tok/s at 256 tokens).
 
 **Low Power Mode.** With AC power connected, three calibration runs each
 measured two sets of reductions over a 61.34 MB buffer and two sets of
@@ -762,6 +762,8 @@ inference was uncontrolled. The later samples cannot tell us how much of
 the elapsed time was due to other applications.
 
 ### Verified prompt lookup
+
+The [current rule](#drafts-from-the-longest-match) is simpler and drafts more often.
 
 The Muse Metal worker in `run` and `serve` searches the current prompt
 and generated IDs for the last six output IDs. The most recent eligible
@@ -1339,7 +1341,8 @@ prompts still matched the output from before this series.
 **Rejected.** Attention on `simdgroup_matrix` was up to three times slower when
 it reread queries for every key block. The best variant took 5% less attention
 time at 512 tokens, about 0.5% of prefill, which does not justify a second Metal
-kernel.
+kernel. A [later kernel](#larger-prompt-tiles-and-matrix-attention) keeps the
+queries in registers and takes about half the time.
 
 ### Bounded softmax and shared norm reductions
 
@@ -1388,6 +1391,184 @@ of 128 rows gained 3–7% on synthetic matrices but nothing in the model.
 Recording the commands of the next step in advance was no faster than submitting
 the first layer early.
 
+### Larger prompt tiles and matrix attention
+
+The target was 90% of the GPU's nominal 14.1 TFLOP/s for prompts. With the
+[work estimate above](#hardware-and-workload-ceilings), that is 251 tok/s for a
+2,048-token prompt.
+
+Four rounds with 2,048 input and 128 output tokens, set up as before, gave these
+medians ([individual runs](muse_warp_decode.csv), rounds 17–20):
+
+| Build | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: |
+| Bounded softmax | 217.04 | 22.70 |
+| One weights buffer per projection | 216.93 | 22.70 |
+| Tiles of 64 × 64 | 250.72 | 22.71 |
+| Matrix attention, FP16 cache | 257.57 | 22.95 |
+| Whole tiles | 257.71 | 22.96 |
+| llama.cpp build 13496 | 218.34 | 22.14 |
+
+Prefill now does 13.0 TFLOP/s, 92% of the nominal peak.
+
+**Projections.** Three changes raised the speed of the 64 × 32 tile:
+
+- Four SIMD groups share a tile of 64 rows by 64 tokens, so each unpacked row
+  serves twice as many tokens.
+- [Apple GPUs run FP32, FP16, integer and matrix work in
+  parallel](https://developer.apple.com/videos/play/tech-talks/111375/), but the
+  tile left the FP16 units idle. Matrix products now cover 48 of the 64 tokens and
+  FP16 multiply-adds the other 16.
+- A separate pass packs the activations as FP16 once per projection, in the order
+  the tile reads them. Every tile used to convert them itself.
+
+On synthetic matrices the kernel reaches 13.2 TFLOP/s, the same as a loop of its
+arithmetic alone.
+
+**Attention.** One Metal kernel replaces three WGSL shaders. Eight queries that
+share their keys stay in registers as 8 × 8 matrices, and so do their sums. The
+keys split into any number of partial sums. A single token uses 40 of them to
+fill the GPU. Whole prompt tiles use one, so their results do not depend on the
+batch size. The cache stores its channels in the order in which the lanes read
+them, and rounds them to FP16.
+
+**Whole tiles.** The FP16 tile only runs on whole tiles of 64 tokens. The rest of
+a prompt gets its own batch on the FP32 kernels. A cached prefix can therefore
+end on any multiple of 64 tokens and still give bit-identical logits.
+
+**Precision.** Unpacked codes are centered on zero before they are rounded to
+FP16. Read as `q / 255`, every odd code from 9 up was rounded up. On 27 text and
+source files, 864 of 864 most likely tokens agreed with a run in FP32. The mean
+KL divergence was 1.1e-6 and the maximum 8.9e-5. Mean negative log-likelihood
+differed by 2.3e-5 ± 6.8e-5.
+
+**Sustained load.** These rates need a cool GPU, so the rounds paused for a minute
+between programs. After several minutes of back-to-back runs, prefill fell to
+about 190 tok/s for every build.
+
+**Rejected.** FP32 activations cost 15%. Batches of 1,024 tokens gained 1% but
+doubled the activation buffers and the delay before a cancellation takes effect.
+Reading the next codes one step ahead did not help these tiles, and neither did
+limiting how many workgroups run at once. For decode, spare workgroups read the
+next weights into the system cache while the norms and attention ran. That saved
+at most 0.2 of 43.9 ms.
+
+### Small batches on matrix instructions
+
+Checking a draft takes a batch of a few tokens, and most prompts end with one. The
+WGSL tiles needed more time for eight tokens than five decode steps take. A Metal
+kernel now runs every batch between a single token and a whole prompt tile.
+
+Times at position 2,048, including readback. They are means of two
+[rounds](muse_small_batches.csv), each the median of six repeats:
+
+| Tokens | WGSL tiles (ms) | Metal kernel (ms) |
+| ---: | ---: | ---: |
+| 1 | 43.6 | 43.8 |
+| 2 | 55.8 | 48.3 |
+| 4 | 245.7 | 48.6 |
+| 8 | 243.9 | 48.9 |
+| 16 | 231.6 | 87.6 |
+| 24 | 384.4 | 128.6 |
+| 32 | 386.1 | 168.1 |
+| 48 | 650.2 | 250.4 |
+| 63 | 655.0 | 331.4 |
+
+Eight tokens take only 12% longer than one, because they share each read of the
+weights. Every further eight add about 40 ms, so drafts should not be longer.
+
+A workgroup computes 16 rows for eight tokens. Each of its 13 SIMD groups takes
+every 13th block of 256 columns, unpacks the codes in registers and multiplies
+them as 8 × 8 matrices. The partial sums meet once, at the end.
+
+- **No staging.** The WGSL tiles copy each step's weights to workgroup memory
+  behind a barrier, so all threads wait for the slowest read. SIMD groups without
+  shared data only wait for their own.
+- **Matching orders.** An 8 × 8 matrix is spread over the lanes of a SIMD group.
+  Codes and inputs are stored so that each lane finds its share at consecutive
+  addresses.
+
+**FP32 prompts.** Whole prompt tiles run on this kernel with
+`BREEZE_MUSE_F16_PREFILL=0`. That reaches 162 tok/s for 2,048 tokens. The FP32 tile
+in WGSL reached 129. Over the same 864 positions as above, the mean KL divergence
+between the old and the new FP32 kernels was 5e-11.
+
+**Rejected.** A tile of 32 rows that staged its weights one step ahead took 67 ms
+for eight tokens. Exact integer codes in FP16 were slower and needed twice the
+code. A tile of 16 tokens was no faster than two of eight.
+
+### Drafts from the longest match
+
+[Prompt lookup](#verified-prompt-lookup) needed six equal tokens, drafted up to 31
+and paused after a poor match. Checking eight tokens now costs little more than a
+decode step, so every step drafts. It copies the text after the longest match of
+the latest tokens, up to 16 long, in the prompt or the output. The most recent
+match wins a tie. A copy that reaches the end of the text starts over, which
+covers runs of the same pattern.
+
+Over ten greedy runs of up to 512 tokens ([values](muse_drafts.csv)), generation
+reached 31.3 tok/s. The earlier lookup reached 26.6 on the same kernels, timed
+from the first to the last output, and generation without drafts 23.1. The gain
+over no drafts depends on repetition, from 5% for an essay to 6.9 times for
+explaining a shader. Nine of the ten outputs matched generation without drafts
+token for token.
+
+### DFlash2 draft model
+
+A DFlash2 model guesses the next seven tokens in one pass, and one pass through
+Muse then checks all of them. The [file for this
+model](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) has five layers. It
+reads the hidden states that enter five layers of Muse and shares the embeddings
+and the output head. A selector picks each guess by its score and by how well it
+follows the guess before it.
+
+Breeze loads the `dflash-*.gguf` file in the model directory. A copy still goes
+first when at least eight tokens match, because it costs nothing and was right as
+often as the draft model in replays of recorded outputs.
+
+Greedy generation of up to 512 tokens in tok/s ([values](muse_drafts.csv)). The
+last line divides all tokens by the total time:
+
+| Prompt | Breeze, no drafts | Breeze, copies | Breeze, copies and DFlash2 | llama.cpp, no drafts | llama.cpp, `ngram-mod` | llama.cpp, DFlash2 | llama.cpp, both |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Commit message for a diff | 23.0 | 33.9 | 67.7 | 22.5 | 22.5 | 41.1 | 40.4 |
+| Rename a function in a file | 23.0 | 33.0 | 63.9 | 22.5 | 22.4 | 38.0 | 36.4 |
+| Explain a shader | 23.0 | 159.8 | 156.2 | 22.6 | 102.1 | 85.1 | 118.9 |
+| Change a shader | 23.0 | 44.6 | 81.5 | 22.6 | 24.8 | 50.2 | 43.3 |
+| Rust ownership, in Japanese | 23.2 | 25.6 | 47.3 | 22.9 | 22.9 | 30.6 | 30.6 |
+| Merge function in Rust | 23.2 | 31.1 | 85.0 | 22.9 | 22.8 | 54.5 | 52.2 |
+| French Revolution | 23.2 | 24.3 | 50.9 | 22.9 | 22.9 | 31.9 | 31.8 |
+| Log parser in Python | 23.1 | 25.4 | 51.6 | 22.9 | 22.9 | 32.4 | 32.3 |
+| Database schema and queries | 23.1 | 25.7 | 48.6 | 22.9 | 22.9 | 30.7 | 30.6 |
+| Tests for a Rust file | 23.0 | 24.6 | 52.6 | 22.2 | 22.2 | 33.7 | 33.7 |
+| **All** | **23.1** | **31.3** | **62.3** | **22.7** | **24.8** | **38.8** | **38.4** |
+
+llama.cpp is build 13496 with `--spec-draft-n-max 7`, its fastest setting on three
+of the prompts among 2, 3, 4, 5, 7, 10 and 15. Breeze generates 2.7 times as fast
+as without drafts and 1.6 times as fast as the fastest llama.cpp column.
+
+Nine of the ten outputs matched generation without drafts token for token. A
+batch rounds differently from a single token, so an output can change where two
+tokens score almost the same. llama.cpp's drafted outputs also matched its plain
+ones nine times out of ten.
+
+**Time per round.** The draft takes 8.1 ms and the check 48.5 ms. A round yields 3.2
+tokens from the draft model and 7.0 from copies. Reading the weights of both
+passes at the read probe's 371 GB/s would take 46.3 ms, so a drafted round runs at
+82% of that ceiling. The check also needs most of the GPU's arithmetic: after a long
+prompt it slowed from 48 to 55 ms within 500 tokens as the GPU warmed up.
+
+**Costs.** The file has 1.88 GB. Every batch also computes the draft model's keys
+and values. Prompts of 2,048 tokens therefore run at 256 instead of 258 tok/s
+(medians of runs 17–20 and 17–19 in the [list](muse_warp_decode.csv)). Starting
+Breeze takes 1.9 seconds longer with the file in the page cache.
+
+**Formats.** The draft file stores some matrices in BF16. Loading converts those
+that run on the GPU to Q4_K, the only format of the fast kernels.
+
+**Rejected.** Replays showed no gain from blocks of 16 tokens, trees of guesses or
+a learned choice between copies and the model.
+
 ## Historical measurements and limits
 
 - This is the portable text-only model core plus tokenizer, loader and
@@ -1423,7 +1604,6 @@ the first layer early.
   kernel gap.
 - Activations remain F32. Quality parity with the trained INT8 activation
   setup still needs evaluation.
-  The GGUF Q4_K path only implements the types present in Unsloth's
-  `UD-Q4_K_XL` (F32 norms, Q4_K matrices) and does not implement k-quants such
-  as Q6_K/Q5_K/Q8_0.
+  The GGUF path only implements F32, BF16 and Q4_K. It does not implement other
+  k-quants such as Q6_K/Q5_K/Q8_0.
 - Vision input is intentionally out of scope for the first text-only port.

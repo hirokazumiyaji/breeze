@@ -18,21 +18,18 @@ use breeze_models::qwen4::forward::Qwen4State;
 use breeze_models::qwen4::mtp::SpeculativeState;
 
 pub(crate) const PREFILL_BATCH: usize = 512;
-pub(crate) const PROMPT_BLOCK: usize = 128;
-const MIN_WIDE_BATCH: usize = 64;
+pub(crate) const PROMPT_TILE: usize = 64;
+/// Copies of this much text are right as often as a draft model's guesses.
+const RELIABLE_MATCH: usize = 8;
 
-/// Muse runs batches below 64 tokens on other kernels, which round differently.
-/// Giving a short tail its own batch keeps results the same when a cached
-/// prefix ends on a block boundary.
+/// Muse runs whole tiles of 64 prompt tokens on other kernels than smaller
+/// batches, which round differently. Giving the tail its own batch keeps results
+/// the same when a cached prefix ends on a tile boundary.
 pub(crate) fn next_batch(remaining: usize) -> usize {
-    if remaining > PREFILL_BATCH {
-        return PREFILL_BATCH;
-    }
-    let tail = remaining % PROMPT_BLOCK;
-    if remaining > PROMPT_BLOCK && (1..MIN_WIDE_BATCH).contains(&tail) {
-        remaining - tail
-    } else {
+    if remaining < PROMPT_TILE {
         remaining
+    } else {
+        remaining.min(PREFILL_BATCH) / PROMPT_TILE * PROMPT_TILE
     }
 }
 
@@ -242,23 +239,24 @@ struct GreedyInput<'a> {
     first: Option<u32>,
 }
 
-fn lookup<'a>(prompt: &'a [u32], tokens: &'a [u32], limit: usize) -> Option<&'a [u32]> {
-    const MATCH: usize = 6;
-    const MIN_BATCH: usize = 8;
-    if limit < MIN_BATCH || tokens.len() < MATCH {
-        return None;
-    }
-    let suffix = &tokens[tokens.len() - MATCH..];
-    for source in [prompt, tokens] {
-        if let Some(start) = source
-            .windows(MATCH + MIN_BATCH - 1)
-            .rposition(|span| span.starts_with(suffix))
-        {
-            let candidate = &source[start + MATCH - 1..];
-            return Some(&candidate[..limit.min(candidate.len())]);
+/// Finds the latest copy of the longest possible end of `text`. Returns how many
+/// tokens match, and the last token with guesses for the next ones.
+fn lookup(text: &[u32], limit: usize) -> (usize, Vec<u32>) {
+    const MAX_MATCH: usize = 16;
+    let last = text.len() - 1;
+    let mut longest = 0;
+    let mut start = last;
+    for end in (1..text.len()).rev() {
+        let pairs = text[..end].iter().rev().zip(text.iter().rev());
+        let matched = pairs.take(MAX_MATCH).take_while(|(a, b)| a == b).count();
+        if matched > longest {
+            (longest, start) = (matched, end - 1);
         }
     }
-    None
+    // A copy that reaches the end of the text goes on with its own beginning.
+    let copied = text[start..last].iter().cycle().skip(1);
+    let guesses = text[last..].iter().chain(copied).take(limit);
+    (longest, guesses.copied().collect())
 }
 
 fn generate_greedy_timed<M: Model>(
@@ -296,14 +294,15 @@ where
         model.advance_greedy(state, tail).map_err(greedy_error)?
     };
     let mut pending = Vec::new().into_iter();
-    let mut retry_at = 0;
     let window = if on_token.is_some() {
         model.greedy_window()
     } else {
         0
     };
     let prefill_end = Instant::now();
-    let mut tokens = Vec::with_capacity(max_tokens);
+    let end = input.prompt.len() + max_tokens;
+    let mut text = Vec::with_capacity(end);
+    text.extend_from_slice(input.prompt);
     let mut first_token = None;
     let stop_token = loop {
         if cancel.load(Ordering::SeqCst) {
@@ -312,29 +311,30 @@ where
         if stop_ids.contains(&next) {
             break Some(next);
         }
-        tokens.push(next);
+        text.push(next);
         first_token.get_or_insert_with(Instant::now);
         if let Some(publish) = &mut on_token
             && (!publish(next) || cancel.load(Ordering::SeqCst))
         {
             return Err(GenerateError::Cancelled);
         }
-        if tokens.len() == max_tokens {
+        if text.len() == end {
             break None;
         }
+        let limit = window.min(end - text.len());
         next = if let Some(token) = pending.next() {
             token
-        } else if tokens.len() >= retry_at
-            && let Some(ids) = lookup(input.prompt, &tokens, window.min(max_tokens - tokens.len()))
-        {
+        } else if limit > 1 {
+            let (matched, copied) = lookup(&text, limit);
+            let guesses = if matched < RELIABLE_MATCH && limit == window {
+                model.draft(state, next)?
+            } else {
+                None
+            };
             pending = model
-                .verify_greedy(state, ids)
+                .verify_greedy(state, &guesses.unwrap_or(copied))
                 .map_err(greedy_error)?
                 .into_iter();
-            // Avoid paying for another full batch immediately after a poor match.
-            if pending.len() * 4 < ids.len() {
-                retry_at = tokens.len() + ids.len();
-            }
             pending.next().ok_or(ModelError::InvalidState)?
         } else {
             model.advance_greedy(state, &[next]).map_err(greedy_error)?
@@ -348,6 +348,7 @@ where
         return Err(GenerateError::Cancelled);
     }
     let timings = build_timings(start, prefill_end, first_token, Instant::now());
+    let tokens = text.split_off(input.prompt.len());
     Ok((
         Generated {
             completion_tokens: tokens.len() + usize::from(stop_token.is_some()),
@@ -742,14 +743,10 @@ where
 }
 
 #[test]
-fn lookup_requires_a_matching_suffix_and_room_for_verification() {
-    let source: Vec<u32> = (0..48).collect();
-    assert!(lookup(&source, &source[..5], 32).is_none());
-    assert!(lookup(&source, &source[2..8], 7).is_none());
-    assert!(lookup(&source, &source[36..42], 32).is_none());
-    assert!(lookup(&source, &[8, 9, 10, 11, 12, 99], 32).is_none());
-    assert_eq!(lookup(&source, &source[2..8], 32), Some(&source[7..39]));
-    assert_eq!(lookup(&source, &source[8..14], 8), Some(&source[13..21]));
-    let repeated: Vec<_> = source.iter().chain(&source[..6]).copied().collect();
-    assert_eq!(lookup(&[], &repeated, 16), Some(&repeated[5..21]));
+fn lookup_copies_the_latest_text_after_the_longest_match() {
+    let text = [1, 2, 3, 4, 9, 2, 3, 5, 8, 3, 6, 1, 2, 3];
+    assert_eq!(lookup(&text, 8), (3, vec![3, 4, 9, 2, 3, 5, 8, 3]));
+    assert_eq!(lookup(&text, 3), (3, vec![3, 4, 9]));
+    assert_eq!(lookup(&text[..10], 8), (1, vec![3, 5, 8, 3, 5, 8, 3, 5]));
+    assert_eq!(lookup(&text[..9], 8), (0, vec![8]));
 }

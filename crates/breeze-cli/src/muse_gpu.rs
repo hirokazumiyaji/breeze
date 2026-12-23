@@ -4,41 +4,52 @@ use std::future::Future;
 use std::io::Read;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::mpsc::TryRecvError;
 use std::task::{Context, Poll, Wake, Waker};
+use std::time::Duration;
 
 use breeze_models::muse_glimmer::config::{LayerType, MuseGlimmerConfig};
 use breeze_models::muse_glimmer::weights::{MuseLayerWeights, MuseMatrix, MuseWeights};
 use breeze_models::{Checkpoint, Logits, Model, ModelError};
 
 use crate::backend::BackendError;
-use crate::generate::{PREFILL_BATCH, PROMPT_BLOCK, next_batch};
+use crate::generate::{PREFILL_BATCH, PROMPT_TILE, next_batch};
 use crate::muse_backend::{LoadedMuseParts, load_muse_parts};
+use crate::muse_draft::DraftWeights;
+use crate::muse_gguf::load_draft;
 use crate::muse_metal::AffineMatrix;
 use crate::muse_tokenizer::MuseTokenizer;
+use breeze_msl::AttentionLayout;
+use draft::DraftGpu;
 
-const PREFIX_BLOCK: usize = 64;
-const VERIFY_BATCH: usize = 32;
-const ATTENTION_SPLITS: u32 = 16;
+mod draft;
+
+// PollType::Wait checks once per millisecond, which delays every token.
+const POLL_INTERVAL: Duration = Duration::from_micros(20);
+// Checking one token takes almost as long as checking a tile of eight.
+const VERIFY_BATCH: usize = 8;
+const ATTENTION_TILE: u32 = 8;
+const ATTENTION_HEAD_DIM: usize = 128;
 // Attention sums exp(score) in FP32, which overflows near exp(88).
 const MAX_ATTENTION_SCORE: f32 = 64.0;
 const AFFINE_TILE: u32 = 8;
 const Q4K_TILE_ROWS: usize = 64;
 const Q4K_VEC4S_PER_BLOCK: usize = 576;
+const Q4K_BATCH_ROWS: u32 = 16;
+const Q4K_BATCH_TOKENS: u32 = 8;
 // Decode slows down when one dispatch launches more warps than the GPU can hold.
 const Q4K_CHUNK_ROWS: usize = 19_968;
 // Each row takes one of the 65,535 workgroups that a dispatch allows. Multiples
 // of 64 rows keep the binding offsets aligned.
 const AFFINE_CHUNK_ROWS: usize = 65_472;
-const Q4K_SOURCE: &str = include_str!("../shaders/q4k.wgsl");
+const LANES_SOURCE: &str = include_str!("../shaders/lanes.wgsl");
 const Q4K_DECODE_SOURCE: &str = include_str!("../shaders/q4k_decode.wgsl");
+const PACK_SOURCE: &str = include_str!("../shaders/pack.wgsl");
 const AFFINE_SOURCE: &str = include_str!("../shaders/affine4.wgsl");
 const RMS_NORM_SOURCE: &str = include_str!("../shaders/rms_norm.wgsl");
 const RMS_NORM_PAIR_SOURCE: &str = include_str!("../shaders/rms_norm_pair.wgsl");
 const QK_ROPE_KV_SOURCE: &str = include_str!("../shaders/qk_rope_kv.wgsl");
 const ATTENTION_SOURCE: &str = include_str!("../shaders/attention.wgsl");
-const ATTENTION_TILE_SOURCE: &str = include_str!("../shaders/attention_tile.wgsl");
-// Smaller batches launch too few tiled workgroups to fill the GPU.
-const ATTENTION_TILE_BATCH: u32 = 64;
 const SILU_MUL_SOURCE: &str = include_str!("../shaders/silu_mul.wgsl");
 
 struct ThreadWake {
@@ -69,7 +80,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-fn open_device(f16_prefill: bool) -> Result<(wgpu::Device, wgpu::Queue), BackendError> {
+fn open_device(f16: bool) -> Result<(wgpu::Device, wgpu::Queue), BackendError> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends: wgpu::Backends::METAL,
         ..Default::default()
@@ -85,11 +96,10 @@ fn open_device(f16_prefill: bool) -> Result<(wgpu::Device, wgpu::Queue), Backend
             "Metal adapter is unavailable",
         )));
     }
-    let mut required_features = wgpu::Features::MAPPABLE_PRIMARY_BUFFERS | wgpu::Features::SUBGROUP;
-    required_features.set(
-        wgpu::Features::SHADER_F16 | wgpu::Features::MSL_SHADER_PASSTHROUGH,
-        f16_prefill,
-    );
+    let mut required_features = wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
+        | wgpu::Features::SUBGROUP
+        | wgpu::Features::MSL_SHADER_PASSTHROUGH;
+    required_features.set(wgpu::Features::SHADER_F16, f16);
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("breeze-muse-gpu"),
         required_features,
@@ -221,38 +231,54 @@ fn make_bind_group<'a>(
     })
 }
 
+/// Binds the buffers in the order of their binding numbers.
+fn bind_buffers(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffers: &[&wgpu::Buffer],
+) -> wgpu::BindGroup {
+    let numbered = (0..)
+        .zip(buffers)
+        .map(|(number, buffer)| binding(number, buffer));
+    make_bind_group(device, layout, &numbered.collect::<Vec<_>>())
+}
+
+/// Puts each two neighboring columns of the four 8-column groups side by side.
+fn column_pairs(codes: &[u8; 32]) -> [[[u8; 2]; 8]; 2] {
+    let pairs = codes.as_chunks::<2>().0;
+    std::array::from_fn(|word| std::array::from_fn(|i| pairs[i % 4 * 4 + word * 2 + i / 4]))
+}
+
 struct Projection {
-    q4k: bool,
     wide: bool,
-    chunks: Vec<(wgpu::BindGroup, u32)>,
+    columns: u32,
+    rows: u32,
+    pack: wgpu::BindGroup,
+    packed: wgpu::BindGroup,
+    whole: wgpu::BindGroup,
+    // Single tokens run in chunks. Each has a first row and a row count.
+    chunks: Vec<(wgpu::BindGroup, u32, u32)>,
 }
 
 impl Projection {
     fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layout: &wgpu::BindGroupLayout,
+        pipelines: &Pipelines,
         matrices: &[&MuseMatrix],
         columns: usize,
-        [input, output, position]: [&wgpu::Buffer; 3],
+        [input, packed, output]: [&wgpu::Buffer; 3],
     ) -> Result<Self, BackendError> {
-        let native: Option<Vec<_>> = matrices
-            .iter()
-            .map(|matrix| match matrix {
-                MuseMatrix::Gguf(m) => m.q4k_bytes(),
-                _ => None,
-            })
-            .collect();
-        let q4k = native.is_some();
+        let q4k = pipelines.native;
         let affine;
-        let mut sources = if let Some(bytes) = native {
-            bytes
+        let mut sources = if q4k {
+            matrices.iter().filter_map(|m| m.q4k_bytes()).collect()
         } else {
             affine = matrices
                 .iter()
                 .map(|m| AffineMatrix::from_muse(m, m.rows(columns)?, columns))
                 .collect::<Result<Vec<_>, BackendError>>()?;
-            affine.iter().map(AffineMatrix::bytes).collect()
+            affine.iter().map(AffineMatrix::bytes).collect::<Vec<_>>()
         };
         let rows = matrices
             .iter()
@@ -290,11 +316,13 @@ impl Projection {
                     let dest = (tile * blocks + block) * Q4K_VEC4S_PER_BLOCK * 16;
                     let header_dst = dest + header * 16;
                     mapped[header_dst..header_dst + 16].copy_from_slice(&src[..16]);
-                    for plane in 0..8 {
-                        let slot = 64 + group * 64 + parity * 32 + plane * 4 + pair;
-                        let dst = dest + slot * 16;
-                        mapped[dst..dst + 16]
-                            .copy_from_slice(&src[16 + plane * 16..16 + plane * 16 + 16]);
+                    for (half, codes) in src[16..].as_chunks::<32>().0.iter().enumerate() {
+                        for (i, word) in column_pairs(codes).iter().enumerate() {
+                            let plane = half * 2 + i;
+                            let slot = 64 + group * 64 + parity * 32 + plane * 4 + pair;
+                            let dst = dest + slot * 16;
+                            mapped[dst..dst + 16].copy_from_slice(word.as_flattened());
+                        }
                     }
                 }
             }
@@ -308,14 +336,7 @@ impl Projection {
         }
         drop(mapped);
         weights.unmap();
-        let max_rows = if q4k {
-            Q4K_CHUNK_ROWS
-        } else {
-            AFFINE_CHUNK_ROWS
-        };
-        let mut chunks = Vec::new();
-        for first in (0..rows).step_by(max_rows) {
-            let count = max_rows.min(rows - first);
+        let bind = |input, first: usize, count: usize| {
             let params = create_buffer(
                 device,
                 queue,
@@ -330,9 +351,9 @@ impl Projection {
                     (count.next_multiple_of(Q4K_TILE_ROWS) * stride) as u64,
                 ),
             };
-            let bind = make_bind_group(
+            make_bind_group(
                 device,
-                layout,
+                &pipelines.projection_layout,
                 &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -341,15 +362,41 @@ impl Projection {
                     binding(1, input),
                     binding(2, output),
                     binding(3, &params),
-                    binding(4, position),
                 ],
-            );
-            chunks.push((bind, count as u32));
-        }
+            )
+        };
+        let max_rows = if q4k {
+            Q4K_CHUNK_ROWS
+        } else {
+            AFFINE_CHUNK_ROWS
+        };
+        let chunks = (0..rows)
+            .step_by(max_rows)
+            .map(|first| {
+                let count = max_rows.min(rows - first);
+                (bind(input, first, count), first as u32, count as u32)
+            })
+            .collect();
+        let params = create_buffer(
+            device,
+            queue,
+            16,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            &uniform_bytes(&[columns as u32]),
+        );
+        let pack = make_bind_group(
+            device,
+            &pipelines.pack_layout,
+            &[binding(0, input), binding(1, packed), binding(2, &params)],
+        );
         Ok(Self {
-            chunks,
-            q4k,
             wide: columns > rows,
+            columns: columns as u32,
+            rows: rows as u32,
+            pack,
+            packed: bind(packed, 0, rows),
+            whole: bind(input, 0, rows),
+            chunks,
         })
     }
 }
@@ -360,40 +407,117 @@ struct Q4kDecode {
     wide: wgpu::ComputePipeline,
 }
 
-struct Q4kTiles {
-    small: wgpu::ComputePipeline,
-    medium: wgpu::ComputePipeline,
-    full: wgpu::ComputePipeline,
-    wide: Option<Q4kWide>,
+struct Q4kPrompt {
+    // Converts the activations to the packed FP16 that the tile reads.
+    pack: wgpu::ComputePipeline,
+    tile: wgpu::ComputePipeline,
 }
 
-struct Q4kWide {
-    tile: wgpu::ComputePipeline,
-    after: wgpu::ComputePipeline,
+struct Attention {
+    score: wgpu::ComputePipeline,
+    /// Adds up the partial results of attention.metal.
+    merge: Option<wgpu::ComputePipeline>,
+}
+
+impl Attention {
+    /// Partial results that keep all cores busy. Whole prompt tiles do so without
+    /// splitting, and their results must not depend on the batch size.
+    fn splits(batch: u32) -> u32 {
+        if batch == 1 {
+            40
+        } else if batch < PROMPT_TILE as u32 {
+            20_u32.div_ceil(batch.div_ceil(ATTENTION_TILE))
+        } else {
+            1
+        }
+    }
+
+    fn record(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        bind: &wgpu::BindGroup,
+        heads: u32,
+        batch: u32,
+    ) {
+        pass.set_bind_group(0, bind, &[]);
+        pass.set_pipeline(&self.score);
+        let Some(merge) = &self.merge else {
+            pass.dispatch_workgroups(heads, batch, 1);
+            return;
+        };
+        // A tile holds eight tokens of one head, or eight heads of one token.
+        let (columns, rows) = if batch == 1 {
+            (heads / ATTENTION_TILE, 1)
+        } else {
+            (heads, batch.div_ceil(ATTENTION_TILE))
+        };
+        pass.dispatch_workgroups(columns, rows, Self::splits(batch));
+        pass.set_pipeline(merge);
+        pass.dispatch_workgroups(columns, rows, 1);
+    }
 }
 
 struct Pipelines {
     decode: wgpu::ComputePipeline,
     prefill: wgpu::ComputePipeline,
     q4k_decode: Q4kDecode,
-    q4k: Q4kTiles,
-    q4k_prompt: Option<Q4kTiles>,
+    q4k_batch: wgpu::ComputePipeline,
+    q4k_prompt: Option<Q4kPrompt>,
+    /// All projections are Q4_K, whose kernels read inputs in the order of
+    /// lanes.wgsl.
+    native: bool,
     projection_layout: wgpu::BindGroupLayout,
+    pack_layout: wgpu::BindGroupLayout,
     norm: wgpu::ComputePipeline,
     norm_layout: wgpu::BindGroupLayout,
     norm_pair: wgpu::ComputePipeline,
     norm_pair_layout: wgpu::BindGroupLayout,
     qk: wgpu::ComputePipeline,
     qk_layout: wgpu::BindGroupLayout,
-    attn: wgpu::ComputePipeline,
-    merge_attn: wgpu::ComputePipeline,
-    attn_tile: wgpu::ComputePipeline,
+    attention: Attention,
+    /// The KV cache holds FP16 instead of FP32.
+    f16_cache: bool,
     attn_layout: wgpu::BindGroupLayout,
     silu: wgpu::ComputePipeline,
     silu_layout: wgpu::BindGroupLayout,
 }
 
-fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
+/// Compiles a kernel that writes projection inputs.
+fn lane_pipeline(
+    device: &wgpu::Device,
+    lanes: bool,
+    source: &str,
+    entry: &str,
+    layout: &wgpu::BindGroupLayout,
+) -> Result<wgpu::ComputePipeline, BackendError> {
+    let source = format!("{LANES_SOURCE}\nconst LANES: bool = {lanes};\n{source}");
+    compute_pipeline(device, &source, entry, layout)
+}
+
+fn tiled_attention(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    options: &AttentionLayout,
+) -> Attention {
+    let pipeline = |entry| {
+        let shader = breeze_msl::attention(device, entry, options);
+        module_pipeline(device, &shader, entry, layout)
+    };
+    Attention {
+        score: pipeline("attention"),
+        merge: Some(pipeline("merge_attention")),
+    }
+}
+
+fn create_pipelines(
+    device: &wgpu::Device,
+    native: bool,
+    tiled: bool,
+) -> Result<Pipelines, BackendError> {
+    let f16 = device.features().contains(wgpu::Features::SHADER_F16);
+    let writer = |source: &str, entry: &str, layout: &wgpu::BindGroupLayout| {
+        lane_pipeline(device, native, source, entry, layout)
+    };
     let projection_layout = compute_layout(
         device,
         &[
@@ -401,44 +525,44 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
             storage_entry(1, true),
             storage_entry(2, false),
             uniform_entry(3),
-            uniform_entry(4),
         ],
     );
-    let projection = |source: &str, entry: &str, tile| {
-        let source = format!("{source}\nconst TILE: u32 = {tile}u;");
-        compute_pipeline(device, &source, entry, &projection_layout)
+    let affine = |tile: u32| {
+        let source = format!("{AFFINE_SOURCE}\nconst TILE: u32 = {tile}u;");
+        compute_pipeline(device, &source, "project", &projection_layout)
     };
-    let decode = projection(AFFINE_SOURCE, "project", 1)?;
-    let prefill = projection(AFFINE_SOURCE, "project", AFFINE_TILE)?;
-    let q4k = format!("alias TileScalar = f32;\n{Q4K_SOURCE}");
+    let decode = affine(1)?;
+    let prefill = affine(AFFINE_TILE)?;
     let q4k_decode = |rows: u32, warps: u32| {
         let source = format!(
-            "{q4k}\n{Q4K_DECODE_SOURCE}\nconst DECODE_ROWS: u32 = {rows}u;\nconst DECODE_WARPS: u32 = {warps}u;"
+            "{Q4K_DECODE_SOURCE}\nconst DECODE_ROWS: u32 = {rows}u;\nconst DECODE_WARPS: u32 = {warps}u;"
         );
-        projection(&source, "decode", 32)
+        compute_pipeline(device, &source, "decode", &projection_layout)
     };
     let q4k_decode = Q4kDecode {
         tall: q4k_decode(64, 2)?,
         square: q4k_decode(32, 2)?,
         wide: q4k_decode(32, 3)?,
     };
-    let q4k = Q4kTiles {
-        small: projection(&q4k, "prefill_tail", 8)?,
-        medium: projection(&q4k, "prefill_tail", 16)?,
-        full: projection(&q4k, "prefill", 32)?,
-        wide: Some(Q4kWide {
-            tile: projection(&q4k, "prefill64", 64)?,
-            after: projection(&q4k, "prefill_after64", 32)?,
-        }),
-    };
-    let q4k_prompt = if device.features().contains(wgpu::Features::SHADER_F16) {
-        let source = format!("enable f16;\nalias TileScalar = f16;\n{Q4K_SOURCE}");
+    let q4k_batch = module_pipeline(
+        device,
+        &breeze_msl::q4k_batch(device),
+        "project_batch",
+        &projection_layout,
+    );
+    let pack_layout = compute_layout(
+        device,
+        &[
+            storage_entry(0, true),
+            storage_entry(1, false),
+            uniform_entry(2),
+        ],
+    );
+    let q4k_prompt = if f16 && native {
         let shader = breeze_msl::q4k_prefill(device);
-        Some(Q4kTiles {
-            small: projection(&source, "prefill_tail", 8)?,
-            medium: projection(&source, "prefill_tail", 16)?,
-            full: module_pipeline(device, &shader, "prefill", &projection_layout),
-            wide: None,
+        Some(Q4kPrompt {
+            pack: compute_pipeline(device, PACK_SOURCE, "pack", &pack_layout)?,
+            tile: module_pipeline(device, &shader, "prefill", &projection_layout),
         })
     } else {
         None
@@ -454,7 +578,7 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
             uniform_entry(5),
         ],
     );
-    let norm = compute_pipeline(device, RMS_NORM_SOURCE, "rms_norm", &norm_layout)?;
+    let norm = writer(RMS_NORM_SOURCE, "rms_norm", &norm_layout)?;
     let norm_pair_layout = compute_layout(
         device,
         &[
@@ -467,12 +591,7 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
             uniform_entry(6),
         ],
     );
-    let norm_pair = compute_pipeline(
-        device,
-        RMS_NORM_PAIR_SOURCE,
-        "rms_norm_pair",
-        &norm_pair_layout,
-    )?;
+    let norm_pair = writer(RMS_NORM_PAIR_SOURCE, "rms_norm_pair", &norm_pair_layout)?;
     let qk_layout = compute_layout(
         device,
         &[
@@ -482,9 +601,19 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
             storage_entry(3, false),
             uniform_entry(4),
             uniform_entry(5),
+            storage_entry(6, true),
         ],
     );
-    let qk = compute_pipeline(device, QK_ROPE_KV_SOURCE, "qk_rope_kv", &qk_layout)?;
+    let f16_cache = f16 && tiled;
+    let (enable, cached) = if f16_cache {
+        ("enable f16;", "f16")
+    } else {
+        ("", "f32")
+    };
+    let qk = format!(
+        "{enable}\nalias Cached = {cached};\nconst TILED: bool = {tiled};\n{QK_ROPE_KV_SOURCE}"
+    );
+    let qk = compute_pipeline(device, &qk, "qk_rope_kv", &qk_layout)?;
     let attn_layout = compute_layout(
         device,
         &[
@@ -497,14 +626,19 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
             uniform_entry(6),
         ],
     );
-    let attn = compute_pipeline(device, ATTENTION_SOURCE, "attention", &attn_layout)?;
-    let merge_attn = compute_pipeline(device, ATTENTION_SOURCE, "merge_attention", &attn_layout)?;
-    let attn_tile = compute_pipeline(
-        device,
-        ATTENTION_TILE_SOURCE,
-        "attention_tile",
-        &attn_layout,
-    )?;
+    let attention = if tiled {
+        let options = AttentionLayout {
+            f16_cache,
+            lanes: native,
+            draft: false,
+        };
+        tiled_attention(device, &attn_layout, &options)
+    } else {
+        Attention {
+            score: compute_pipeline(device, ATTENTION_SOURCE, "attention", &attn_layout)?,
+            merge: None,
+        }
+    };
     let silu_layout = compute_layout(
         device,
         &[
@@ -513,23 +647,24 @@ fn create_pipelines(device: &wgpu::Device) -> Result<Pipelines, BackendError> {
             uniform_entry(2),
         ],
     );
-    let silu = compute_pipeline(device, SILU_MUL_SOURCE, "silu_mul", &silu_layout)?;
+    let silu = writer(SILU_MUL_SOURCE, "silu_mul", &silu_layout)?;
     Ok(Pipelines {
         q4k_decode,
-        q4k,
+        q4k_batch,
         q4k_prompt,
+        native,
         decode,
         prefill,
         projection_layout,
+        pack_layout,
         norm,
         norm_layout,
         norm_pair,
         norm_pair_layout,
         qk,
         qk_layout,
-        attn,
-        merge_attn,
-        attn_tile,
+        attention,
+        f16_cache,
         attn_layout,
         silu,
         silu_layout,
@@ -552,10 +687,21 @@ fn uniform_bytes(values: &[u32]) -> Vec<u8> {
     bytes
 }
 
+fn uniform_buffer(device: &wgpu::Device, queue: &wgpu::Queue, values: &[u32]) -> wgpu::Buffer {
+    create_buffer(
+        device,
+        queue,
+        values.len() * 4,
+        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        &uniform_bytes(values),
+    )
+}
+
 struct Shared {
     hidden0: wgpu::Buffer,
     hidden1: wgpu::Buffer,
     normed: wgpu::Buffer,
+    packed: wgpu::Buffer,
     qkv: wgpu::Buffer,
     q_out: wgpu::Buffer,
     attention: wgpu::Buffer,
@@ -593,9 +739,12 @@ struct GpuRunner {
     layers: Vec<LayerGpu>,
     final_norm: wgpu::BindGroup,
     lm_head: Projection,
+    draft: Option<DraftGpu>,
     silu_bind: wgpu::BindGroup,
     num_heads: usize,
     num_kv_heads: usize,
+    /// Leading rows of each `qkv` projection that hold keys and values.
+    kv_rows: u32,
     intermediate: usize,
 }
 
@@ -635,16 +784,32 @@ impl GpuRunner {
         capacity: usize,
         prefix_cache: bool,
     ) -> Result<Self, BackendError> {
-        let f16_prefill = matches!(lm_head, MuseMatrix::Gguf(_))
-            && std::env::var("BREEZE_MUSE_F16_PREFILL").as_deref() != Ok("0");
-        let (device, queue) = open_device(f16_prefill)?;
-        let pipelines = create_pipelines(&device)?;
         let hidden = config.hidden_size();
         let intermediate = config.intermediate_size();
         let vocab = config.vocab_size();
         let head_dim = config.head_dim();
         let num_heads = config.num_attention_heads();
         let num_kv_heads = config.num_key_value_heads();
+        let native = layers
+            .iter()
+            .flat_map(MuseLayerWeights::matrices)
+            .chain([lm_head])
+            .all(|matrix| matrix.q4k_bytes().is_some());
+        let heads_per_kv = num_heads / num_kv_heads;
+        let tiled =
+            head_dim == ATTENTION_HEAD_DIM && heads_per_kv.is_multiple_of(ATTENTION_TILE as usize);
+        let whole_tiles = [hidden, intermediate, num_kv_heads * head_dim]
+            .iter()
+            .all(|rows| rows.is_multiple_of(Q4K_TILE_ROWS));
+        if native && !(tiled && whole_tiles) {
+            return Err(BackendError::Budget(String::from(
+                "Q4_K Muse weights on Metal require 128-channel heads, KV heads that serve \
+                 multiples of 8 query heads, and matrices with multiples of 64 rows",
+            )));
+        }
+        let f16 = std::env::var("BREEZE_MUSE_F16_PREFILL").as_deref() != Ok("0");
+        let (device, queue) = open_device(f16)?;
+        let pipelines = create_pipelines(&device, native, tiled)?;
         if head_dim > 128 || !head_dim.is_multiple_of(4) {
             return Err(BackendError::Budget(String::from(
                 "Muse Metal requires a head width up to 128 that is a multiple of 4",
@@ -681,9 +846,11 @@ impl GpuRunner {
             hidden0: hidden_buf(hidden),
             hidden1: hidden_buf(hidden),
             normed: hidden_buf(hidden),
+            packed: hidden_buf(intermediate.max(hidden).max(q_dim).div_ceil(2)),
             qkv: hidden_buf(qkv_len),
             q_out: hidden_buf(q_dim),
-            attention: hidden_buf(q_dim),
+            // Partial results follow the outputs of the tiled kernel.
+            attention: hidden_buf(q_dim + num_heads * 130),
             projected: hidden_buf(hidden),
             pre_mlp: hidden_buf(hidden),
             gate_up: hidden_buf(intermediate * 2),
@@ -789,16 +956,18 @@ impl GpuRunner {
             &shared.normed,
             &shared.input_norm_params,
         );
-        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+        let mut qk_weights = vec![config.qk_scale_factor(); head_dim];
+        qk_weights.resize(2 * head_dim, 1.0);
+        let qk_weights = upload_f32(&device, &queue, &qk_weights);
         let project =
             |matrices: &[&MuseMatrix], columns, input: &wgpu::Buffer, output: &wgpu::Buffer| {
                 Projection::new(
                     &device,
                     &queue,
-                    &pipelines.projection_layout,
+                    &pipelines,
                     matrices,
                     columns,
-                    [input, output, &shared.position],
+                    [input, &shared.packed, output],
                 )
             };
         let gpu_layers =
@@ -846,7 +1015,7 @@ impl GpuRunner {
                     ),
                 };
                 let qkv_op = project(
-                    &[&q_proj, &k_proj, &v_proj, &attention_gate],
+                    &[&k_proj, &v_proj, &q_proj, &attention_gate],
                     hidden,
                     &shared.normed,
                     &shared.qkv,
@@ -865,80 +1034,22 @@ impl GpuRunner {
                 } else {
                     capacity
                 };
-                // The last KV write of a batch must leave the first query's window intact.
-                let slots = if prefix_cache {
-                    capacity
-                } else {
-                    capacity.min(window + PREFILL_BATCH - 1)
+                let heads = HeadLayout {
+                    qkv: &shared.qkv,
+                    stride: qkv_len,
+                    qk_weights: &qk_weights,
+                    kv_heads: num_kv_heads,
+                    window,
+                    slots: kv_slots(window, capacity, prefix_cache),
+                    theta: config.layer_rope_theta()[index],
                 };
-                let kv_bytes = slots * kv_dim * 4;
-                let keys = create_buffer(&device, &queue, kv_bytes, storage_usage(), &[]);
-                let values = create_buffer(&device, &queue, kv_bytes, storage_usage(), &[]);
-                let mut qk_params = Vec::with_capacity(32);
-                for value in [
-                    head_dim as u32,
-                    num_heads as u32,
-                    slots as u32,
-                    q_dim as u32,
-                    kv_dim as u32,
-                    config.qk_scale_factor().to_bits(),
-                    config.layer_rope_theta()[index].to_bits(),
-                    config.rms_norm_eps().to_bits(),
-                ] {
-                    qk_params.extend_from_slice(&value.to_le_bytes());
-                }
-                let qk_params = create_buffer(
-                    &device,
-                    &queue,
-                    32,
-                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    &qk_params,
-                );
-                let mut attn_params = Vec::with_capacity(32);
-                for value in [
-                    head_dim as u32,
-                    num_heads as u32,
-                    num_kv_heads as u32,
-                    window as u32,
-                    slots as u32,
-                    kv_dim as u32,
-                    q_dim as u32,
-                    scale.to_bits(),
-                ] {
-                    attn_params.extend_from_slice(&value.to_le_bytes());
-                }
-                let attn_params = create_buffer(
-                    &device,
-                    &queue,
-                    32,
-                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    &attn_params,
-                );
-                let qk_entries = [
-                    binding(0, &shared.qkv),
-                    binding(1, &shared.q_out),
-                    binding(2, &keys),
-                    binding(3, &values),
-                    binding(4, &qk_params),
-                    binding(5, &shared.position),
-                ];
-                let qk_bind = make_bind_group(&device, &pipelines.qk_layout, &qk_entries);
-                let attn_entries = [
-                    binding(0, &shared.q_out),
-                    binding(1, &keys),
-                    binding(2, &values),
-                    binding(3, &shared.qkv),
-                    binding(4, &shared.attention),
-                    binding(5, &attn_params),
-                    binding(6, &shared.position),
-                ];
-                let attention_bind =
-                    make_bind_group(&device, &pipelines.attn_layout, &attn_entries);
+                let [qk, attention] =
+                    bind_heads(&device, &queue, &pipelines, &shared, config, &heads);
                 Ok(LayerGpu {
                     attn_norms,
                     ffn_norms,
-                    qk: qk_bind,
-                    attention: attention_bind,
+                    qk,
+                    attention,
                     qkv: qkv_op,
                     o_proj: o_proj_op,
                     mlp_gate_up: gate_up_op,
@@ -969,12 +1080,103 @@ impl GpuRunner {
             layers: gpu_layers,
             final_norm,
             lm_head,
+            draft: None,
             silu_bind,
             num_heads,
             num_kv_heads,
+            kv_rows: 2 * kv_dim as u32,
             intermediate,
         })
     }
+}
+
+/// Where one layer finds its projected heads and how it caches them.
+struct HeadLayout<'a> {
+    qkv: &'a wgpu::Buffer,
+    /// Floats per token in `qkv`.
+    stride: usize,
+    qk_weights: &'a wgpu::Buffer,
+    kv_heads: usize,
+    window: usize,
+    slots: usize,
+    theta: f32,
+}
+
+/// Creates the KV cache of one layer. Binds it to the kernels that write and read it.
+fn bind_heads(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipelines: &Pipelines,
+    shared: &Shared,
+    config: &MuseGlimmerConfig,
+    heads: &HeadLayout<'_>,
+) -> [wgpu::BindGroup; 2] {
+    let head_dim = config.head_dim();
+    let q_dim = config.num_attention_heads() * head_dim;
+    let kv_dim = heads.kv_heads * head_dim;
+    let bytes = heads.slots * kv_dim * if pipelines.f16_cache { 2 } else { 4 };
+    let keys = create_buffer(device, queue, bytes, storage_usage(), &[]);
+    let values = create_buffer(device, queue, bytes, storage_usage(), &[]);
+    let qk_params = uniform_buffer(
+        device,
+        queue,
+        &[
+            head_dim as u32,
+            heads.slots as u32,
+            q_dim as u32,
+            kv_dim as u32,
+            heads.stride as u32,
+            heads.theta.to_bits(),
+            config.rms_norm_eps().to_bits(),
+        ],
+    );
+    let attention_params = uniform_buffer(
+        device,
+        queue,
+        &[
+            head_dim as u32,
+            config.num_attention_heads() as u32,
+            heads.kv_heads as u32,
+            heads.window as u32,
+            heads.slots as u32,
+            kv_dim as u32,
+            q_dim as u32,
+            (head_dim as f32).sqrt().recip().to_bits(),
+        ],
+    );
+    let qk = [
+        heads.qkv,
+        &shared.q_out,
+        &keys,
+        &values,
+        &qk_params,
+        &shared.position,
+        heads.qk_weights,
+    ];
+    let attention = [
+        &shared.q_out,
+        &keys,
+        &values,
+        heads.qkv,
+        &shared.attention,
+        &attention_params,
+        &shared.position,
+    ];
+    [
+        bind_buffers(device, &pipelines.qk_layout, &qk),
+        bind_buffers(device, &pipelines.attn_layout, &attention),
+    ]
+}
+
+fn kv_slots(window: usize, capacity: usize, prefix_cache: bool) -> usize {
+    let slots = if prefix_cache {
+        capacity
+    } else {
+        // The last KV write of a batch must leave the first query's window intact.
+        capacity.min(window + PREFILL_BATCH - 1)
+    };
+    // attention.metal reads blocks of eight keys, which must not cross the ring's end.
+    slots.next_multiple_of(8)
 }
 
 fn record_pass(
@@ -990,76 +1192,83 @@ fn record_pass(
 }
 
 fn record_op(pass: &mut wgpu::ComputePass<'_>, pipelines: &Pipelines, op: &Projection, batch: u32) {
-    let mut dispatch = |pipeline, rows_per_group, groups| {
-        for (bind, rows) in &op.chunks {
-            record_pass(pass, pipeline, bind, rows.div_ceil(rows_per_group), groups);
-        }
-    };
-    if !op.q4k {
-        if batch < 4 {
-            dispatch(&pipelines.decode, 1, batch);
+    record_rows(pass, pipelines, op, op.rows, batch);
+}
+
+/// Computes only the first `rows` outputs of a projection.
+fn record_rows(
+    pass: &mut wgpu::ComputePass<'_>,
+    pipelines: &Pipelines,
+    op: &Projection,
+    rows: u32,
+    batch: u32,
+) {
+    let chunks = op.chunks.iter().filter_map(|(bind, first, count)| {
+        let count = rows.saturating_sub(*first).min(*count);
+        (count > 0).then_some((bind, count))
+    });
+    if !pipelines.native {
+        let (pipeline, tile) = if batch < 4 {
+            (&pipelines.decode, 1)
         } else {
-            dispatch(&pipelines.prefill, 1, batch.div_ceil(AFFINE_TILE));
+            (&pipelines.prefill, AFFINE_TILE)
+        };
+        for (bind, count) in chunks {
+            record_pass(pass, pipeline, bind, count, batch.div_ceil(tile));
         }
         return;
     }
-    if batch < 4 {
-        let decode = &pipelines.q4k_decode;
-        for (bind, rows) in &op.chunks {
-            let (pipeline, rows_per_group) = if *rows > Q4K_CHUNK_ROWS as u32 / 2 {
-                (&decode.tall, 64)
-            } else if op.wide {
-                (&decode.wide, 32)
-            } else {
-                (&decode.square, 32)
-            };
-            record_pass(pass, pipeline, bind, rows.div_ceil(rows_per_group), batch);
-        }
-        return;
-    }
-    let whole_tiles = op
-        .chunks
-        .iter()
-        .all(|(_, rows)| rows.is_multiple_of(Q4K_TILE_ROWS as u32));
-    // Keep one precision across the whole batch, including a short final tile.
-    let tiles = match &pipelines.q4k_prompt {
-        Some(prompt) if whole_tiles && batch as usize > VERIFY_BATCH => prompt,
-        _ => &pipelines.q4k,
-    };
-    let mut remaining = batch;
-    let mut full_tile = &tiles.full;
-    if let Some(wide) = &tiles.wide
-        && batch >= 64
+    let tile_rows = Q4K_TILE_ROWS as u32;
+    if let Some(prompt) = pipelines
+        .q4k_prompt
+        .as_ref()
+        .filter(|_| batch >= PROMPT_TILE as u32)
     {
-        dispatch(&wide.tile, 64, batch / 64);
-        remaining %= 64;
-        full_tile = &wide.after;
+        let tiles = batch.div_ceil(PROMPT_TILE as u32);
+        let groups = tiles * PROMPT_TILE as u32 / 8;
+        record_pass(pass, &prompt.pack, &op.pack, op.columns / 256, groups);
+        record_pass(pass, &prompt.tile, &op.packed, rows / tile_rows, tiles);
+        return;
     }
-    let tail = remaining % 32;
-    let full = remaining / 32 + u32::from(tail > 16);
-    if full > 0 {
-        dispatch(full_tile, 64, full);
+    if batch > 1 {
+        let groups = rows.div_ceil(Q4K_BATCH_ROWS);
+        let tiles = batch.div_ceil(Q4K_BATCH_TOKENS);
+        record_pass(pass, &pipelines.q4k_batch, &op.whole, groups, tiles);
+        return;
     }
-    match tail {
-        1..=8 => dispatch(&tiles.small, 64, 1),
-        9..=16 => dispatch(&tiles.medium, 64, 1),
-        _ => {}
+    let decode = &pipelines.q4k_decode;
+    for (bind, count) in chunks {
+        let (pipeline, rows_per_group) = if count > Q4K_CHUNK_ROWS as u32 / 2 {
+            (&decode.tall, tile_rows)
+        } else if op.wide {
+            (&decode.wide, 32)
+        } else {
+            (&decode.square, 32)
+        };
+        record_pass(pass, pipeline, bind, count.div_ceil(rows_per_group), 1);
     }
 }
 
 impl GpuRunner {
+    fn poll(&self) -> Result<wgpu::PollStatus, BackendError> {
+        self.device
+            .poll(wgpu::PollType::Poll)
+            .map_err(|error| BackendError::Io(format!("Metal poll failed: {error}")))
+    }
+
     fn wait(&self) -> Result<(), BackendError> {
-        // PollType::Wait checks once per millisecond, which delays every token.
-        loop {
-            let status = self
-                .device
-                .poll(wgpu::PollType::Poll)
-                .map_err(|error| BackendError::Io(format!("Metal poll failed: {error}")))?;
-            if status.is_queue_empty() {
-                return Ok(());
-            }
-            std::thread::sleep(std::time::Duration::from_micros(20));
+        while !self.poll()?.is_queue_empty() {
+            std::thread::sleep(POLL_INTERVAL);
         }
+        Ok(())
+    }
+
+    fn submit(&self, record: impl FnOnce(&mut wgpu::ComputePass<'_>)) {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        record(&mut pass);
+        drop(pass);
+        self.queue.submit(Some(encoder.finish()));
     }
 
     fn advance_hidden(
@@ -1069,94 +1278,122 @@ impl GpuRunner {
         batch: u32,
         outputs: u32,
     ) -> Result<Vec<f32>, BackendError> {
-        // The partials of a split decode step fit in the unused batch rows.
-        let splits = if batch == 1 { ATTENTION_SPLITS } else { 1 };
         self.queue.write_buffer(&self.shared.hidden0, 0, hidden);
         self.queue.write_buffer(
             &self.shared.position,
             0,
-            &uniform_bytes(&[position as u32, batch, splits]),
+            &uniform_bytes(&[position as u32, batch, Attention::splits(batch)]),
         );
-        let qk_groups = (self.num_heads + self.num_kv_heads) as u32;
-        let attn_groups = self.num_kv_heads * (self.num_heads / self.num_kv_heads).div_ceil(4);
+        let heads = self.num_heads as u32;
+        let kv_heads = self.num_kv_heads as u32;
         let silu_groups = (self.intermediate as u32).div_ceil(256);
         let p = &self.pipelines;
         let layer_count = self.layers.len();
         // The GPU starts on the first layer while the CPU records the others.
         for part in [0..1, 1..layer_count] {
             let is_tail = part.start == 1;
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("breeze-muse-gpu-batch"),
-                });
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("breeze-muse-gpu-batch"),
-                timestamp_writes: None,
+            self.submit(|pass| {
+                if !is_tail {
+                    record_pass(pass, &p.norm, &self.first_norm, 1, batch);
+                }
+                for index in part {
+                    if let Some(draft) = &self.draft {
+                        draft.record_capture(pass, index, batch);
+                    }
+                    let layer = &self.layers[index];
+                    let is_last = index + 1 == layer_count;
+                    // Later positions only need the last layer's cached keys and values.
+                    if outputs == 0 && is_last {
+                        record_rows(pass, p, &layer.qkv, self.kv_rows, batch);
+                        record_pass(pass, &p.qk, &layer.qk, kv_heads, batch);
+                        return;
+                    }
+                    record_op(pass, p, &layer.qkv, batch);
+                    record_pass(pass, &p.qk, &layer.qk, heads + kv_heads, batch);
+                    p.attention.record(pass, &layer.attention, heads, batch);
+                    record_op(pass, p, &layer.o_proj, batch);
+                    record_pass(pass, &p.norm_pair, &layer.attn_norms, 1, batch);
+                    record_op(pass, p, &layer.mlp_gate_up, batch);
+                    record_pass(pass, &p.silu, &self.silu_bind, silu_groups, batch);
+                    record_op(pass, p, &layer.mlp_down, batch);
+                    let norms = if is_last { &p.norm } else { &p.norm_pair };
+                    record_pass(pass, norms, &layer.ffn_norms, 1, batch);
+                }
+                if is_tail && outputs != 0 {
+                    record_pass(pass, &p.norm, &self.final_norm, 1, outputs);
+                    record_op(pass, p, &self.lm_head, outputs);
+                }
             });
-            if !is_tail {
-                record_pass(&mut pass, &p.norm, &self.first_norm, 1, batch);
-            }
-            for index in part {
-                let layer = &self.layers[index];
-                let is_last = index + 1 == layer_count;
-                record_op(&mut pass, p, &layer.qkv, batch);
-                record_pass(&mut pass, &p.qk, &layer.qk, qk_groups, batch);
-                // Later positions only need the last layer's cached keys and values.
-                if outputs == 0 && is_last {
-                    break;
-                }
-                pass.set_bind_group(0, &layer.attention, &[]);
-                if batch >= ATTENTION_TILE_BATCH {
-                    pass.set_pipeline(&p.attn_tile);
-                    pass.dispatch_workgroups(attn_groups as u32, batch.div_ceil(8), 1);
-                } else {
-                    pass.set_pipeline(&p.attn);
-                    pass.dispatch_workgroups(attn_groups as u32, batch, splits);
-                }
-                if splits > 1 {
-                    pass.set_pipeline(&p.merge_attn);
-                    pass.dispatch_workgroups(self.num_heads as u32, 1, 1);
-                }
-                record_op(&mut pass, p, &layer.o_proj, batch);
-                record_pass(&mut pass, &p.norm_pair, &layer.attn_norms, 1, batch);
-                record_op(&mut pass, p, &layer.mlp_gate_up, batch);
-                record_pass(&mut pass, &p.silu, &self.silu_bind, silu_groups, batch);
-                record_op(&mut pass, p, &layer.mlp_down, batch);
-                let norms = if is_last { &p.norm } else { &p.norm_pair };
-                record_pass(&mut pass, norms, &layer.ffn_norms, 1, batch);
-            }
-            if is_tail && outputs != 0 {
-                record_pass(&mut pass, &p.norm, &self.final_norm, 1, outputs);
-                record_op(&mut pass, p, &self.lm_head, outputs);
-            }
-            drop(pass);
-            self.queue.submit(Some(encoder.finish()));
+        }
+        // The CPU reads the logits while the GPU prepares the next draft.
+        if let Some(draft) = &self.draft {
+            self.submit(|pass| draft.record_context(pass, p, batch));
         }
         if outputs == 0 {
             return Ok(Vec::new());
         }
-        let size = self.shared.logits.size() / VERIFY_BATCH as u64 * u64::from(outputs);
-        let slice = self.shared.logits.slice(..size);
+        self.read_logits(outputs)
+    }
+
+    /// Runs the draft model on the embeddings of one block. Returns the logits
+    /// and the selector's gates.
+    fn run_draft(
+        &self,
+        draft: &DraftGpu,
+        hidden: &[u8],
+        position: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>), BackendError> {
+        let batch = VERIFY_BATCH as u32;
+        self.queue.write_buffer(&self.shared.hidden0, 0, hidden);
+        self.queue.write_buffer(
+            &self.shared.position,
+            0,
+            &uniform_bytes(&[position as u32, batch, Attention::splits(batch)]),
+        );
+        let silu_groups = (self.intermediate as u32).div_ceil(256);
+        self.submit(|pass| {
+            draft.record_block(pass, &self.pipelines, (&self.silu_bind, silu_groups));
+            record_op(pass, &self.pipelines, &self.lm_head, batch);
+        });
+        let logits = self.read_logits(batch)?;
+        Ok((logits, self.read(&draft.gates, draft.gates.size())?))
+    }
+
+    fn read_logits(&self, rows: u32) -> Result<Vec<f32>, BackendError> {
+        let logits = &self.shared.logits;
+        let row = logits.size() / VERIFY_BATCH as u64;
+        self.read(logits, row * u64::from(rows))
+    }
+
+    fn read(&self, buffer: &wgpu::Buffer, size: u64) -> Result<Vec<f32>, BackendError> {
+        let slice = buffer.slice(..size);
         let (sender, receiver) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-        self.wait()?;
-        let result = receiver
-            .recv()
-            .map_err(|_| BackendError::Io(String::from("Metal readback callback dropped")))?;
+        let result = loop {
+            self.poll()?;
+            match receiver.try_recv() {
+                Ok(result) => break result,
+                Err(TryRecvError::Empty) => std::thread::sleep(POLL_INTERVAL),
+                Err(TryRecvError::Disconnected) => {
+                    return Err(BackendError::Io(String::from(
+                        "Metal readback callback dropped",
+                    )));
+                }
+            }
+        };
         result.map_err(|error| BackendError::Io(format!("Metal map failed: {error}")))?;
         let data = slice.get_mapped_range();
-        let logits = data
+        let values = data
             .as_chunks::<4>()
             .0
             .iter()
             .map(|bytes| f32::from_le_bytes(*bytes))
             .collect();
         drop(data);
-        self.shared.logits.unmap();
-        Ok(logits)
+        buffer.unmap();
+        Ok(values)
     }
 }
 
@@ -1218,12 +1455,13 @@ impl MuseGpuModel {
         weights: MuseWeights,
         context: usize,
     ) -> Result<Self, BackendError> {
-        Self::with_prefix_cache(config, weights, context, false)
+        Self::with_prefix_cache(config, weights, None, context, false)
     }
 
     fn with_prefix_cache(
         config: MuseGlimmerConfig,
         weights: MuseWeights,
+        draft: Option<DraftWeights>,
         context: usize,
         prefix_cache: bool,
     ) -> Result<Self, BackendError> {
@@ -1235,7 +1473,7 @@ impl MuseGpuModel {
             final_norm,
             layers,
         } = weights;
-        let runner = GpuRunner::new(
+        let mut runner = GpuRunner::new(
             &config,
             layers,
             &lm_head,
@@ -1243,18 +1481,16 @@ impl MuseGpuModel {
             capacity,
             prefix_cache,
         )?;
-        // A cache hit must not change which tail tokens use full precision.
-        let block = if runner.pipelines.q4k_prompt.is_some() {
-            PROMPT_BLOCK
-        } else {
-            PREFIX_BLOCK
-        };
+        if let Some(weights) = draft {
+            let slots = kv_slots(config.sliding_window(), capacity, prefix_cache);
+            runner.draft = Some(DraftGpu::new(&runner, &config, weights, slots)?);
+        }
         Ok(Self {
             config,
             embed: embed_tokens,
             runner,
             capacity,
-            prefix_block: prefix_cache.then_some(block),
+            prefix_block: prefix_cache.then_some(PROMPT_TILE),
         })
     }
 
@@ -1381,6 +1617,26 @@ impl Model for MuseGpuModel {
         Ok(verified)
     }
 
+    fn draft(&mut self, state: &Self::State, id: u32) -> Result<Option<Vec<u32>>, ModelError> {
+        let Some(draft) = &self.runner.draft else {
+            return Ok(None);
+        };
+        let width = self.config.hidden_size();
+        let mut hidden = Vec::with_capacity(VERIFY_BATCH * width * 4);
+        let masks = std::iter::repeat_n(draft.mask_token, VERIFY_BATCH - 1);
+        for token in std::iter::once(id).chain(masks) {
+            for value in self.embed.row(token as usize, width)? {
+                hidden.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let (logits, gates) = self
+            .runner
+            .run_draft(draft, &hidden, state.position)
+            .map_err(|_| ModelError::InvalidState)?;
+        let guesses = draft.selector_weights.select(id, &logits, &gates)?;
+        Ok(Some(guesses))
+    }
+
     fn checkpoint(&mut self, _state: &Self::State) -> Result<Checkpoint, ModelError> {
         Err(ModelError::InvalidCheckpoint)
     }
@@ -1416,7 +1672,8 @@ pub fn load_muse_gpu_with_cache(
         weights,
         tokenizer,
     } = load_muse_parts(directory)?;
-    let mut model = MuseGpuModel::with_prefix_cache(config, weights, context, prefix_cache)?;
+    let draft = load_draft(directory, &config)?;
+    let mut model = MuseGpuModel::with_prefix_cache(config, weights, draft, context, prefix_cache)?;
     model.warmup()?;
     Ok(LoadedMuseGpu { model, tokenizer })
 }

@@ -8,7 +8,7 @@ struct Params {
 @group(0) @binding(0) var<storage, read> input: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> weight: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> residual_in: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> output: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> output: array<f32>;
 @group(0) @binding(4) var<uniform> params: Params;
 
 struct Batch {
@@ -48,9 +48,15 @@ fn rms_norm(
     for (var i = tid; i < width; i += 256u) {
         let scale = weight[i] + vec4<f32>(f32(params.centered));
         var value = input[base + i] * inv * scale;
+        var slots = input_slots(grid.y, wg.y, i * 4u, params.n);
         if (params.residual != 0u) {
+            // The sum is a hidden state, which no projection reads.
+            slots = (wg.y * width + i) * 4u + vec4<u32>(0u, 1u, 2u, 3u);
             value += residual_in[base + i];
         }
-        output[wg.y * width + i] = value;
+        output[slots.x] = value.x;
+        output[slots.y] = value.y;
+        output[slots.z] = value.z;
+        output[slots.w] = value.w;
     }
 }

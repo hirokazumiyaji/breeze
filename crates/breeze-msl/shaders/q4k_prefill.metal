@@ -8,87 +8,135 @@ struct Params {
     uint chunk_rows;
 };
 
-// The weight layout is described in q4k.wgsl. Every dispatch covers whole tiles.
+// q4k_decode.wgsl describes the weight layout and pack.wgsl the activation layout.
+// Every dispatch covers whole tiles.
 constant uint ROWS = 64;
-constant uint TOKENS = 32;
-constant uint SPAN = 32;
+constant uint TOKENS = 64;
+// Matrix products and FP16 arithmetic use separate pipes that run at the same
+// time, so the last tokens of a tile use FP16 instead of a matrix product.
+constant uint MATRIX_TOKENS = 48;
 constant uint WORDS_PER_BLOCK = 576;
 
-half4 dequantize(uint codes, float scale, float bias) {
-    return half4(float4(as_type<uchar4>(codes)) * scale - bias);
-}
-
-// Each simdgroup accumulates 16 rows by 32 tokens in FP32 from FP16 operands.
 kernel void prefill(
     device const uint4 *weights [[buffer(0)]],
-    device const float4 *x [[buffer(1)]],
+    device const uint4 *x [[buffer(1)]],
     device float *output [[buffer(2)]],
     constant Params &params [[buffer(3)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
     uint simdgroup [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup half4 rows[ROWS * SPAN / 4];
-    threadgroup half4 acts[TOKENS * SPAN / 4];
+    // Each element holds eight FP16 columns.
+    threadgroup uint4 rows[4 * ROWS];
+    threadgroup uint4 acts[4 * TOKENS];
 
-    const uint first = group.x * ROWS;
     const uint start = group.y * TOKENS;
-    const uint row = tid % ROWS;
-    const uint tile = group.x * (params.columns / 256) * WORDS_PER_BLOCK;
-    const uint header = tile + (row / 8) * 8 + (row & 1) * 4 + (row % 8) / 2;
-    const uint code = tile + 64 + (row / 8) * 64 + (row & 1) * 32 + (row % 8) / 2;
-    const bool high = tid >= ROWS;
-    const uint nibble = high ? 4 : 0;
-    const uint token = tid / 4;
-    const uint part = tid % 4;
-
-    simdgroup_float8x8 acc[4][2];
-    for (uint t = 0; t < 4; t++) {
-        acc[t][0] = make_filled_simdgroup_matrix<float, 8>(0.0f);
-        acc[t][1] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    device float *result = output + start * params.rows + params.first_row + group.x * ROWS;
+    simdgroup_float8x8 products[MATRIX_TOKENS / 8][2];
+    #pragma clang loop unroll(full)
+    for (uint t = 0; t < MATRIX_TOKENS / 8; t++) {
+        products[t][0] = products[t][1] = make_filled_simdgroup_matrix<float, 8>(0.0f);
     }
-    for (uint k = 0; k < params.columns / SPAN; k++) {
+    const uint token = MATRIX_TOKENS + simdgroup * 4;
+    float2 sums[4];
+    half2 partial[4];
+    #pragma clang loop unroll(full)
+    for (uint t = 0; t < 4; t++) {
+        sums[t] = 0.0f;
+        partial[t] = 0.0h;
+    }
+
+    const uint row = tid % ROWS;
+    const bool high = tid >= ROWS;
+    device const uint4 *tile = weights + group.x * (params.columns / 256) * WORDS_PER_BLOCK;
+    device const uint4 *headers = tile + (row / 8) * 8 + (row & 1) * 4 + (row % 8) / 2;
+    device const uint4 *codes = tile + 64 + (row / 8) * 64 + (row & 1) * 32 + (row % 8) / 2;
+    device const uint4 *inputs = x + (start / 8 + tid / 32) * params.columns + tid % 32;
+    threadgroup half4 *staged = (threadgroup half4 *)rows + row * 2 + high;
+    // Codes centered on zero convert to exact FP16 multiples of 129 / 16384. Read
+    // as q / 255, the odd codes from 9 up would all round up and bias the sums.
+    const uint nibbles = high ? 0xf0f0f0f0u : 0x0f0f0f0fu;
+    const uint offset = high ? 0x08080808u : 0x78787878u;
+    const float center = high ? 7.5f : 8.0f;
+    const float unit = high ? 1024.0f / 129.0f : 16384.0f / 129.0f;
+    half2 scales, biases;
+    for (uint k = 0; k < params.columns / 32; k++) {
         const uint block = (k / 8) * WORDS_PER_BLOCK;
-        const uint4 h = weights[header + block];
-        const uint4 codes = (weights[code + block + (k & 7) * 4] >> nibble) & 0x0f0f0f0fu;
-        const float2 d = float2(as_type<half2>(h.x));
-        const uint pair = (k / 2) & 3;
-        const uint3 packed = h.yzw >> ((pair & 1) * 16 + nibble * 2);
-        const uint2 factor = pair >= 2
-            ? (uint2(packed.z, packed.z >> 4) & 15) | ((packed.xy >> 2) & 48)
-            : packed.xy & 63;
-        const float scale = d.x * float(factor.x);
-        const float bias = d.y * float(factor.y);
-        threadgroup half4 *staged = rows + row * (SPAN / 4) + nibble;
-        staged[0] = dequantize(codes.x, scale, bias);
-        staged[1] = dequantize(codes.y, scale, bias);
-        staged[2] = dequantize(codes.z, scale, bias);
-        staged[3] = dequantize(codes.w, scale, bias);
-        const uint source = (start + token) * (params.columns / 4) + (k / 2) * 16 + (k & 1) * 4 + part;
-        acts[token * (SPAN / 4) + part] = half4(x[source]);
-        acts[token * (SPAN / 4) + part + 4] = half4(x[source + 8]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        threadgroup const half *w = (threadgroup const half *)rows + simdgroup * 16 * SPAN;
-        threadgroup const half *a = (threadgroup const half *)acts;
+        if (k % 4 == 0) {
+            const uint4 h = headers[block];
+            const uint s = k & 4 ? (h.w & 0x0f0f0f0fu) | ((h.y & 0xc0c0c0c0u) >> 2) : h.y & 0x3f3f3f3fu;
+            const uint m = k & 4 ? ((h.w >> 4) & 0x0f0f0f0fu) | ((h.z & 0xc0c0c0c0u) >> 2) : h.z & 0x3f3f3f3fu;
+            const float2 d = float2(as_type<half2>(h.x)) * 255.0f;
+            const float4 scale = unpack_unorm4x8_to_float(s) * d.x;
+            const float4 bias = scale * center - unpack_unorm4x8_to_float(m) * d.y;
+            scales = half2((high ? scale.yw : scale.xz) * unit);
+            biases = half2(high ? bias.yw : bias.xz);
+        }
+        const half4 scale = half4(k & 2 ? scales.y : scales.x);
+        const half4 bias = half4(k & 2 ? biases.y : biases.x);
+        const uint4 bits = ((codes[block + (k & 7) * 4] & nibbles) + offset) ^ 0x80808080u;
         #pragma clang loop unroll(full)
-        for (uint c = 0; c < SPAN; c += 8) {
-            simdgroup_half8x8 w0, w1;
-            simdgroup_load(w0, w + c, SPAN, ulong2(0), true);
-            simdgroup_load(w1, w + 8 * SPAN + c, SPAN, ulong2(0), true);
+        for (uint c = 0; c < 4; c++) {
+            staged[c * 2 * ROWS] = fma(unpack_snorm4x8_to_half(bits[c]), scale, bias);
+        }
+        acts[tid] = inputs[k * 32];
+        acts[tid + 128] = inputs[k * 32 + 4 * params.columns];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint c = 0; c < 4; c++) {
+            const uint4 even = rows[c * ROWS + lane * 2];
+            const uint4 odd = rows[c * ROWS + lane * 2 + 1];
+            uint4 values[4];
             #pragma clang loop unroll(full)
             for (uint t = 0; t < 4; t++) {
-                simdgroup_half8x8 inputs;
-                simdgroup_load(inputs, a + t * 8 * SPAN + c, SPAN);
-                simdgroup_multiply_accumulate(acc[t][0], inputs, w0, acc[t][0]);
-                simdgroup_multiply_accumulate(acc[t][1], inputs, w1, acc[t][1]);
+                values[t] = acts[token / 8 * 32 + c * 8 + token % 8 + t];
+            }
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 4; i++) {
+                const half2 first = as_type<half2>(even[i]), second = as_type<half2>(odd[i]);
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < 4; t++) {
+                    partial[t] = fma(half2(first.x, second.x), half2(as_type<half2>(values[t][i]).x), partial[t]);
+                }
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < 4; t++) {
+                    partial[t] = fma(half2(first.y, second.y), half2(as_type<half2>(values[t][i]).y), partial[t]);
+                }
+            }
+            if (c % 2 == 1) {
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < 4; t++) {
+                    sums[t] += float2(partial[t]);
+                    partial[t] = 0.0h;
+                }
+            }
+        }
+        threadgroup const half *w = (threadgroup const half *)rows + simdgroup * 128;
+        threadgroup const half *a = (threadgroup const half *)acts;
+        simdgroup_half8x8 w0, w1, in;
+        #pragma clang loop unroll(full)
+        for (uint c = 0; c < 4; c++) {
+            simdgroup_load(w0, w + c * 8 * ROWS, 8, ulong2(0), true);
+            simdgroup_load(w1, w + c * 8 * ROWS + 64, 8, ulong2(0), true);
+            #pragma clang loop unroll(full)
+            for (uint t = 0; t < MATRIX_TOKENS / 8; t++) {
+                simdgroup_load(in, a + t * 256 + c * 64, 8);
+                simdgroup_multiply_accumulate(products[t][0], in, w0, products[t][0]);
+                simdgroup_multiply_accumulate(products[t][1], in, w1, products[t][1]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    device float *result = output + start * params.rows + params.first_row + first + simdgroup * 16;
+    #pragma clang loop unroll(full)
+    for (uint t = 0; t < MATRIX_TOKENS / 8; t++) {
+        simdgroup_store(products[t][0], result + t * 8 * params.rows + simdgroup * 16, params.rows);
+        simdgroup_store(products[t][1], result + t * 8 * params.rows + simdgroup * 16 + 8, params.rows);
+    }
+    #pragma clang loop unroll(full)
     for (uint t = 0; t < 4; t++) {
-        simdgroup_store(acc[t][0], result + t * 8 * params.rows, params.rows);
-        simdgroup_store(acc[t][1], result + t * 8 * params.rows + 8, params.rows);
+        *(device float2 *)(result + (token + t) * params.rows + lane * 2) = sums[t];
     }
 }

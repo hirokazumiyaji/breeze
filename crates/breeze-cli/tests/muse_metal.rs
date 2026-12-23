@@ -127,7 +127,7 @@ fn batched_muse_preserves_causal_history_and_decode() {
 }
 
 #[test]
-fn split_attention_matches_prefill_at_context_limit() {
+fn decode_matches_prefill_at_context_limit() {
     use breeze_cli::muse_gpu::load_muse_gpu;
     use breeze_models::Model;
 
@@ -163,13 +163,14 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
             tie_word_embeddings: false,
             vocab_size: 17,
             hidden_size: 256,
-            intermediate_size: 512,
+            // More column blocks than a small-batch workgroup has simdgroups.
+            intermediate_size: 14 * 256,
             num_hidden_layers: 2,
-            num_attention_heads: 8,
+            num_attention_heads: 16,
             num_key_value_heads: 2,
             head_dim: 128,
             hidden_activation: "silu".into(),
-            max_position_embeddings: 320,
+            max_position_embeddings: 640,
             rms_norm_eps: 1e-5,
             post_norm_eps: 1e-8,
             sliding_window: 3,
@@ -208,20 +209,29 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
                     post_attention_layernorm: vec![0.2; 256],
                     pre_feedforward_layernorm: vec![0.3; 256],
                     post_feedforward_layernorm: vec![0.4; 256],
-                    q_proj: matrix(1024, 256),
+                    q_proj: matrix(2048, 256),
                     k_proj: matrix(256, 256),
                     v_proj: matrix(256, 256),
-                    attention_gate: matrix(1024, 256),
-                    o_proj: matrix(256, 1024),
-                    mlp_gate: matrix(512, 256),
-                    mlp_up: matrix(512, 256),
-                    mlp_down: matrix(256, 512),
+                    attention_gate: matrix(2048, 256),
+                    o_proj: matrix(256, 2048),
+                    mlp_gate: matrix(14 * 256, 256),
+                    mlp_up: matrix(14 * 256, 256),
+                    mlp_down: matrix(256, 14 * 256),
                 })
                 .collect(),
         }
     }
 
-    let mut gpu = MuseGpuModel::new(config(), weights(), 320).unwrap();
+    // The KV cache and large batches round to FP16 unless this is off.
+    let f32_only = std::env::var("BREEZE_MUSE_F16_PREFILL").as_deref() == Ok("0");
+    let tolerance = if f32_only { 1e-5 } else { 4e-4 };
+    let assert_close = |a: &[f32], b: &[f32], label: &str| {
+        assert_eq!(a.len(), b.len());
+        for (a, b) in a.iter().zip(b) {
+            assert!((a - b).abs() < tolerance, "{label}: {a} vs {b}");
+        }
+    };
+    let mut gpu = MuseGpuModel::new(config(), weights(), 640).unwrap();
     let mut cpu = MuseModel::new(config(), weights()).unwrap();
     let mut device_state = gpu.start().unwrap();
     let mut reference = cpu.start().unwrap();
@@ -230,22 +240,29 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
         let tokens = &ids[device_state.position()..end];
         let actual = gpu.advance(&mut device_state, tokens).unwrap();
         let expected = cpu.advance(&mut reference, tokens).unwrap();
-        assert_eq!(actual.len(), expected.len());
-        for (a, b) in actual.values().iter().zip(expected.values()) {
-            assert!((a - b).abs() < 2e-4, "position {end}: {a} vs {b}");
-        }
+        let label = format!("position {end}");
+        assert_close(actual.values(), expected.values(), &label);
     }
-    // Keep both batches above the precision cutoff while exercising each tile boundary.
+    // The sliding layer keeps 520 positions, so this prompt wraps around its ring.
+    let wrapped: Vec<_> = (0..600).map(|i| (i * 11 + i / 5) % 17).collect();
+    let mut whole = gpu.start().unwrap();
+    let expected = gpu.advance(&mut whole, &wrapped).unwrap();
+    device_state = gpu.start().unwrap();
+    let (others, last) = wrapped.split_last_chunk::<24>().unwrap();
+    for tokens in others.chunks(32) {
+        gpu.prefill(&mut device_state, tokens).unwrap();
+    }
+    let actual = gpu.advance(&mut device_state, last).unwrap();
+    assert_close(actual.values(), expected.values(), "wrapped ring");
     let mut whole = gpu.start().unwrap();
     let full = gpu.advance(&mut whole, &ids[..128]).unwrap();
     for split in [33, 40, 41, 48, 49, 64, 65, 72, 73, 80, 81] {
         let mut state = gpu.start().unwrap();
         gpu.prefill(&mut state, &ids[..split]).unwrap();
         let tail = gpu.advance(&mut state, &ids[split..128]).unwrap();
-        // Batches of 64 or more sum attention in a different order.
-        for (a, b) in tail.values().iter().zip(full.values()) {
-            assert!((a - b).abs() < 5e-5, "split at {split}: {a} vs {b}");
-        }
+        // Rounding depends on the position in a 64-token tile and on the batch size.
+        let label = format!("split at {split}");
+        assert_close(tail.values(), full.values(), &label);
     }
     let long: Vec<_> = (0..320).map(|i| (i * 5 + i / 11) % 17).collect();
     for length in [257, 300, 320] {
@@ -260,19 +277,19 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
     }
     let mut state = gpu.start().unwrap();
     let mut expected = vec![gpu.advance_greedy(&mut state, &ids).unwrap()];
-    for i in 0..33 {
+    for i in 0..9 {
         let next = gpu.advance_greedy(&mut state, &expected[i..]).unwrap();
         expected.push(next);
     }
-    for wrong in [1, 7, 16, 31, 32] {
+    for (length, wrong) in [(2, 1), (2, 2), (8, 1), (8, 4), (8, 7), (8, 8)] {
         let mut state = gpu.start().unwrap();
         gpu.prefill(&mut state, &ids).unwrap();
-        let mut draft = [0; 32];
-        draft.copy_from_slice(&expected[..32]);
-        if wrong < draft.len() {
+        let mut draft = [0; 8];
+        draft.copy_from_slice(&expected[..8]);
+        if wrong < length {
             draft[wrong] = (draft[wrong] + 1) % 17;
         }
-        let verified = gpu.verify_greedy(&mut state, &draft).unwrap();
+        let verified = gpu.verify_greedy(&mut state, &draft[..length]).unwrap();
         assert_eq!(verified, expected[1..=wrong]);
         assert_eq!(state.position(), ids.len() + wrong);
         assert_eq!(
