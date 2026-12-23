@@ -112,7 +112,7 @@ impl OrderedJson {
         Some(value)
     }
 
-    fn into_value(self) -> JsonValue {
+    pub(crate) fn into_value(self) -> JsonValue {
         match self {
             Self::Null => JsonValue::Null,
             Self::Bool(value) => JsonValue::Bool(value),

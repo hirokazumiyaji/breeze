@@ -22,10 +22,11 @@ use crate::muse_backend::{is_muse_model, load_muse};
 use crate::muse_tokenizer::{
     MuseTokenizer, ReasoningEffort, ReplyText, stop_token_ids as muse_stop_token_ids,
 };
+use crate::muse_tools::{escape_header, read_arguments};
 use crate::sse::{
     render_content_chunk, render_diagnostics_chunk, render_reasoning_chunk, render_tool_chunk,
 };
-use crate::tokenizer::{Message, TokenId, Utf8Decoder, encode_chat, stop_token_ids};
+use crate::tokenizer::{Message, TokenId, ToolCall, Utf8Decoder, encode_chat, stop_token_ids};
 use breeze_models::Model;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -736,18 +737,31 @@ pub fn start(
     })
 }
 
+fn invalid_request(error: impl std::fmt::Display) -> ApiError {
+    ApiError::new(400, "invalid_request_error", error.to_string())
+}
+
 fn chat_messages(request: &ChatRequest) -> Result<Vec<Message>, ApiError> {
     let mut messages = Vec::with_capacity(request.messages.len());
     for message in &request.messages {
         let content = message.content.as_str();
-        messages.push(match message.role.as_str() {
-            "system" => Message::system(content),
-            "developer" => Message::developer(content),
-            "user" => Message::user(content),
-            "assistant" => match &message.reasoning_content {
-                Some(reasoning) => Message::assistant(content).with_reasoning(reasoning.as_str()),
-                None => Message::assistant(content),
-            },
+        messages.push(match (message.role.as_str(), &message.tool_call_id) {
+            ("system", _) => Message::system(content),
+            ("developer", _) => Message::developer(content),
+            ("user", _) => Message::user(content),
+            ("assistant", _) => {
+                let mut calls = Vec::with_capacity(message.tool_calls.len());
+                for call in &message.tool_calls {
+                    let read = ToolCall::new(call.name.as_str(), &call.arguments);
+                    calls.push(read.map_err(invalid_request)?.with_id(call.id.as_str()));
+                }
+                let reply = Message::assistant(content).with_tool_calls(calls);
+                match &message.reasoning_content {
+                    Some(reasoning) => reply.with_reasoning(reasoning.as_str()),
+                    None => reply,
+                }
+            }
+            ("tool", Some(id)) => Message::tool(content, id.as_str()),
             _ => return Err(ApiError::new(400, "invalid_request_error", "invalid role")),
         });
     }
@@ -783,6 +797,9 @@ impl ChatBackend for WorkerBackend {
                 "reasoning_effort requires Muse",
             )
             .with_param("reasoning_effort"));
+        }
+        if !request.tools.is_empty() {
+            return Err(invalid_request("tools require Muse").with_param("tools"));
         }
         let messages = chat_messages(request)?;
         let encoded = encode_chat(&messages, &[])
@@ -910,9 +927,14 @@ where
         let effort = requested.as_ref().unwrap_or(&self.reasoning_effort);
         let encoded = self
             .tokenizer
-            .encode_chat(&messages, &[], true, None, effort)
-            .map_err(|error| ApiError::new(400, "invalid_request_error", error.to_string()))?;
-        let prompt: Vec<u32> = encoded.iter().map(|token| token.value()).collect();
+            .encode_chat(&messages, &request.tools, true, None, effort)
+            .map_err(invalid_request)?;
+        let mut prompt: Vec<u32> = encoded.iter().map(|token| token.value()).collect();
+        if let Some(name) = &request.tool_choice {
+            let header = format!(" to={}<|message|>", escape_header(name));
+            let header = self.tokenizer.encode(&header).map_err(invalid_request)?;
+            prompt.extend(header.iter().map(|token| token.value()));
+        }
         let stops: Vec<u32> = muse_stop_token_ids()
             .iter()
             .map(|token| token.value())
@@ -920,6 +942,11 @@ where
         let max_tokens = request
             .max_tokens
             .unwrap_or_else(|| self.worker.longest_reply(&prompt));
+        let started = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let mut calls = 0_usize;
         let result = self.worker.stream_muse(
             &self.tokenizer,
             &prompt,
@@ -929,8 +956,22 @@ where
             |text| {
                 emit(match text {
                     ReplyText::Reasoning(delta) => OutputEvent::Reasoning(delta),
-                    ReplyText::Content(delta) | ReplyText::Call { body: delta, .. } => {
-                        OutputEvent::Content(delta)
+                    ReplyText::Content(delta) => OutputEvent::Content(delta),
+                    ReplyText::Call { .. } if calls > 0 && !request.parallel_tool_calls => {
+                        return true;
+                    }
+                    ReplyText::Call { name, body } => {
+                        match read_arguments(&request.tools, &name, &body) {
+                            Some(arguments) => {
+                                calls += 1;
+                                OutputEvent::ToolCall(ResponseToolCall {
+                                    id: format!("call_{started:x}_{calls}"),
+                                    name,
+                                    arguments,
+                                })
+                            }
+                            None => OutputEvent::Content(body),
+                        }
                     }
                 })
             },
@@ -945,10 +986,11 @@ where
             .with_param(request.token_limit_field),
             other => ApiError::new(500, "internal_error", other.to_string()),
         })?;
-        let finish_reason = match generated.finish_reason {
-            FinishReason::Stop => String::from("stop"),
-            FinishReason::Length => String::from("length"),
-        };
+        let finish_reason = String::from(match generated.finish_reason {
+            FinishReason::Length => "length",
+            FinishReason::Stop if calls > 0 => "tool_calls",
+            FinishReason::Stop => "stop",
+        });
         let prompt_tokens = prompt.len();
         let completion_tokens = generated.completion_tokens;
         let diagnostics = CompletionDiagnostics {
@@ -1294,4 +1336,84 @@ fn replies_without_a_limit_may_fill_the_context() {
         panic!("the prompt does not fit");
     };
     assert_eq!(error.code, "context_length_exceeded");
+}
+
+#[cfg(test)]
+fn tool_reply(
+    fields: &str,
+    reply: &'static [u32],
+) -> Result<(Completion, String, Vec<ResponseToolCall>), ApiError> {
+    let body = format!(
+        r#"{{"model":"muse","breeze_diagnostics":true,"tools":[{{"type":"function","function":{{"name":"now"}}}}]{fields},"messages":[
+            {{"role":"user","content":"a"}},
+            {{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"now","arguments":""}}}}]}},
+            {{"role":"tool","tool_call_id":"call_1","content":"a"}}
+        ]}}"#
+    );
+    let request = parse_chat_request(body.as_bytes(), "muse").unwrap();
+    let mut backend = MuseBackend::new_loaded(
+        crate::generate::ScriptedModel::new(|_: &[u32], _| Vec::from(reply)),
+        crate::muse_tokenizer::reply_tokenizer(),
+        String::from("muse"),
+    );
+    let (mut content, mut calls) = (String::new(), Vec::new());
+    let completion = backend.generate(&request, &AtomicBool::new(false), &mut |event| {
+        match event {
+            OutputEvent::Content(delta) => content.push_str(&delta),
+            OutputEvent::ToolCall(call) => calls.push(call),
+            OutputEvent::Reasoning(_) => unreachable!(),
+        }
+        true
+    })?;
+    Ok((completion, content, calls))
+}
+
+/// Tells the client that it looks up "a" and calls the function twice.
+#[cfg(test)]
+const CALLS: [u32; 15] = [
+    7, 200_023, 0, 200_007, 200_022, 5, 10, 200_023, 11, 200_007, 200_022, 5, 10, 200_023, 11,
+];
+
+#[test]
+fn muse_calls_the_tools_of_the_client() {
+    let (completion, content, calls) = tool_reply("", &CALLS).unwrap();
+    assert_eq!(content, "a");
+    assert_eq!(completion.finish_reason, "tool_calls");
+    for call in &calls {
+        assert_eq!((call.name.as_str(), call.arguments.as_str()), ("now", "{}"));
+    }
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0].id, calls[1].id);
+    let (_, _, calls) = tool_reply(r#","parallel_tool_calls":false"#, &CALLS).unwrap();
+    assert_eq!(calls.len(), 1);
+    let prompt = completion.diagnostics.unwrap().prompt_ids;
+    assert!(
+        prompt
+            .windows(4)
+            .any(|ids| ids == [10, 200_023, 11, 200_008])
+    );
+}
+
+#[test]
+fn a_reply_that_is_cut_or_calls_nothing_ends_without_calls() {
+    let (completion, content, calls) = tool_reply(r#","max_tokens":9"#, &CALLS).unwrap();
+    assert_eq!((content.as_str(), calls.len()), ("a", 0));
+    assert_eq!(completion.finish_reason, "length");
+    let (completion, content, calls) = tool_reply("", &[10, 200_023, 0]).unwrap();
+    assert_eq!((content.as_str(), calls.len()), ("a", 0));
+    assert_eq!(completion.finish_reason, "stop");
+}
+
+#[test]
+fn a_reply_starts_inside_the_call_that_the_client_chose() {
+    let choice = r#","tool_choice":{"type":"function","function":{"name":"now"}}"#;
+    let (completion, _, calls) = tool_reply(choice, &[11]).unwrap();
+    assert_eq!((calls.len(), calls[0].name.as_str()), (1, "now"));
+    assert!(
+        completion
+            .diagnostics
+            .unwrap()
+            .prompt_ids
+            .ends_with(&[10, 200_023])
+    );
 }

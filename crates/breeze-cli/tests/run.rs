@@ -395,7 +395,7 @@ fn argmax(logits: &[f32]) -> u32 {
 }
 
 #[test]
-fn reasoning_effort_is_refused_for_qwen() {
+fn reasoning_effort_and_tools_are_refused_for_qwen() {
     let (root, manifest) = fixture_manifest();
     let source = build_fixture_source(&root, &manifest);
     let model = source.path().display().to_string();
@@ -415,12 +415,23 @@ fn reasoning_effort_is_refused_for_qwen() {
         use breeze_cli::serve::{ChatBackend, WorkerBackend};
         let loaded = load_source(source.path(), 64, false).expect("load fixture model");
         let mut backend = WorkerBackend::new(Worker::new(loaded), String::from("qwen"));
-        let body = br#"{"model":"qwen","reasoning_effort":"low","messages":[{"role":"user","content":"x"}]}"#;
-        let request = breeze_cli::api::parse_chat_request(body, "qwen").expect("request");
-        let refused = backend.generate(&request, &AtomicBool::new(false), &mut |_| true);
-        let error = refused.err().expect("refused");
-        assert_eq!(error.status, 400);
-        assert_eq!(error.param.as_deref(), Some("reasoning_effort"));
+        for (param, value) in [
+            ("reasoning_effort", r#""low""#),
+            (
+                "tools",
+                r#"[{"type":"function","function":{"name":"now"}}]"#,
+            ),
+        ] {
+            let body = format!(
+                r#"{{"model":"qwen","{param}":{value},"messages":[{{"role":"user","content":"x"}}]}}"#
+            );
+            let request =
+                breeze_cli::api::parse_chat_request(body.as_bytes(), "qwen").expect("request");
+            let refused = backend.generate(&request, &AtomicBool::new(false), &mut |_| true);
+            let error = refused.err().expect("refused");
+            assert_eq!(error.status, 400);
+            assert_eq!(error.param.as_deref(), Some(param));
+        }
     }
 }
 

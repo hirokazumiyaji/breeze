@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use breeze_cli::api::{ApiError, parse_chat_request, parse_request};
 use breeze_cli::api::{ChatRequest, CompletionDiagnostics, ResponseToolCall, Usage};
+use breeze_cli::json::OrderedJson;
+use breeze_cli::muse_tools::Function;
 use breeze_cli::serve::{
     ChatBackend, Completion, OutputEvent, ServeError, ServeWorker, ServerConfig, start,
 };
@@ -349,6 +351,67 @@ fn agents_send_text_parts_a_second_system_message_and_hints() {
 }
 
 #[test]
+fn requests_with_tools_keep_calls_and_results_together() {
+    let parse = |fields: &str| {
+        let body = format!(
+            r#"{{"model":"test-model",{fields},"messages":[
+                {{"role":"user","content":"x"}},
+                {{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"read","arguments":"{{\"path\":\"a\"}}"}}}}]}},
+                {{"role":"tool","tool_call_id":"call_1","name":"read","content":""}}
+            ]}}"#
+        );
+        parse_chat_request(body.as_bytes(), "test-model")
+    };
+    const TOOLS: &str = r#""tools":[
+        {"type":"function","function":{"name":"read","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"},"a":{}}}}},
+        {"type":"function","function":{"name":"now","description":null}}
+    ]"#;
+    let request = parse(TOOLS).expect("tools");
+    let parameters = vec![
+        (
+            String::from("type"),
+            OrderedJson::String(String::from("object")),
+        ),
+        (
+            String::from("properties"),
+            OrderedJson::parse(r#"{"path":{"type":"string"},"a":{}}"#).unwrap(),
+        ),
+    ];
+    assert_eq!(
+        request.tools,
+        [
+            Function::new("read", "Read", parameters),
+            Function::new("now", "", Vec::new())
+        ]
+    );
+    assert_eq!(request.tool_choice, None);
+    assert_eq!(
+        request.messages[1].tool_calls,
+        [ResponseToolCall {
+            id: String::from("call_1"),
+            name: String::from("read"),
+            arguments: String::from(r#"{"path":"a"}"#),
+        }]
+    );
+    assert_eq!(request.messages[2].tool_call_id.as_deref(), Some("call_1"));
+
+    let choose = |choice: &str| parse(&format!(r#"{TOOLS},"tool_choice":{choice}"#));
+    assert_eq!(choose(r#""auto""#).unwrap().tools.len(), 2);
+    assert_eq!(choose(r#""none""#).unwrap().tools, []);
+    let named = choose(r#"{"type":"function","function":{"name":"now"}}"#).unwrap();
+    assert_eq!(named.tool_choice.as_deref(), Some("now"));
+    for choice in [
+        r#""required""#,
+        r#"{"type":"function","function":{"name":"other"}}"#,
+    ] {
+        let error = choose(choice).expect_err(choice);
+        assert_eq!(error.param.as_deref(), Some("tool_choice"), "{choice}");
+    }
+    let error = parse(r#""tools":[{"type":"function"}]"#).expect_err("reject");
+    assert_eq!(error.param.as_deref(), Some("tools"));
+}
+
+#[test]
 fn tcp_and_uds_share_transcript_and_private_socket() {
     let path = socket_path("parity");
     let server = start(
@@ -665,6 +728,9 @@ fn full_queue_returns_429_and_cancel_releases_worker() {
         stream: true,
         token_limit_field: "max_tokens",
         reasoning_effort: None,
+        tools: Vec::new(),
+        tool_choice: None,
+        parallel_tool_calls: true,
         diagnostics: false,
     };
     let result = worker.run(&request, &cancel, &mut |_event| {

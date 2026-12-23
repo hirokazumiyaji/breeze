@@ -2,7 +2,8 @@
 
 use std::fmt;
 
-use crate::json::JsonValue;
+use crate::json::{JsonValue, OrderedJson};
+use crate::muse_tools::Function;
 
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -195,6 +196,8 @@ pub struct RequestMessage {
     pub role: String,
     pub content: String,
     pub reasoning_content: Option<String>,
+    pub tool_calls: Vec<ResponseToolCall>,
+    pub tool_call_id: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -205,6 +208,10 @@ pub struct ChatRequest {
     pub stream: bool,
     pub token_limit_field: &'static str,
     pub reasoning_effort: Option<String>,
+    pub tools: Vec<Function>,
+    /// The function that the reply must call.
+    pub tool_choice: Option<String>,
+    pub parallel_tool_calls: bool,
     pub diagnostics: bool,
 }
 
@@ -364,6 +371,55 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
+fn invalid(param: &str, message: &str) -> ApiError {
+    ApiError::new(400, "invalid_request_error", message).with_param(param)
+}
+
+/// Remove a member of an object.
+fn take(object: &mut OrderedJson, name: &str) -> Option<OrderedJson> {
+    let OrderedJson::Object(pairs) = object else {
+        return None;
+    };
+    let index = pairs.iter().position(|(key, _)| key == name)?;
+    Some(pairs.remove(index).1)
+}
+
+fn read_function(mut tool: OrderedJson) -> Option<Function> {
+    let mut function = take(&mut tool, "function")?;
+    let Some(OrderedJson::String(name)) = take(&mut function, "name") else {
+        return None;
+    };
+    let description = match take(&mut function, "description") {
+        Some(OrderedJson::String(text)) => text,
+        None | Some(OrderedJson::Null) => String::new(),
+        Some(_) => return None,
+    };
+    let parameters = match take(&mut function, "parameters") {
+        Some(OrderedJson::Object(schema)) => schema,
+        None | Some(OrderedJson::Null) => Vec::new(),
+        Some(_) => return None,
+    };
+    Some(Function::new(name, description, parameters))
+}
+
+fn chosen_function(choice: &JsonValue) -> Option<&str> {
+    let function = choice.as_object()?.get("function")?.as_object()?;
+    function.get("name")?.as_str()
+}
+
+fn read_tool_calls(calls: &JsonValue) -> Option<Vec<ResponseToolCall>> {
+    let read = |call: &JsonValue| {
+        let call = call.as_object()?;
+        let function = call.get("function")?.as_object()?;
+        Some(ResponseToolCall {
+            id: call.get("id")?.as_str()?.to_string(),
+            name: function.get("name")?.as_str()?.to_string(),
+            arguments: function.get("arguments")?.as_str()?.to_string(),
+        })
+    };
+    calls.as_array()?.iter().map(read).collect()
+}
+
 fn content_text(content: Option<&JsonValue>) -> Option<String> {
     match content {
         None | Some(JsonValue::Null) => Some(String::new()),
@@ -385,9 +441,20 @@ fn content_text(content: Option<&JsonValue>) -> Option<String> {
 pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest, ApiError> {
     let text = std::str::from_utf8(body)
         .map_err(|_| ApiError::new(400, "invalid_request_error", "body is not UTF-8"))?;
-    let parsed = JsonValue::parse(text)
+    let mut parsed = OrderedJson::parse(text)
         .map_err(|_| ApiError::new(400, "invalid_request_error", "invalid JSON"))?;
+    // The model sees the members of a schema in the order of the client.
+    let mut tools = match take(&mut parsed, "tools") {
+        None | Some(OrderedJson::Null) => Vec::new(),
+        Some(OrderedJson::Array(tools)) => tools
+            .into_iter()
+            .map(read_function)
+            .collect::<Option<Vec<Function>>>()
+            .ok_or_else(|| invalid("tools", "tools must be functions"))?,
+        Some(_) => return Err(invalid("tools", "tools must be a list")),
+    };
     let fields = parsed
+        .into_value()
         .into_object()
         .ok_or_else(|| ApiError::new(400, "invalid_request_error", "body must be an object"))?;
     for key in fields.keys() {
@@ -403,6 +470,8 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
                 | "stream_options"
                 | "prompt_cache_key"
                 | "reasoning_effort"
+                | "tool_choice"
+                | "parallel_tool_calls"
                 | "breeze_diagnostics"
         ) {
             return Err(ApiError::new(
@@ -492,6 +561,31 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
         }
         None => None,
     };
+    let tool_choice = match fields.get("tool_choice") {
+        None => None,
+        Some(JsonValue::String(mode)) if mode == "auto" => None,
+        Some(JsonValue::String(mode)) if mode == "none" => {
+            tools.clear();
+            None
+        }
+        Some(choice) => {
+            let name = chosen_function(choice)
+                .filter(|name| tools.iter().any(|tool| tool.name() == *name))
+                .ok_or_else(|| {
+                    invalid(
+                        "tool_choice",
+                        "tool_choice must be auto, none or one of the tools",
+                    )
+                })?;
+            Some(name.to_string())
+        }
+    };
+    let parallel_tool_calls = match fields.get("parallel_tool_calls") {
+        None => true,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| invalid("parallel_tool_calls", "parallel_tool_calls must be boolean"))?,
+    };
     let stream = match fields.get("stream") {
         Some(JsonValue::Bool(value)) => *value,
         Some(_) => {
@@ -531,7 +625,10 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
                 .with_param("messages")
         })?;
         for key in message_fields.keys() {
-            if !matches!(key.as_str(), "role" | "content" | "reasoning_content") {
+            if !matches!(
+                key.as_str(),
+                "role" | "content" | "reasoning_content" | "tool_calls" | "tool_call_id" | "name"
+            ) {
                 return Err(ApiError::new(
                     400,
                     "invalid_request_error",
@@ -542,7 +639,10 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
         }
         let role = match message_fields.get("role") {
             Some(JsonValue::String(role))
-                if matches!(role.as_str(), "system" | "developer" | "user" | "assistant") =>
+                if matches!(
+                    role.as_str(),
+                    "system" | "developer" | "user" | "assistant" | "tool"
+                ) =>
             {
                 role.as_str()
             }
@@ -586,10 +686,24 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
                 .with_param("messages"));
             }
         };
+        let tool_calls = match message_fields.get("tool_calls") {
+            None | Some(JsonValue::Null) => Vec::new(),
+            Some(calls) => read_tool_calls(calls)
+                .ok_or_else(|| invalid("messages", "tool_calls must be function calls"))?,
+        };
+        let tool_call_id = message_fields
+            .get("tool_call_id")
+            .and_then(JsonValue::as_str)
+            .map(String::from);
+        if role == "tool" && tool_call_id.is_none() {
+            return Err(invalid("messages", "a tool message needs a tool_call_id"));
+        }
         parsed_messages.push(RequestMessage {
             role: role.to_string(),
             content,
             reasoning_content,
+            tool_calls,
+            tool_call_id,
         });
     }
     if !has_turn {
@@ -607,6 +721,9 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
         stream,
         token_limit_field,
         reasoning_effort,
+        tools,
+        tool_choice,
+        parallel_tool_calls,
         diagnostics,
     })
 }
