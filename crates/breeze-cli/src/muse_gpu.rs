@@ -15,9 +15,14 @@ use breeze_models::{Checkpoint, Logits, Model, ModelError};
 use crate::backend::BackendError;
 use crate::generate::{PREFILL_BATCH, PROMPT_TILE, next_batch};
 use crate::muse_backend::{LoadedMuseParts, load_muse_parts};
+use crate::muse_draft::DraftWeights;
+use crate::muse_gguf::load_draft;
 use crate::muse_metal::AffineMatrix;
 use crate::muse_tokenizer::MuseTokenizer;
 use breeze_msl::AttentionLayout;
+use draft::DraftGpu;
+
+mod draft;
 
 // PollType::Wait checks once per millisecond, which delays every token.
 const POLL_INTERVAL: Duration = Duration::from_micros(20);
@@ -625,6 +630,7 @@ fn create_pipelines(
         let options = AttentionLayout {
             f16_cache,
             lanes: native,
+            draft: false,
         };
         tiled_attention(device, &attn_layout, &options)
     } else {
@@ -733,6 +739,7 @@ struct GpuRunner {
     layers: Vec<LayerGpu>,
     final_norm: wgpu::BindGroup,
     lm_head: Projection,
+    draft: Option<DraftGpu>,
     silu_bind: wgpu::BindGroup,
     num_heads: usize,
     num_kv_heads: usize,
@@ -1073,6 +1080,7 @@ impl GpuRunner {
             layers: gpu_layers,
             final_norm,
             lm_head,
+            draft: None,
             silu_bind,
             num_heads,
             num_kv_heads,
@@ -1289,6 +1297,9 @@ impl GpuRunner {
                     record_pass(pass, &p.norm, &self.first_norm, 1, batch);
                 }
                 for index in part {
+                    if let Some(draft) = &self.draft {
+                        draft.record_capture(pass, index, batch);
+                    }
                     let layer = &self.layers[index];
                     let is_last = index + 1 == layer_count;
                     // Later positions only need the last layer's cached keys and values.
@@ -1314,10 +1325,38 @@ impl GpuRunner {
                 }
             });
         }
+        // The CPU reads the logits while the GPU prepares the next draft.
+        if let Some(draft) = &self.draft {
+            self.submit(|pass| draft.record_context(pass, p, batch));
+        }
         if outputs == 0 {
             return Ok(Vec::new());
         }
         self.read_logits(outputs)
+    }
+
+    /// Runs the draft model on the embeddings of one block. Returns the logits
+    /// and the selector's gates.
+    fn run_draft(
+        &self,
+        draft: &DraftGpu,
+        hidden: &[u8],
+        position: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>), BackendError> {
+        let batch = VERIFY_BATCH as u32;
+        self.queue.write_buffer(&self.shared.hidden0, 0, hidden);
+        self.queue.write_buffer(
+            &self.shared.position,
+            0,
+            &uniform_bytes(&[position as u32, batch, Attention::splits(batch)]),
+        );
+        let silu_groups = (self.intermediate as u32).div_ceil(256);
+        self.submit(|pass| {
+            draft.record_block(pass, &self.pipelines, (&self.silu_bind, silu_groups));
+            record_op(pass, &self.pipelines, &self.lm_head, batch);
+        });
+        let logits = self.read_logits(batch)?;
+        Ok((logits, self.read(&draft.gates, draft.gates.size())?))
     }
 
     fn read_logits(&self, rows: u32) -> Result<Vec<f32>, BackendError> {
@@ -1416,12 +1455,13 @@ impl MuseGpuModel {
         weights: MuseWeights,
         context: usize,
     ) -> Result<Self, BackendError> {
-        Self::with_prefix_cache(config, weights, context, false)
+        Self::with_prefix_cache(config, weights, None, context, false)
     }
 
     fn with_prefix_cache(
         config: MuseGlimmerConfig,
         weights: MuseWeights,
+        draft: Option<DraftWeights>,
         context: usize,
         prefix_cache: bool,
     ) -> Result<Self, BackendError> {
@@ -1433,7 +1473,7 @@ impl MuseGpuModel {
             final_norm,
             layers,
         } = weights;
-        let runner = GpuRunner::new(
+        let mut runner = GpuRunner::new(
             &config,
             layers,
             &lm_head,
@@ -1441,6 +1481,10 @@ impl MuseGpuModel {
             capacity,
             prefix_cache,
         )?;
+        if let Some(weights) = draft {
+            let slots = kv_slots(config.sliding_window(), capacity, prefix_cache);
+            runner.draft = Some(DraftGpu::new(&runner, &config, weights, slots)?);
+        }
         Ok(Self {
             config,
             embed: embed_tokens,
@@ -1573,6 +1617,26 @@ impl Model for MuseGpuModel {
         Ok(verified)
     }
 
+    fn draft(&mut self, state: &Self::State, id: u32) -> Result<Option<Vec<u32>>, ModelError> {
+        let Some(draft) = &self.runner.draft else {
+            return Ok(None);
+        };
+        let width = self.config.hidden_size();
+        let mut hidden = Vec::with_capacity(VERIFY_BATCH * width * 4);
+        let masks = std::iter::repeat_n(draft.mask_token, VERIFY_BATCH - 1);
+        for token in std::iter::once(id).chain(masks) {
+            for value in self.embed.row(token as usize, width)? {
+                hidden.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let (logits, gates) = self
+            .runner
+            .run_draft(draft, &hidden, state.position)
+            .map_err(|_| ModelError::InvalidState)?;
+        let guesses = draft.selector_weights.select(id, &logits, &gates)?;
+        Ok(Some(guesses))
+    }
+
     fn checkpoint(&mut self, _state: &Self::State) -> Result<Checkpoint, ModelError> {
         Err(ModelError::InvalidCheckpoint)
     }
@@ -1608,7 +1672,8 @@ pub fn load_muse_gpu_with_cache(
         weights,
         tokenizer,
     } = load_muse_parts(directory)?;
-    let mut model = MuseGpuModel::with_prefix_cache(config, weights, context, prefix_cache)?;
+    let draft = load_draft(directory, &config)?;
+    let mut model = MuseGpuModel::with_prefix_cache(config, weights, draft, context, prefix_cache)?;
     model.warmup()?;
     Ok(LoadedMuseGpu { model, tokenizer })
 }

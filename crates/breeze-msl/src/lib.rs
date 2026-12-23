@@ -35,6 +35,8 @@ pub struct AttentionLayout {
     pub f16_cache: bool,
     /// Outputs follow the order of Q4_K projection inputs.
     pub lanes: bool,
+    /// All tokens of a batch see each other, and outputs are not gated.
+    pub draft: bool,
 }
 
 /// Attention of eight queries per threadgroup built on `simdgroup_matrix`. The
@@ -52,9 +54,10 @@ pub fn attention(
 ) -> wgpu::ShaderModule {
     let threads = if entry == "attention" { 32 } else { 128 };
     let source = format!(
-        "typedef {} Cached;\nconstant bool LANES = {};\n{}",
+        "typedef {} Cached;\nconstant bool LANES = {};\nconstant bool DRAFT = {};\n{}",
         if layout.f16_cache { "half" } else { "float" },
         layout.lanes,
+        layout.draft,
         include_str!("../shaders/attention.metal"),
     );
     module(device, entry, threads, &source)
