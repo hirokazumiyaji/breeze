@@ -1218,7 +1218,7 @@ fn muse_reports_its_reasoning_and_reads_that_of_earlier_replies() {
     ]}"#;
     let request = parse_chat_request(body, "muse").unwrap();
     let mut backend = MuseBackend::new_loaded(
-        crate::generate::ScriptedModel(|_: &[u32]| crate::muse_tokenizer::REPLY.into()),
+        crate::generate::ScriptedModel::new(|_: &[u32], _| crate::muse_tokenizer::REPLY.into()),
         crate::muse_tokenizer::reply_tokenizer(),
         String::from("muse"),
     );
@@ -1242,7 +1242,7 @@ fn muse_reports_its_reasoning_and_reads_that_of_earlier_replies() {
 #[test]
 fn requests_choose_how_long_muse_reasons() {
     let mut backend = MuseBackend::new_loaded(
-        crate::generate::ScriptedModel(|_: &[u32]| crate::muse_tokenizer::REPLY.into()),
+        crate::generate::ScriptedModel::new(|_: &[u32], _| crate::muse_tokenizer::REPLY.into()),
         crate::muse_tokenizer::reply_tokenizer(),
         String::from("muse"),
     )

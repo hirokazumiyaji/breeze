@@ -28,7 +28,7 @@ Options:
   -p, --prompt TEXT    One-shot user prompt (otherwise read lines interactively)
       --max-tokens N   Maximum generated tokens (default: 256)
       --context N      Maximum context positions (default: 8192)
-      --prefix-cache   Reuse the previous prompt in memory (Muse Metal, local use)
+      --prefix-cache   Reuse the conversation in memory (Muse Metal, local use)
       --reasoning-effort LEVEL
                        Muse reasoning: low, medium, high or xhigh (default)
       --kv bf16        KV precision (q8 is unavailable in this build)
@@ -306,13 +306,14 @@ fn run_once<M: Model<State = Qwen4State>>(
     decode_visible(&tokens, finish_reason)
 }
 
-fn encode_muse_prompt(
+fn encode_muse_chat(
     tokenizer: &MuseTokenizer,
     messages: &[Message],
+    add_generation_prompt: bool,
     reasoning_effort: &ReasoningEffort,
 ) -> Result<Vec<u32>, RunError> {
     let tokens = tokenizer
-        .encode_chat(messages, true, None, reasoning_effort)
+        .encode_chat(messages, add_generation_prompt, None, reasoning_effort)
         .map_err(|error| RunError::Encode(error.to_string()))?;
     Ok(tokens.iter().map(|token| token.value()).collect())
 }
@@ -349,8 +350,8 @@ where
         .collect();
     let default = ReasoningEffort::default();
     let effort = arguments.reasoning_effort.as_ref().unwrap_or(&default);
-    let mut respond = |messages: &[Message]| -> Result<String, RunError> {
-        let prompt = encode_muse_prompt(tokenizer, messages, effort)?;
+    let mut respond = |worker: &mut Worker<M>, messages: &[Message]| -> Result<String, RunError> {
+        let prompt = encode_muse_chat(tokenizer, messages, true, effort)?;
         let mut response = String::new();
         let mut reasoning = false;
         let mut write_error = None;
@@ -396,7 +397,7 @@ where
         Ok(response)
     };
     if let Some(prompt) = &arguments.prompt {
-        respond(&[Message::user(prompt.as_str())])?;
+        respond(&mut worker, &[Message::user(prompt.as_str())])?;
         return Ok(());
     }
     let mut messages: Vec<Message> = Vec::new();
@@ -414,8 +415,10 @@ where
             return Err(RunError::InvalidInput("user input must not be empty"));
         }
         messages.push(Message::user(user_text));
-        let response = respond(&messages)?;
+        let response = respond(&mut worker, &messages)?;
         messages.push(Message::assistant(response));
+        // The next turn starts with this text, and the user is still reading.
+        worker.read_ahead(&encode_muse_chat(tokenizer, &messages, false, effort)?)?;
     }
     Ok(())
 }
@@ -631,7 +634,7 @@ mod tests {
     }
 
     fn run_script(
-        reply: impl FnMut(&[u32]) -> Vec<u32>,
+        reply: impl FnMut(&[u32], usize) -> Vec<u32>,
         options: &[&str],
         input: &str,
     ) -> (Output, String) {
@@ -643,7 +646,7 @@ mod tests {
         let mut stdout = Output::default();
         let mut stderr = Vec::new();
         run_muse_model(
-            ScriptedModel(reply),
+            ScriptedModel::new(reply),
             &reply_tokenizer(),
             &arguments,
             &mut input.as_bytes(),
@@ -655,7 +658,7 @@ mod tests {
     }
     #[test]
     fn muse_sends_the_answer_and_the_reasoning_to_different_streams() {
-        let (stdout, stderr) = run_script(|_| REPLY.into(), &["-p", "a"], "");
+        let (stdout, stderr) = run_script(|_, _| REPLY.into(), &["-p", "a"], "");
         assert_eq!(String::from_utf8(stdout.bytes).unwrap(), "あa\n");
         assert_eq!(stdout.flushes, [3, 4, 5]);
         assert_eq!(stderr, "aa\n\n");
@@ -664,7 +667,7 @@ mod tests {
     #[test]
     fn muse_chats_remember_answers_without_the_reasoning() {
         let mut remembered = Vec::new();
-        let reply = |prompt: &[u32]| {
+        let reply = |prompt: &[u32], _| {
             assert!(!prompt.contains(&200_007));
             let answer = [200_023, 1, 2, 3, 0, 200_008];
             remembered.push(prompt.windows(6).filter(|ids| *ids == answer).count());
@@ -676,10 +679,21 @@ mod tests {
     }
 
     #[test]
+    fn muse_reads_an_answer_ahead_of_the_next_question() {
+        let mut unread = Vec::new();
+        let reply = |prompt: &[u32], cached| {
+            unread.push(prompt.len() - cached);
+            [&REPLY[..], &[0; 200]].concat()
+        };
+        run_script(reply, &[], "a\na\n");
+        assert!(unread[1] < 100, "{unread:?}");
+    }
+
+    #[test]
     fn muse_reasons_as_long_as_the_option_says() {
         let mut strong = Vec::new();
         for options in [&["-p", "a"][..], &["-p", "a", "--reasoning-effort", "low"]] {
-            let reply = |prompt: &[u32]| {
+            let reply = |prompt: &[u32], _| {
                 strong.push(prompt.contains(&STRENGTH_512));
                 REPLY.into()
             };
@@ -691,7 +705,7 @@ mod tests {
     #[test]
     fn muse_explains_a_reply_that_ends_before_the_answer() {
         let options = ["-p", "a", "--max-tokens", "4"];
-        let (stdout, stderr) = run_script(|_| REPLY.into(), &options, "");
+        let (stdout, stderr) = run_script(|_, _| REPLY.into(), &options, "");
         assert!(stdout.bytes.is_empty());
         assert_eq!(
             stderr,
