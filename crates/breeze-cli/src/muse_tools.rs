@@ -143,3 +143,165 @@ pub(crate) fn render_result(name: &str, result: &str) -> String {
         escape_attribute(name)
     )
 }
+
+/// Read the body of a call to a function as the JSON object of its arguments.
+pub fn read_arguments(functions: &[Function], name: &str, body: &str) -> Option<String> {
+    let (_, rest) = body.split_once("<atem:invoke name=\"")?;
+    let (_, rest) = rest.split_once("\">")?;
+    let (rest, _) = rest.rsplit_once("</atem:invoke>")?;
+    let parameters = rest.trim();
+    if parameters.is_empty() {
+        return Some(String::from("{}"));
+    }
+    let properties = functions
+        .iter()
+        .find(|function| function.name == name)
+        .and_then(|function| function.parameters.get("properties"));
+    let mut arguments = String::new();
+    for parameter in parameters
+        .strip_prefix("<atem:parameter name=\"")?
+        .strip_suffix("</atem:parameter>")?
+        .split("</atem:parameter>\n<atem:parameter name=\"")
+    {
+        let (key, value) = parameter.split_once("\">")?;
+        arguments.push_str(if arguments.is_empty() { "{" } else { ", " });
+        render_string(key, &mut arguments);
+        arguments.push_str(": ");
+        let schema = properties.and_then(|properties| properties.get(key));
+        if is_json(value, schema) {
+            arguments.push_str(value);
+        } else {
+            render_string(value, &mut arguments);
+        }
+    }
+    arguments.push('}');
+    // The client sends the call back, and repeated names would be refused then.
+    OrderedJson::parse(&arguments).ok()?;
+    Some(arguments)
+}
+
+/// The model writes strings without quotes, so only the schema tells the
+/// number 7 from the text "7".
+fn is_json(value: &str, schema: Option<&OrderedJson>) -> bool {
+    let kind = match OrderedJson::parse(value) {
+        Ok(OrderedJson::Null) => "null",
+        Ok(OrderedJson::Bool(_)) => "boolean",
+        Ok(OrderedJson::Number(_)) => "number",
+        Ok(OrderedJson::Array(_)) => "array",
+        Ok(OrderedJson::Object(_)) => "object",
+        Ok(OrderedJson::String(_)) | Err(_) => return false,
+    };
+    schema.is_none_or(|schema| allows(schema, kind))
+}
+
+fn allows(schema: &OrderedJson, kind: &str) -> bool {
+    let is_kind = |name: &OrderedJson| match name {
+        OrderedJson::String(name) => name == kind || (name == "integer" && kind == "number"),
+        _ => false,
+    };
+    let options = schema.get("anyOf").or_else(|| schema.get("oneOf"));
+    match (schema.get("type"), options) {
+        (Some(OrderedJson::Array(names)), _) => names.iter().any(is_kind),
+        (Some(name), _) => is_kind(name),
+        (None, Some(OrderedJson::Array(options))) => {
+            options.iter().any(|option| allows(option, kind))
+        }
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+fn arguments(body: &str) -> Option<String> {
+    let schema = r#"{"type":"object","properties":{
+        "path":{"type":"string"},
+        "text":{"type":"string"},
+        "count":{"type":"integer"},
+        "ratio":{"type":"number"},
+        "all":{"type":"boolean"},
+        "tags":{"type":"array"},
+        "owner":{"type":["string","null"]},
+        "group":{"type":["string","null"]},
+        "note":{"anyOf":[{"type":"string"},{"type":"null"}]},
+        "limit":{"anyOf":[{"type":"integer"},{"type":"null"}]}
+    }}"#;
+    let Ok(OrderedJson::Object(parameters)) = OrderedJson::parse(schema) else {
+        panic!("the schema is an object");
+    };
+    let functions = [
+        Function::new("now", "", Vec::new()),
+        Function::new("edit", "", parameters),
+    ];
+    read_arguments(&functions, "edit", body)
+}
+
+/// A client sends the call back, and its text must match the reply in the cache.
+#[test]
+fn arguments_have_the_declared_types_and_render_as_the_same_text() {
+    let body = r#"<atem:function_calls>
+<atem:invoke name="edit">
+<atem:parameter name="path">007</atem:parameter>
+<atem:parameter name="text"> "a" <b>
+
+c </atem:parameter>
+<atem:parameter name="count">7</atem:parameter>
+<atem:parameter name="ratio">0.5</atem:parameter>
+<atem:parameter name="all">true</atem:parameter>
+<atem:parameter name="tags">["a", {"b": 1}]</atem:parameter>
+<atem:parameter name="owner">null</atem:parameter>
+<atem:parameter name="group">12</atem:parameter>
+<atem:parameter name="note">12</atem:parameter>
+<atem:parameter name="limit">12</atem:parameter>
+<atem:parameter name="undeclared">12</atem:parameter>
+</atem:invoke>
+</atem:function_calls>"#;
+    let arguments = arguments(body).unwrap();
+    assert_eq!(
+        arguments,
+        r#"{"path": "007", "text": " \"a\" <b>\n\nc ", "count": 7, "ratio": 0.5, "all": true, "tags": ["a", {"b": 1}], "owner": null, "group": "12", "note": "12", "limit": 12, "undeclared": 12}"#
+    );
+    assert_eq!(
+        render_call(&ToolCall::new("edit", &arguments).unwrap()),
+        body
+    );
+}
+
+#[test]
+fn values_that_do_not_fit_the_declared_type_stay_text() {
+    let call = |key: &str, value: &str| {
+        arguments(&format!(
+            "<atem:function_calls>\n<atem:invoke name=\"edit\">\n<atem:parameter name=\"{key}\">{value}</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+        ))
+        .unwrap()
+    };
+    assert_eq!(call("count", "many"), r#"{"count": "many"}"#);
+    assert_eq!(call("all", "1"), r#"{"all": "1"}"#);
+    assert_eq!(call("undeclared", "\"a\""), r#"{"undeclared": "\"a\""}"#);
+    assert_eq!(
+        call("text", "a</atem:parameter> b"),
+        r#"{"text": "a</atem:parameter> b"}"#
+    );
+}
+
+#[test]
+fn only_a_complete_call_has_arguments() {
+    let call = "<atem:function_calls>\n<atem:invoke name=\"edit\">\n</atem:invoke>\n</atem:function_calls>";
+    assert_eq!(arguments(call).unwrap(), "{}");
+    assert_eq!(arguments("The file is empty."), None);
+    assert_eq!(
+        arguments(
+            "<atem:function_calls>\n<atem:invoke name=\"edit\">\n<atem:parameter name=\"path\">a"
+        ),
+        None
+    );
+}
+
+#[test]
+fn a_call_that_repeats_a_parameter_has_no_arguments() {
+    let call = r#"<atem:function_calls>
+<atem:invoke name="edit">
+<atem:parameter name="path">a</atem:parameter>
+<atem:parameter name="path">b</atem:parameter>
+</atem:invoke>
+</atem:function_calls>"#;
+    assert_eq!(arguments(call), None);
+}

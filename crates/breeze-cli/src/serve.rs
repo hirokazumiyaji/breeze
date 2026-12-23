@@ -923,7 +923,9 @@ where
             |text| {
                 emit(match text {
                     ReplyText::Reasoning(delta) => OutputEvent::Reasoning(delta),
-                    ReplyText::Content(delta) => OutputEvent::Content(delta),
+                    ReplyText::Content(delta) | ReplyText::Call { body: delta, .. } => {
+                        OutputEvent::Content(delta)
+                    }
                 })
             },
         );

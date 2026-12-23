@@ -280,6 +280,12 @@ pub fn render_chat(
 pub(crate) enum ReplyText {
     Reasoning(String),
     Content(String),
+    Call { name: String, body: String },
+}
+
+enum Channel {
+    Text(fn(String) -> ReplyText),
+    Call(String),
 }
 
 /// Reads a reply message by message. A header names the recipient of each one,
@@ -287,7 +293,7 @@ pub(crate) enum ReplyText {
 pub(crate) struct ReplyDecoder<'a> {
     tokenizer: &'a MuseTokenizer,
     pending: Vec<u32>,
-    channel: Option<fn(String) -> ReplyText>,
+    channel: Option<Channel>,
     begun: [bool; 2],
 }
 
@@ -306,19 +312,23 @@ impl<'a> ReplyDecoder<'a> {
             MUSE_START_ID => self.finish(true),
             MUSE_MESSAGE_ID => {
                 let header = self.tokenizer.decode_ids(&take(&mut self.pending))?;
-                let private = header.ends_with(" to=self");
-                let channel: fn(String) -> ReplyText = if private {
-                    ReplyText::Reasoning
-                } else {
-                    ReplyText::Content
+                let recipient = header.rsplit_once(" to=").map_or("user", |(_, name)| name);
+                let channel: fn(String) -> ReplyText = match recipient {
+                    "self" => ReplyText::Reasoning,
+                    "user" | "commentary" => ReplyText::Content,
+                    name => {
+                        self.channel = Some(Channel::Call(String::from(name)));
+                        return Ok(None);
+                    }
                 };
-                self.channel = Some(channel);
-                let again = replace(&mut self.begun[usize::from(private)], true);
+                self.channel = Some(Channel::Text(channel));
+                let private = usize::from(recipient == "self");
+                let again = replace(&mut self.begun[private], true);
                 Ok(again.then(|| channel(String::from("\n\n"))))
             }
             _ => {
                 self.pending.push(id);
-                let Some(channel) = self.channel else {
+                let Some(Channel::Text(channel)) = self.channel else {
                     return Ok(None);
                 };
                 let text = self.tokenizer.decode_ids(&self.pending)?;
@@ -331,7 +341,8 @@ impl<'a> ReplyDecoder<'a> {
         }
     }
 
-    /// End the message. Only one that was cut short may stop inside a character.
+    /// End the message. Only one that was cut short may stop inside a character,
+    /// and a call that was cut short lacks arguments.
     pub(crate) fn finish(
         &mut self,
         complete: bool,
@@ -340,6 +351,12 @@ impl<'a> ReplyDecoder<'a> {
             return Ok(None);
         };
         let mut text = self.tokenizer.decode_ids(&take(&mut self.pending))?;
+        let channel = match channel {
+            Channel::Text(channel) => channel,
+            Channel::Call(name) => {
+                return Ok(complete.then_some(ReplyText::Call { name, body: text }));
+            }
+        };
         if text.ends_with(char::REPLACEMENT_CHARACTER) {
             if complete {
                 return Err(MuseTokenizerError::Decode(String::from(
@@ -390,7 +407,7 @@ pub(crate) fn reply_tokenizer() -> MuseTokenizer {
         "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
         "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
         "model":{"type":"BPE","vocab":{
-            "a":0,"ã":1,"ģ":2,"Ĥ":3,"aã":4,"assistant":5,"Ġto=self":6,"Ġto=commentary":7,"Ġto=user":8,"5":9,
+            "a":0,"ã":1,"ģ":2,"Ĥ":3,"aã":4,"assistant":5,"Ġto=self":6,"Ġto=commentary":7,"Ġto=user":8,"5":9,"Ġto=now":10,
             "<|eom|>":200007,"<|eot|>":200008,"<|start|>":200022,"<|message|>":200023
         },"merges":[]}
     }"#,
@@ -436,6 +453,30 @@ fn replies_are_split_at_the_message_headers() {
     assert_eq!(
         read_reply(&REPLY, true).unwrap(),
         [reasoning("a"), reasoning("a"), content("あ"), content("a")]
+    );
+}
+
+#[cfg(test)]
+fn call(body: &str) -> ReplyText {
+    ReplyText::Call {
+        name: String::from("now"),
+        body: String::from(body),
+    }
+}
+
+#[test]
+fn calls_are_read_whole_and_one_per_message() {
+    let reply = [
+        7, 200_023, 0, 200_007, 200_022, 5, 10, 200_023, 0, 0, 200_007, 200_022, 5, 10, 200_023, 1,
+        2, 3,
+    ];
+    assert_eq!(
+        read_reply(&reply, true).unwrap(),
+        [content("a"), call("aa"), call("あ")]
+    );
+    assert_eq!(
+        read_reply(&reply, false).unwrap(),
+        [content("a"), call("aa")]
     );
 }
 
