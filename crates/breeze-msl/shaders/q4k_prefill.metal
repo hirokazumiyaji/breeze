@@ -8,7 +8,7 @@ struct Params {
     uint chunk_rows;
 };
 
-// q4k.wgsl describes the weight layout and pack.wgsl the activation layout.
+// q4k_decode.wgsl describes the weight layout and pack.wgsl the activation layout.
 // Every dispatch covers whole tiles.
 constant uint ROWS = 64;
 constant uint TOKENS = 64;

@@ -33,7 +33,6 @@ const Q4K_CHUNK_ROWS: usize = 19_968;
 // of 64 rows keep the binding offsets aligned.
 const AFFINE_CHUNK_ROWS: usize = 65_472;
 const LANES_SOURCE: &str = include_str!("../shaders/lanes.wgsl");
-const Q4K_SOURCE: &str = include_str!("../shaders/q4k.wgsl");
 const Q4K_DECODE_SOURCE: &str = include_str!("../shaders/q4k_decode.wgsl");
 const PACK_SOURCE: &str = include_str!("../shaders/pack.wgsl");
 const AFFINE_SOURCE: &str = include_str!("../shaders/affine4.wgsl");
@@ -246,7 +245,7 @@ impl Projection {
         pipelines: &Pipelines,
         matrices: &[&MuseMatrix],
         columns: usize,
-        [input, packed, output, position]: [&wgpu::Buffer; 4],
+        [input, packed, output]: [&wgpu::Buffer; 3],
     ) -> Result<Self, BackendError> {
         let q4k = pipelines.native;
         let affine;
@@ -341,7 +340,6 @@ impl Projection {
                     binding(1, input),
                     binding(2, output),
                     binding(3, &params),
-                    binding(4, position),
                 ],
             )
         };
@@ -505,21 +503,19 @@ fn create_pipelines(
             storage_entry(1, true),
             storage_entry(2, false),
             uniform_entry(3),
-            uniform_entry(4),
         ],
     );
-    let projection = |source: &str, entry: &str, tile| {
-        let source = format!("{source}\nconst TILE: u32 = {tile}u;");
-        compute_pipeline(device, &source, entry, &projection_layout)
+    let affine = |tile: u32| {
+        let source = format!("{AFFINE_SOURCE}\nconst TILE: u32 = {tile}u;");
+        compute_pipeline(device, &source, "project", &projection_layout)
     };
-    let decode = projection(AFFINE_SOURCE, "project", 1)?;
-    let prefill = projection(AFFINE_SOURCE, "project", AFFINE_TILE)?;
-    let q4k = format!("alias TileScalar = f32;\n{Q4K_SOURCE}");
+    let decode = affine(1)?;
+    let prefill = affine(AFFINE_TILE)?;
     let q4k_decode = |rows: u32, warps: u32| {
         let source = format!(
-            "{q4k}\n{Q4K_DECODE_SOURCE}\nconst DECODE_ROWS: u32 = {rows}u;\nconst DECODE_WARPS: u32 = {warps}u;"
+            "{Q4K_DECODE_SOURCE}\nconst DECODE_ROWS: u32 = {rows}u;\nconst DECODE_WARPS: u32 = {warps}u;"
         );
-        projection(&source, "decode", 32)
+        compute_pipeline(device, &source, "decode", &projection_layout)
     };
     let q4k_decode = Q4kDecode {
         tall: q4k_decode(64, 2)?,
@@ -932,7 +928,7 @@ impl GpuRunner {
                     &pipelines,
                     matrices,
                     columns,
-                    [input, &shared.packed, output, &shared.position],
+                    [input, &shared.packed, output],
                 )
             };
         let gpu_layers =
