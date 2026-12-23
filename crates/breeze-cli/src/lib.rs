@@ -25,6 +25,7 @@ pub mod muse_metal;
 #[cfg(target_os = "macos")]
 pub mod muse_metal_forward;
 pub mod muse_tokenizer;
+pub mod muse_tools;
 pub mod options;
 pub mod run;
 #[cfg(feature = "serve")]

@@ -907,7 +907,7 @@ where
         let effort = requested.as_ref().unwrap_or(&self.reasoning_effort);
         let encoded = self
             .tokenizer
-            .encode_chat(&messages, true, None, effort)
+            .encode_chat(&messages, &[], true, None, effort)
             .map_err(|error| ApiError::new(400, "invalid_request_error", error.to_string()))?;
         let prompt: Vec<u32> = encoded.iter().map(|token| token.value()).collect();
         let stops: Vec<u32> = muse_stop_token_ids()

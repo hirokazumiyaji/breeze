@@ -1,4 +1,4 @@
-//! Muse Glimmer 1.5 BPE tokenizer and text-only chat rendering.
+//! Muse Glimmer 1.5 BPE tokenizer and chat rendering without images and video.
 //!
 //! The pinned Muse Glimmer tokenizer is a 200k-token byte-level BPE vocabulary
 //! with 2048 added tokens and Unicode regex pre-tokenization. Ordinary
@@ -10,6 +10,7 @@ use std::path::Path;
 
 use tokenizers::{DecodeOptions, EncodeOptions};
 
+use crate::muse_tools::{Function, escape_header, render_call, render_functions, render_result};
 use crate::tokenizer::{Message, Role, TokenId, TokenizerError};
 
 pub const MUSE_VOCAB_SIZE: u32 = 202_048;
@@ -84,16 +85,18 @@ impl MuseTokenizer {
             .map_err(|error| MuseTokenizerError::Decode(error.to_string()))
     }
 
-    /// Encode a text-only chat using the Muse Glimmer chat markers.
+    /// Encode a chat using the Muse Glimmer chat markers.
     pub fn encode_chat(
         &self,
         messages: &[Message],
+        tools: &[Function],
         add_generation_prompt: bool,
         current_date: Option<&str>,
         reasoning_effort: &ReasoningEffort,
     ) -> Result<Vec<TokenId>, MuseTokenizerError> {
         let rendered = render_chat(
             messages,
+            tools,
             add_generation_prompt,
             current_date,
             reasoning_effort,
@@ -102,7 +105,7 @@ impl MuseTokenizer {
     }
 }
 
-fn escape_content(text: &str) -> String {
+pub(crate) fn escape_content(text: &str) -> String {
     text.replace("<|", "< |")
         .replace("<image>", "< image>")
         .replace("<video>", "< video>")
@@ -140,12 +143,16 @@ fn message_text(message: &Message) -> Result<String, MuseTokenizerError> {
     Ok(parts.join(""))
 }
 
-/// Render the text-only subset of Muse Glimmer 1.5's chat template.
-///
-/// Tools, images and video are rejected by the caller's unsupported-content
-/// checks; this renderer covers system/developer/user/assistant text messages.
+fn push_message(output: &mut String, header: &str, body: &str, end: &str) {
+    for text in ["<|start|>", header, "<|message|>", body, end] {
+        output.push_str(text);
+    }
+}
+
+/// Render Muse Glimmer 1.5's chat template without images and video.
 pub fn render_chat(
     messages: &[Message],
+    tools: &[Function],
     add_generation_prompt: bool,
     current_date: Option<&str>,
     reasoning_effort: &ReasoningEffort,
@@ -186,65 +193,80 @@ pub fn render_chat(
     if let Some(text) = instructions {
         system_parts.push(text);
     }
+    if !tools.is_empty() {
+        system_parts.push(render_functions(tools));
+    }
     if !strength_present {
         system_parts.push(format!("Reasoning strength: {strength}."));
     }
-    system_parts.push(String::from(
+    let (tool_line, tool_recipient) = match tools.first() {
+        Some(tool) => (
+            "- \"tool\" or \"[tool name]\": the name of the tool to call.\n",
+            format!(", \"[func_name] (e.g., {})\"", escape_header(tool.name())),
+        ),
+        None => ("", String::new()),
+    };
+    system_parts.push(format!(
         "Use the appropriate recipient for each message:\n\n\
 - \"self\": private reasoning and tool planning.\n\
 - \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n\
+{tool_line}\
 - \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n\
-# Valid recipients: \"self\", \"commentary\", \"user\".",
+# Valid recipients: \"self\", \"commentary\"{tool_recipient}, \"user\"."
     ));
-    output.push_str("<|start|>system<|message|>");
-    output.push_str(&system_parts.join("\n\n"));
-    output.push_str("<|eot|>");
-    for message in rest {
-        let body = message_text(message)?;
-        if matches!(message.role_ref(), Role::Tool) {
-            return Err(MuseTokenizerError::Unsupported(String::from(
-                "tool messages are not yet supported in Muse chat",
-            )));
-        }
-        if message.tool_call_count() > 0 {
-            return Err(MuseTokenizerError::Unsupported(String::from(
-                "assistant tool calls are not yet supported in Muse chat",
-            )));
-        }
+    push_message(&mut output, "system", &system_parts.join("\n\n"), "<|eot|>");
+    for (index, message) in rest.iter().enumerate() {
+        let body = escape_content(&message_text(message)?);
         match message.role_ref() {
-            Role::System | Role::Developer => {
-                let role = if matches!(message.role_ref(), Role::System) {
-                    "system"
-                } else {
-                    "developer"
-                };
-                output.push_str("<|start|>");
-                output.push_str(role);
-                output.push_str("<|message|>");
-                output.push_str(&escape_content(&body));
-                output.push_str("<|eot|>");
-            }
-            Role::User => {
-                output.push_str("<|start|>user<|message|>");
-                output.push_str(&escape_content(&body));
-                output.push_str("<|eot|>");
-            }
+            Role::System => push_message(&mut output, "system", &body, "<|eot|>"),
+            Role::Developer => push_message(&mut output, "developer", &body, "<|eot|>"),
+            Role::User => push_message(&mut output, "user", &body, "<|eot|>"),
             Role::Assistant => {
-                if let Some(reasoning) = message.reasoning_text()
-                    && !reasoning.is_empty()
+                let reasoning = message.reasoning_text();
+                if let Some(text) = reasoning
+                    && !text.is_empty()
                 {
-                    output.push_str("<|start|>assistant to=self<|message|>");
-                    output.push_str(&escape_content(reasoning));
-                    output.push_str("<|eom|>");
+                    push_message(
+                        &mut output,
+                        "assistant to=self",
+                        &escape_content(text),
+                        "<|eom|>",
+                    );
                 }
-                if !body.is_empty() || message.reasoning_text().is_none() {
-                    output.push_str("<|start|>assistant to=user");
-                    output.push_str("<|message|>");
-                    output.push_str(&escape_content(&body));
-                    output.push_str("<|eot|>");
+                let calls = message.tool_calls();
+                if calls.is_empty() {
+                    if !body.is_empty() || reasoning.is_none() {
+                        push_message(&mut output, "assistant to=user", &body, "<|eot|>");
+                    }
+                } else if !body.is_empty() {
+                    push_message(&mut output, "assistant to=commentary", &body, "<|eom|>");
+                }
+                for (index, call) in calls.iter().enumerate() {
+                    let header = format!("assistant to={}", escape_header(call.name()));
+                    let last = index + 1 == calls.len();
+                    let end = if last { "<|eot|>" } else { "<|eom|>" };
+                    push_message(&mut output, &header, &render_call(call), end);
                 }
             }
-            Role::Tool => unreachable!(),
+            Role::Tool => {
+                let call = rest[..index]
+                    .iter()
+                    .rev()
+                    .flat_map(Message::tool_calls)
+                    .find(|call| call.id() == message.tool_call_id())
+                    .ok_or_else(|| {
+                        MuseTokenizerError::Unsupported(String::from(
+                            "tool result without a matching tool call",
+                        ))
+                    })?;
+                let header = format!("tool {}", escape_header(call.name()));
+                push_message(
+                    &mut output,
+                    &header,
+                    &render_result(call.name(), &body),
+                    "<|eot|>",
+                );
+            }
         }
     }
     if add_generation_prompt {
