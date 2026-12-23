@@ -285,6 +285,13 @@ impl MuseMatrix {
         Self::Dense(values)
     }
 
+    pub fn q4k_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Gguf(matrix) => matrix.q4k_bytes(),
+            Self::Dense(_) | Self::Quant(_) => None,
+        }
+    }
+
     pub fn rows_columns(&self, rows: usize, columns: usize) -> Result<(), ModelError> {
         match self {
             Self::Dense(values) => {
@@ -409,6 +416,21 @@ pub struct MuseLayerWeights {
     pub mlp_gate: MuseMatrix,
     pub mlp_up: MuseMatrix,
     pub mlp_down: MuseMatrix,
+}
+
+impl MuseLayerWeights {
+    pub fn matrices(&self) -> [&MuseMatrix; 8] {
+        [
+            &self.q_proj,
+            &self.k_proj,
+            &self.v_proj,
+            &self.o_proj,
+            &self.attention_gate,
+            &self.mlp_gate,
+            &self.mlp_up,
+            &self.mlp_down,
+        ]
+    }
 }
 
 /// Complete text-model weights.

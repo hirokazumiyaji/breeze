@@ -50,61 +50,49 @@
   Q4_K projections into mapped weight buffers as lane-ordered 64-row tiles.
   Headers are grouped by eight rows with even rows before odd rows; each code
   plane is ordered so a decode warp reads one contiguous 512-byte region for
-  each row of its row pair. The prefill shader reads the same tiles. It fuses
-  Q/K/V/gate and MLP gate/up across binding-sized chunks. Projections with
-  other formats use affine4. Embeddings retain the source representation.
+  each row of its row pair. The prefill shader reads the same tiles.
+  Q/K/V/gate and MLP gate/up are fused, and each projection has one weights
+  buffer. A model with matrices in other formats uses affine4 throughout.
+  Embeddings retain the source representation.
 - GGUF reads and Metal uploads each use up to eight workers, and tokenizer
   parsing runs concurrently with weight loading. Layers retain
-  their original order. Each GPU submission processes up to 128 tokens.
-  Below four tokens, a Q4_K workgroup computes 32 or 64 rows with two or
+  their original order. Each GPU submission processes up to 512 tokens.
+  Whole tiles of 64 prompt tokens and the rest of a prompt run in separate
+  batches. Below four tokens, a Q4_K workgroup computes 32 or 64 rows with two or
   three warps, chosen from the projection's shape.
   Every lane scores four rows against one read of its inputs, and the
   warps split the columns. Codes are multiplied and summed before the group
   scale and bias apply. Subgroup shuffles and shared memory combine the
   partial sums in f32.
-  Larger batches share decoded weights across 64 output rows. A full
-  64-token tile uses 128 threads, each accumulating the same 4 × 8 output
-  block in two 4 × 4 f32 matrices; each weight row is unpacked once for 64
-  tokens instead of once per 32 tokens. The two halves of the workgroup
-  unpack the low and high nibble tiles in parallel. Smaller tiles use 8, 16
-  or 32 tokens per workgroup. After the full 64-token tiles, a remainder of
-  1–8 tokens uses an 8-token tile, 9–16 uses a 16-token tile, 17–31 uses one
-  more full tile and 32–63 uses one or two full tiles plus an optional short
-  tail.
-  The high nibbles stay in their original bit positions, with their scale
-  divided by 16.
-- [FP16 prefill tiles](#half-precision-prefill-tiles) halve temporary tile
-  storage for Q4_K batches above 32 tokens. `BREEZE_MUSE_F16_PREFILL=0`
-  restores FP32 tiles.
+  Batches of 4 to 63 tokens share decoded weights in one FP32 tile of 64 output
+  rows by 8, 16, 32 or 64 tokens. The high nibbles stay in their original bit
+  positions, with their scale divided by 16.
+- Whole prompt tiles run on a [Metal
+  kernel](#larger-prompt-tiles-and-matrix-attention) that works in FP16 and
+  reads activations packed as FP16. `BREEZE_MUSE_F16_PREFILL=0` replaces it with
+  an FP32 tile in WGSL.
 - Each layer writes the batch's keys and values before applying causal
-  attention. By default, sliding layers keep the window plus up to 127 positions so
+  attention. By default, sliding layers keep the window plus up to 512 positions so
   the last write cannot overwrite a key still needed by the first query.
-  Full layers retain the configured context. For this checkpoint, a 32,768-token
-  context allocates 0.97 GiB for keys and values. With `--prefix-cache`,
-  sliding layers retain the full context so that the worker can reuse
-  matching 128-token blocks by default or 64-token blocks with FP32 prefill.
-  Attention still respects the configured window.
-  The KV buffers use 3.25 GiB at 32,768 positions or 0.81 GiB at 8,192.
-- Each workgroup serves up to four query heads from one KV head. A vector
-  holds an independent score, maximum, denominator or accumulator for each
-  query head. The workgroup can reuse each key and value across these heads.
-  Each of the 64 threads tracks two scores 64 positions apart and applies
-  the same attention weights to two adjacent value channels. Reducing the
-  two score totals separately preserves the original summation order.
-  Each subgroup evaluates eight independent keys per iteration when they
-  fit, then scores the remaining keys individually. Online softmax reads up
-  to 128 positions per tile. For single-token generation past 128 positions,
-  up to 63 workgroups per group of query heads process separate ranges.
-  They store partial sums and maxima in unused batch rows. A second
-  dispatch rescales the sums to the common maximum before normalizing
-  and applying the output gate.
-- Batches of 64 or more prompt tokens use a separate attention shader that
-  computes scores and value sums as 4 × 4 matrix products. Each workgroup
-  covers eight tokens and four query heads and stages 64 keys at a time.
+  Full layers retain the configured context. The cache holds FP16 values. For
+  this checkpoint, a 32,768-token context allocates 0.50 GiB for keys and values.
+  With `--prefix-cache`, sliding layers retain the full context so that the worker
+  can reuse matching 64-token blocks. Attention still respects the configured
+  window. The KV buffers then use 1.63 GiB at 32,768 positions or 0.41 GiB at
+  8,192. `BREEZE_MUSE_F16_PREFILL=0` keeps the cache in FP32, which doubles these
+  sizes.
+- One [Metal attention kernel](#larger-prompt-tiles-and-matrix-attention) serves
+  every batch size. A SIMD group scores eight queries that share their keys:
+  eight tokens of one head, or eight heads of a single token. [Scores are
+  bounded](#bounded-softmax-and-shared-norm-reductions), so the softmax needs no
+  running maximum and the keys can be split into partial sums. A second dispatch
+  adds the sums, normalizes and applies the output gate. Heads that do not have
+  128 channels, or KV heads that do not serve a multiple of eight query heads, use
+  a plain WGSL kernel.
 - On intermediate prompt batches, the last layer stops after storing its
   keys and values. Only the final batch needs its attention, output projection
   and MLP. Only the final position needs the vocabulary projection and CPU
-  readback. Cancellation checks still occur every 128 input tokens.
+  readback. Cancellation checks occur between batches.
 - The CPU maps the logits buffer directly. Greedy inference scans the full
   valid vocabulary and applies the monotonic softcap to new maxima. Comparing
   the transformed scores preserves the first ID on rounded ties. The full
@@ -133,13 +121,15 @@
 - `muse_run` checks the GGUF norm offsets and Q/K ordering against the dense
   fixture. `muse_metal` compares native Q4_K GPU logits with a synthetic CPU
   reference on a two-layer model with sliding and full attention. The test
-  covers the 8/9, 16/17 and 32/33 cutoffs, a full 128-token batch, KV ring wraparound
-  and single-token decoding. Eleven splits of the same 128-token input
-  check exact logit agreement with a single submission across tile sizes.
+  covers batches of 1 to 128 tokens on both sides of each tile size. Drafts of 32
+  tokens must be accepted up to their first error. Logits must agree within
+  4e-4, or 1e-5 with `BREEZE_MUSE_F16_PREFILL=0`. A 600-token prompt that wraps
+  around the KV ring must match the same prompt in batches of 32, and eleven splits
+  of a 128-token input must match a single submission.
   The dense fixture also checks batched against
   serial Metal execution across batch and attention tile boundaries. A
   4,096-token test compares the last token of a full batch against a separate
-  decode using 32 attention splits. The cache tests cover an exact
+  decode step. The cache tests cover an exact
   match, edits on either side of a batch boundary, a shortened input,
   cancellation, external model access and context overflow. Streaming
   tests cover multi-token UTF-8 and cache accounting in diagnostics.
@@ -183,7 +173,7 @@ execution without speculative decoding or concurrent requests. The estimate
 omits activation and KV traffic, normalization, unpacking, scheduling and
 sampling. The effective weight bandwidth below is inferred from throughput.
 
-**Prefill.** Each GPU batch contains up to 128 input tokens. For a batch of
+**Prefill.** Each GPU batch contains up to 512 input tokens. For a batch of
 `b` tokens, count `2 × body × b` projection FLOPs and
 `4 × Q × sum(13t + 39 × min(t, 2048))` attention FLOPs, where `t` is each
 one-based position in the entire prompt. The latter covers query-key and weighted
@@ -193,10 +183,11 @@ batch, subtract the last layer's attention products and the cost of
 computes all its rows. For each batch, take the larger of the ideal
 one-read weight time and the FP32 time. Add the vocabulary projection
 once per prompt. This assumes perfect reuse across the batch and omits
-work on padded positions. At 256 tokens the current estimate is 12.81
-TFLOP and 281.36 tok/s. The earlier measurements below used all layers
-for every position and a readout per 128 tokens including the tail
-(12.92 TFLOP and 278.41 tok/s at 256 tokens).
+work on padded positions. At 2,048 tokens the current estimate is 103.53
+TFLOP and 278.85 tok/s. Measurements below from before the 512-token batches
+used 128 (12.81 TFLOP and 281.36 tok/s at 256 tokens). The earliest ones also
+used all layers for every position and a readout per 128 tokens including the
+tail (12.92 TFLOP and 278.41 tok/s at 256 tokens).
 
 **Low Power Mode.** With AC power connected, three calibration runs each
 measured two sets of reductions over a 61.34 MB buffer and two sets of
@@ -1339,7 +1330,8 @@ prompts still matched the output from before this series.
 **Rejected.** Attention on `simdgroup_matrix` was up to three times slower when
 it reread queries for every key block. The best variant took 5% less attention
 time at 512 tokens, about 0.5% of prefill, which does not justify a second Metal
-kernel.
+kernel. A [later kernel](#larger-prompt-tiles-and-matrix-attention) keeps the
+queries in registers and takes about half the time.
 
 ### Bounded softmax and shared norm reductions
 
@@ -1387,6 +1379,68 @@ tokens, so attention is limited by latency rather than bandwidth. Decode tiles
 of 128 rows gained 3–7% on synthetic matrices but nothing in the model.
 Recording the commands of the next step in advance was no faster than submitting
 the first layer early.
+
+### Larger prompt tiles and matrix attention
+
+The target was 90% of the GPU's nominal 14.1 TFLOP/s for prompts. With the
+[work estimate above](#hardware-and-workload-ceilings), that is 251 tok/s for a
+2,048-token prompt.
+
+Four rounds with 2,048 input and 128 output tokens, set up as before, gave these
+medians ([individual runs](muse_warp_decode.csv), rounds 17–20):
+
+| Build | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: |
+| Bounded softmax | 217.04 | 22.70 |
+| One weights buffer per projection | 216.93 | 22.70 |
+| Tiles of 64 × 64 | 250.72 | 22.71 |
+| Matrix attention, FP16 cache | 257.57 | 22.95 |
+| Whole tiles | 257.71 | 22.96 |
+| llama.cpp build 13496 | 218.34 | 22.14 |
+
+Prefill now does 13.0 TFLOP/s, 92% of the nominal peak.
+
+**Projections.** Three changes raised the speed of the 64 × 32 tile:
+
+- Four SIMD groups share a tile of 64 rows by 64 tokens, so each unpacked row
+  serves twice as many tokens.
+- [Apple GPUs run FP32, FP16, integer and matrix work in
+  parallel](https://developer.apple.com/videos/play/tech-talks/111375/), but the
+  tile left the FP16 units idle. Matrix products now cover 48 of the 64 tokens and
+  FP16 multiply-adds the other 16.
+- A separate pass packs the activations as FP16 once per projection, in the order
+  the tile reads them. Every tile used to convert them itself.
+
+On synthetic matrices the kernel reaches 13.2 TFLOP/s, the same as a loop of its
+arithmetic alone.
+
+**Attention.** One Metal kernel replaces three WGSL shaders. Eight queries that
+share their keys stay in registers as 8 × 8 matrices, and so do their sums. The
+keys split into any number of partial sums. A single token uses 40 of them to
+fill the GPU. Whole prompt tiles use one, so their results do not depend on the
+batch size. The cache stores its channels in the order in which the lanes read
+them, and rounds them to FP16.
+
+**Whole tiles.** The FP16 tile only runs on whole tiles of 64 tokens. The rest of
+a prompt gets its own batch on the FP32 kernels. A cached prefix can therefore
+end on any multiple of 64 tokens and still give bit-identical logits.
+
+**Precision.** Unpacked codes are centered on zero before they are rounded to
+FP16. Read as `q / 255`, every odd code from 9 up was rounded up. On 27 text and
+source files, 864 of 864 most likely tokens agreed with a run in FP32. The mean
+KL divergence was 1.1e-6 and the maximum 8.9e-5. Mean negative log-likelihood
+differed by 2.3e-5 ± 6.8e-5.
+
+**Sustained load.** These rates need a cool GPU, so the rounds paused for a minute
+between programs. After several minutes of back-to-back runs, prefill fell to
+about 190 tok/s for every build.
+
+**Rejected.** FP32 activations cost 15%. Batches of 1,024 tokens gained 1% but
+doubled the activation buffers and the delay before a cancellation takes effect.
+Reading the next codes one step ahead did not help these tiles, and neither did
+limiting how many workgroups run at once. For decode, spare workgroups read the
+next weights into the system cache while the norms and attention ran. That saved
+at most 0.2 of 43.9 ms.
 
 ## Historical measurements and limits
 
