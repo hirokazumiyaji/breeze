@@ -1,0 +1,166 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use breeze_cli::muse_backend::load_muse_parts;
+use breeze_cli::muse_gguf::load_draft;
+
+const F32: u32 = 0;
+const Q4_K: u32 = 12;
+const BF16: u32 = 30;
+
+/// Writes tensors given as name, type, columns and rows. Matrices are random.
+fn write_gguf(path: &Path, numbers: &[(&str, u32)], tensors: &[(String, u32, usize, usize)]) {
+    let text = |file: &mut Vec<u8>, value: &str| {
+        file.extend((value.len() as u64).to_le_bytes());
+        file.extend(value.as_bytes());
+    };
+    let words = |file: &mut Vec<u8>, values: &[u32]| {
+        file.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+    };
+    let mut file = Vec::from(b"GGUF");
+    words(&mut file, &[3, tensors.len() as u32, 0]);
+    words(&mut file, &[numbers.len() as u32 + 1, 0]);
+    text(&mut file, "dflash.target_layers");
+    words(&mut file, &[9, 5, 2, 0, 0, 1]);
+    for (key, value) in numbers {
+        text(&mut file, key);
+        words(&mut file, &[4, *value]);
+    }
+    let mut data = Vec::new();
+    let mut seed = 17_u32;
+    let mut random = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    for (name, kind, columns, rows) in tensors {
+        text(&mut file, name);
+        words(&mut file, &[2, *columns as u32, 0, *rows as u32, 0]);
+        words(&mut file, &[*kind, data.len() as u32, 0]);
+        let count = columns * rows;
+        match *kind {
+            F32 => data.extend((0..count).flat_map(|_| 1.0_f32.to_le_bytes())),
+            BF16 => data.extend((0..count).flat_map(|_| {
+                let value = (f32::from(random()) - 128.0) / 65536.0;
+                ((value.to_bits() >> 16) as u16).to_le_bytes()
+            })),
+            _ => {
+                for _ in 0..count / 256 {
+                    data.extend([157, 8, 11, 20]);
+                    data.extend((4..144).map(|_| random()));
+                }
+            }
+        }
+    }
+    file.resize(file.len().next_multiple_of(32), 0);
+    file.extend(data);
+    fs::write(path, file).unwrap();
+}
+
+fn layer(index: usize, tensors: &[(&str, u32, usize, usize)]) -> Vec<(String, u32, usize, usize)> {
+    let named = |&(name, kind, columns, rows): &(&str, u32, usize, usize)| {
+        (format!("blk.{index}.{name}"), kind, columns, rows)
+    };
+    tensors.iter().map(named).collect()
+}
+
+fn write_target(directory: &Path) {
+    let mut tensors = vec![
+        ("token_embd.weight".into(), Q4_K, 256, 14),
+        ("output.weight".into(), Q4_K, 256, 14),
+        ("output_norm.weight".into(), F32, 256, 1),
+    ];
+    for index in 0..2 {
+        tensors.extend(layer(
+            index,
+            &[
+                ("attn_norm.weight", F32, 256, 1),
+                ("post_attention_norm.weight", F32, 256, 1),
+                ("ffn_norm.weight", F32, 256, 1),
+                ("post_ffw_norm.weight", F32, 256, 1),
+                ("attn_q.weight", Q4_K, 256, 2048),
+                ("attn_k.weight", Q4_K, 256, 256),
+                ("attn_v.weight", Q4_K, 256, 256),
+                ("attn_gate.weight", Q4_K, 256, 2048),
+                ("attn_output.weight", Q4_K, 2048, 256),
+                ("ffn_gate.weight", Q4_K, 256, 512),
+                ("ffn_up.weight", Q4_K, 256, 512),
+                ("ffn_down.weight", Q4_K, 512, 256),
+            ],
+        ));
+    }
+    write_gguf(&directory.join("model.gguf"), &[], &tensors);
+}
+
+fn write_draft(directory: &Path, mask_token: u32) {
+    let mut tensors = vec![
+        ("fc.weight".into(), Q4_K, 512, 256),
+        ("enc.output_norm.weight".into(), F32, 256, 1),
+        ("output_norm.weight".into(), F32, 256, 1),
+        ("selector_hidden.weight".into(), BF16, 256, 256),
+        ("selector_predecessor.weight".into(), BF16, 256, 14),
+        ("selector_successor.weight".into(), BF16, 256, 14),
+    ];
+    tensors.extend(layer(
+        0,
+        &[
+            ("attn_norm.weight", F32, 256, 1),
+            ("attn_conv_base", F32, 256, 4),
+            ("attn_conv_proj.weight", BF16, 256, 64),
+            ("attn_q_norm.weight", F32, 128, 1),
+            ("attn_k_norm.weight", F32, 128, 1),
+            ("attn_q.weight", Q4_K, 256, 2048),
+            ("attn_k.weight", Q4_K, 256, 1024),
+            ("attn_v.weight", Q4_K, 256, 1024),
+            ("attn_output.weight", Q4_K, 2048, 256),
+            ("ffn_norm.weight", F32, 256, 1),
+            ("ffn_conv_base", F32, 256, 4),
+            ("ffn_conv_proj.weight", BF16, 256, 64),
+            ("ffn_gate.weight", Q4_K, 256, 512),
+            ("ffn_up.weight", Q4_K, 256, 512),
+            ("ffn_down.weight", Q4_K, 512, 256),
+        ],
+    ));
+    let numbers = [
+        ("dflash.block_count", 1),
+        ("tokenizer.ggml.mask_token_id", mask_token),
+    ];
+    write_gguf(&directory.join("dflash-tiny.gguf"), &numbers, &tensors);
+}
+
+fn tiny_model(test: &str) -> PathBuf {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse_gguf");
+    let name = format!("breeze-muse-draft-{test}-{}", std::process::id());
+    let directory = std::env::temp_dir().join(name);
+    fs::create_dir_all(&directory).unwrap();
+    let mut config = fs::read_to_string(fixture.join("config.json")).unwrap();
+    for (key, old, new) in [
+        ("hidden_size", 8, 256),
+        ("intermediate_size", 8, 512),
+        ("num_attention_heads", 2, 16),
+        ("num_key_value_heads", 1, 2),
+        ("head_dim", 4, 128),
+        ("sliding_window", 4, 64),
+    ] {
+        config = config.replace(&format!("\"{key}\": {old},"), &format!("\"{key}\": {new},"));
+    }
+    fs::write(directory.join("config.json"), config).unwrap();
+    let tokenizer = "tokenizer.json";
+    fs::copy(fixture.join(tokenizer), directory.join(tokenizer)).unwrap();
+    write_target(&directory);
+    directory
+}
+
+#[test]
+fn draft_file_loads_with_its_target() {
+    let directory = tiny_model("load");
+    let config = load_muse_parts(&directory).unwrap().config;
+    assert!(load_draft(&directory, &config).unwrap().is_none());
+    write_draft(&directory, 14);
+    assert!(load_draft(&directory, &config).is_err());
+    write_draft(&directory, 13);
+    let draft = load_draft(&directory, &config).unwrap().unwrap();
+    assert_eq!((draft.target_layers, draft.mask_token), (vec![0, 1], 13));
+    let converted = &draft.layers[0].attention_conv_offsets;
+    assert!(converted.q4k_bytes().is_some());
+    fs::remove_dir_all(&directory).unwrap();
+}
