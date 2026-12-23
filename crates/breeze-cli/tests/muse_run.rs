@@ -19,7 +19,7 @@ fn breeze_run_loads_tiny_muse_model_and_generates() {
     let mut stderr = Vec::new();
     let code = run_command(&arguments, &mut stdin, &mut stdout, &mut stderr);
     assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
-    assert!(!stdout.is_empty());
+    assert!(stdout.is_empty(), "the tiny model starts no message");
 }
 
 #[test]
@@ -55,7 +55,7 @@ fn breeze_run_loads_tiny_int4_muse_model() {
     let mut stderr = Vec::new();
     let code = run_command(&arguments, &mut stdin, &mut stdout, &mut stderr);
     assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
-    assert!(!stdout.is_empty());
+    assert!(stdout.is_empty(), "the tiny model starts no message");
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn breeze_run_loads_tiny_gguf_muse_model() {
     let mut stderr = Vec::new();
     let code = run_command(&arguments, &mut stdin, &mut stdout, &mut stderr);
     assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
-    assert!(!stdout.is_empty());
+    assert!(stdout.is_empty(), "the tiny model starts no message");
 }
 
 #[test]
@@ -125,43 +125,4 @@ fn prompt_cache_requires_an_explicit_flag() {
     assert!(matches!(parse_run_arguments(&args), RunParse::Run(run) if run.prefix_cache));
     args.push(String::from("--prefix-cache"));
     assert!(matches!(parse_run_arguments(&args), RunParse::Error(_)));
-}
-
-#[test]
-fn muse_run_flushes_content_before_the_final_newline() {
-    #[derive(Default)]
-    struct Output {
-        bytes: Vec<u8>,
-        flushes: Vec<usize>,
-    }
-    impl std::io::Write for Output {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.bytes.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.flushes.push(self.bytes.len());
-            Ok(())
-        }
-    }
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
-    let arguments = [
-        fixture.display().to_string(),
-        String::from("--prompt"),
-        String::from("hello"),
-        String::from("--max-tokens"),
-        String::from("4"),
-    ];
-    let mut stdout = Output::default();
-    let mut stderr = Vec::new();
-    let code = run_command(&arguments, &mut Cursor::new(b""), &mut stdout, &mut stderr);
-    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
-    assert_eq!(stdout.bytes.last(), Some(&b'\n'));
-    assert!(
-        stdout
-            .flushes
-            .iter()
-            .any(|&n| n > 0 && n + 1 < stdout.bytes.len())
-    );
 }

@@ -5,6 +5,7 @@
 //! reference text uses the host `tokenizers` crate; the chat markers are emitted
 //! explicitly and encoded as added tokens.
 
+use std::mem::{replace, take};
 use std::path::Path;
 
 use tokenizers::{DecodeOptions, EncodeOptions};
@@ -16,6 +17,8 @@ pub const MUSE_BOS_ID: u32 = 200_000;
 pub const MUSE_EOS_ID: u32 = 200_001;
 pub const MUSE_EOM_ID: u32 = 200_007;
 pub const MUSE_EOT_ID: u32 = 200_008;
+pub const MUSE_START_ID: u32 = 200_022;
+pub const MUSE_MESSAGE_ID: u32 = 200_023;
 
 /// Muse tokenizer and chat rendering failures.
 #[derive(Debug)]
@@ -75,15 +78,10 @@ impl MuseTokenizer {
         self.decode_ids(&ids)
     }
 
-    pub(crate) fn decode_ids(&self, ids: &[u32]) -> Result<String, MuseTokenizerError> {
+    fn decode_ids(&self, ids: &[u32]) -> Result<String, MuseTokenizerError> {
         self.inner
             .decode(ids, &DecodeOptions::default())
             .map_err(|error| MuseTokenizerError::Decode(error.to_string()))
-    }
-
-    pub(crate) fn decode_stream(&self) -> tokenizers::DecodeStream {
-        self.inner
-            .decode_stream(Vec::new(), DecodeOptions::default())
     }
 
     /// Encode a text-only chat using the Muse Glimmer chat markers.
@@ -237,6 +235,83 @@ pub fn render_chat(
     Ok(output)
 }
 
+/// A piece of a Muse reply. The model reasons in private before it answers.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReplyText {
+    Reasoning(String),
+    Content(String),
+}
+
+/// Reads a reply message by message. A header names the recipient of each one,
+/// and the prompt ends inside the first header.
+pub(crate) struct ReplyDecoder<'a> {
+    tokenizer: &'a MuseTokenizer,
+    pending: Vec<u32>,
+    channel: Option<fn(String) -> ReplyText>,
+    begun: [bool; 2],
+}
+
+impl<'a> ReplyDecoder<'a> {
+    pub(crate) fn new(tokenizer: &'a MuseTokenizer) -> Self {
+        Self {
+            tokenizer,
+            pending: Vec::new(),
+            channel: None,
+            begun: [false; 2],
+        }
+    }
+
+    pub(crate) fn step(&mut self, id: u32) -> Result<Option<ReplyText>, MuseTokenizerError> {
+        match id {
+            MUSE_START_ID => self.finish(true),
+            MUSE_MESSAGE_ID => {
+                let header = self.tokenizer.decode_ids(&take(&mut self.pending))?;
+                let private = header.ends_with(" to=self");
+                let channel: fn(String) -> ReplyText = if private {
+                    ReplyText::Reasoning
+                } else {
+                    ReplyText::Content
+                };
+                self.channel = Some(channel);
+                let again = replace(&mut self.begun[usize::from(private)], true);
+                Ok(again.then(|| channel(String::from("\n\n"))))
+            }
+            _ => {
+                self.pending.push(id);
+                let Some(channel) = self.channel else {
+                    return Ok(None);
+                };
+                let text = self.tokenizer.decode_ids(&self.pending)?;
+                if text.ends_with(char::REPLACEMENT_CHARACTER) {
+                    return Ok(None);
+                }
+                self.pending.clear();
+                Ok((!text.is_empty()).then(|| channel(text)))
+            }
+        }
+    }
+
+    /// End the message. Only one that was cut short may stop inside a character.
+    pub(crate) fn finish(
+        &mut self,
+        complete: bool,
+    ) -> Result<Option<ReplyText>, MuseTokenizerError> {
+        let Some(channel) = self.channel.take() else {
+            return Ok(None);
+        };
+        let mut text = self.tokenizer.decode_ids(&take(&mut self.pending))?;
+        if text.ends_with(char::REPLACEMENT_CHARACTER) {
+            if complete {
+                return Err(MuseTokenizerError::Decode(String::from(
+                    "incomplete final UTF-8",
+                )));
+            }
+            text.pop();
+        }
+        Ok((!text.is_empty()).then(|| channel(text)))
+    }
+}
+
 /// Muse stop token IDs from generation_config.json (EOS and EOT).
 pub fn stop_token_ids() -> [TokenId; 2] {
     [TokenId::new(MUSE_EOS_ID), TokenId::new(MUSE_EOT_ID)]
@@ -260,22 +335,92 @@ pub fn map_error(error: MuseTokenizerError) -> TokenizerError {
     }
 }
 
-#[test]
-fn muse_stream_waits_for_a_complete_multibyte_character() {
-    let inner = tokenizers::from_str(r#"{
+/// A few text tokens plus the control tokens of the real vocabulary.
+#[cfg(test)]
+pub(crate) fn reply_tokenizer() -> MuseTokenizer {
+    let inner = tokenizers::from_str(
+        r#"{
         "version":"1.0",
+        "added_tokens":[
+            {"id":200007,"content":"<|eom|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+            {"id":200008,"content":"<|eot|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+            {"id":200022,"content":"<|start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+            {"id":200023,"content":"<|message|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}
+        ],
         "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
         "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
-        "model":{"type":"BPE","vocab":{"a":0,"ã":1,"ģ":2,"Ĥ":3},"merges":[]}
-    }"#).unwrap();
-    let tokenizer = MuseTokenizer { inner };
-    let mut decoder = tokenizer.decode_stream();
-    let mut output = String::new();
-    for id in [0, 1, 2, 3, 0] {
-        if let Some(delta) = decoder.step(&[id]).unwrap() {
-            assert!(!delta.contains(char::REPLACEMENT_CHARACTER));
-            output.push_str(&delta);
-        }
+        "model":{"type":"BPE","vocab":{
+            "a":0,"ã":1,"ģ":2,"Ĥ":3,"aã":4,"assistant":5,"Ġto=self":6,"Ġto=commentary":7,"Ġto=user":8,
+            "<|eom|>":200007,"<|eot|>":200008,"<|start|>":200022,"<|message|>":200023
+        },"merges":[]}
+    }"#,
+    )
+    .unwrap();
+    MuseTokenizer { inner }
+}
+
+/// Reasons "aa" and answers "あa".
+#[cfg(test)]
+pub(crate) const REPLY: [u32; 13] = [
+    6, 200_023, 0, 0, 200_007, 200_022, 5, 8, 200_023, 1, 2, 3, 0,
+];
+
+#[cfg(test)]
+fn read_reply(ids: &[u32], complete: bool) -> Result<Vec<ReplyText>, MuseTokenizerError> {
+    let tokenizer = reply_tokenizer();
+    let mut decoder = ReplyDecoder::new(&tokenizer);
+    let mut texts = Vec::new();
+    for id in ids {
+        texts.extend(decoder.step(*id)?);
     }
-    assert_eq!(output, "aあa");
+    texts.extend(decoder.finish(complete)?);
+    Ok(texts)
+}
+
+#[cfg(test)]
+fn reasoning(text: &str) -> ReplyText {
+    ReplyText::Reasoning(String::from(text))
+}
+
+#[cfg(test)]
+fn content(text: &str) -> ReplyText {
+    ReplyText::Content(String::from(text))
+}
+
+#[test]
+fn replies_are_split_at_the_message_headers() {
+    assert_eq!(
+        read_reply(&REPLY, true).unwrap(),
+        [reasoning("a"), reasoning("a"), content("あ"), content("a")]
+    );
+}
+
+#[test]
+fn updates_stay_visible_and_apart_from_the_answer() {
+    let reply = [7, 200_023, 0, 200_007, 200_022, 5, 8, 200_023, 0];
+    assert_eq!(
+        read_reply(&reply, true).unwrap(),
+        [content("a"), content("\n\n"), content("a")]
+    );
+}
+
+#[test]
+fn a_reply_cut_in_a_header_shows_only_complete_messages() {
+    assert_eq!(read_reply(&[6], false).unwrap(), []);
+    let reply = [6, 200_023, 0, 200_007, 200_022, 5, 8];
+    assert_eq!(read_reply(&reply, false).unwrap(), [reasoning("a")]);
+}
+
+#[test]
+fn only_a_cut_reply_may_end_inside_a_character() {
+    let reply = [8, 200_023, 0, 4];
+    assert_eq!(
+        read_reply(&reply, false).unwrap(),
+        [content("a"), content("a")]
+    );
+    assert!(matches!(
+        read_reply(&reply, true),
+        Err(MuseTokenizerError::Decode(_))
+    ));
+    assert!(read_reply(&[6, 200_023, 4, 200_007, 200_022, 5], false).is_err());
 }

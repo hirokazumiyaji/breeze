@@ -19,7 +19,7 @@ use crate::api::{
 use crate::backend::LoadedModel;
 use crate::generate::{FinishReason, GenerateError, StateCursor, Worker};
 use crate::muse_backend::{is_muse_model, load_muse};
-use crate::muse_tokenizer::{MuseTokenizer, stop_token_ids as muse_stop_token_ids};
+use crate::muse_tokenizer::{MuseTokenizer, ReplyText, stop_token_ids as muse_stop_token_ids};
 use crate::sse::{render_content_chunk, render_diagnostics_chunk, render_tool_chunk};
 use crate::tokenizer::{Message, TokenId, Utf8Decoder, encode_chat, stop_token_ids};
 use breeze_models::Model;
@@ -904,7 +904,10 @@ where
             request.max_tokens,
             &stops,
             cancel,
-            |delta| emit(OutputEvent::Content(delta)),
+            |text| match text {
+                ReplyText::Reasoning(_) => true,
+                ReplyText::Content(delta) => emit(OutputEvent::Content(delta)),
+            },
         );
         let (generated, timings) = result.map_err(|error| match error {
             GenerateError::Cancelled => ApiError::new(499, "cancelled", "generation cancelled"),
@@ -1183,4 +1186,31 @@ pub fn run_cli(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+#[test]
+fn muse_answers_leave_out_the_reasoning_and_the_message_headers() {
+    let mut backend = MuseBackend::new_loaded(
+        crate::generate::ScriptedModel(|_: &[u32]| crate::muse_tokenizer::REPLY.into()),
+        crate::muse_tokenizer::reply_tokenizer(),
+        String::from("muse"),
+    );
+    let request = ChatRequest {
+        model: String::from("muse"),
+        messages: vec![(String::from("user"), String::from("a"))],
+        max_tokens: 32,
+        stream: true,
+        token_limit_field: "max_tokens",
+        diagnostics: false,
+    };
+    let mut content = String::new();
+    backend
+        .generate(&request, &AtomicBool::new(false), &mut |event| {
+            if let OutputEvent::Content(delta) = event {
+                content.push_str(&delta);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(content, "あa");
 }
