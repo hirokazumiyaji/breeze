@@ -747,6 +747,14 @@ where
         Ok((generated, timings))
     }
 
+    /// The longest reply to a prompt. It is never zero, so a prompt that fills
+    /// the context is reported as too long.
+    #[cfg(feature = "serve")]
+    pub(crate) fn longest_reply(&self, prompt: &[u32]) -> usize {
+        let free = self.model.context_limit().saturating_sub(prompt.len());
+        free.max(1)
+    }
+
     pub fn model(&mut self) -> &mut M {
         self.forget();
         &mut self.model

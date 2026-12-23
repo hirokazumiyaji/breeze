@@ -322,6 +322,33 @@ fn clients_may_send_the_reasoning_of_earlier_replies_back() {
 }
 
 #[test]
+fn agents_send_text_parts_a_second_system_message_and_hints() {
+    let parse = |content: &str| {
+        let body = format!(
+            r#"{{"model":"test-model","stream":true,"stream_options":{{"include_usage":true}},"prompt_cache_key":"a","messages":[
+                {{"role":"system","content":{content}}},
+                {{"role":"system","content":"summary"}},
+                {{"role":"user","content":"x"}},
+                {{"role":"assistant","content":null}}
+            ]}}"#
+        );
+        parse_chat_request(body.as_bytes(), "test-model")
+    };
+    let request = parse(
+        r#"[{"type":"text","text":"be ","cache_control":{"type":"ephemeral"}},{"type":"text","text":"brief"}]"#,
+    )
+    .expect("agent request");
+    let contents: Vec<&str> = request
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect();
+    assert_eq!(contents, ["be brief", "summary", "x", ""]);
+    let error = parse(r#"[{"type":"image_url","image_url":{"url":"a"}}]"#).expect_err("reject");
+    assert_eq!(error.param.as_deref(), Some("messages"));
+}
+
+#[test]
 fn tcp_and_uds_share_transcript_and_private_socket() {
     let path = socket_path("parity");
     let server = start(
@@ -634,7 +661,7 @@ fn full_queue_returns_429_and_cancel_releases_worker() {
     let request = ChatRequest {
         model: String::from("test-model"),
         messages: Vec::new(),
-        max_tokens: 8,
+        max_tokens: Some(8),
         stream: true,
         token_limit_field: "max_tokens",
         reasoning_effort: None,
