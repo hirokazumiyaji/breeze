@@ -6,6 +6,7 @@ use std::time::Instant;
 
 #[cfg(feature = "structured")]
 use crate::grammar::{Constraint, ConstraintError, TokenMask, forced_span_with_mask};
+use crate::muse_tokenizer::{MuseTokenizer, ReplyDecoder, ReplyText};
 #[cfg(feature = "structured")]
 use crate::speculate::{consume_forced_token, verify_constrained_candidate};
 use breeze_core::session::{Command, Session, decide};
@@ -674,63 +675,37 @@ where
 
     pub(crate) fn stream_muse(
         &mut self,
-        tokenizer: &crate::muse_tokenizer::MuseTokenizer,
+        tokenizer: &MuseTokenizer,
         prompt: &[u32],
         max_tokens: usize,
         stop_ids: &[u32],
         cancel: &AtomicBool,
-        mut emit: impl FnMut(String) -> bool,
+        mut emit: impl FnMut(ReplyText) -> bool,
     ) -> Result<(Generated, GenerationTimings), GenerateError> {
-        let mut decoder = tokenizer.decode_stream();
+        let mut reply = ReplyDecoder::new(tokenizer);
         let mut decode_error = None;
-        let mut emitted = 0;
-        let mut pending = false;
-        let result =
-            self.run_stream(
-                prompt,
-                max_tokens,
-                stop_ids,
-                cancel,
-                &mut |token| match decoder.step(&[token]) {
-                    Ok(Some(delta)) => {
-                        pending = false;
-                        emitted += delta.len();
-                        emit(delta)
-                    }
-                    Ok(None) => {
-                        pending = true;
-                        true
-                    }
-                    Err(error) => {
-                        decode_error = Some(GenerateError::Decode(error.to_string()));
-                        false
-                    }
-                },
-            );
+        let result = self.run_stream(
+            prompt,
+            max_tokens,
+            stop_ids,
+            cancel,
+            &mut |token| match reply.step(token) {
+                Ok(text) => text.is_none_or(&mut emit),
+                Err(error) => {
+                    decode_error = Some(error);
+                    false
+                }
+            },
+        );
         if let Some(error) = decode_error {
-            return Err(error);
+            return Err(GenerateError::Decode(error.to_string()));
         }
         let (generated, timings) = result?;
-        if pending {
-            // The stream can withhold valid text before a split UTF-8 character.
-            let text = tokenizer
-                .decode_ids(&generated.tokens)
-                .map_err(|error| GenerateError::Decode(error.to_string()))?;
-            let suffix = text
-                .get(emitted..)
-                .ok_or_else(|| GenerateError::Decode(String::from("non-prefix decode result")))?;
-            let tail = match suffix.strip_suffix(char::REPLACEMENT_CHARACTER) {
-                Some(_) if generated.finish_reason == FinishReason::Stop => {
-                    return Err(GenerateError::Decode(String::from(
-                        "incomplete final UTF-8",
-                    )));
-                }
-                Some(valid) => valid,
-                None => suffix,
-            };
-            if !tail.is_empty() && !emit(String::from(tail)) {
-                return Err(GenerateError::Cancelled);
-            }
+        let tail = reply
+            .finish(generated.finish_reason == FinishReason::Stop)
+            .map_err(|error| GenerateError::Decode(error.to_string()))?;
+        if !tail.is_none_or(emit) {
+            return Err(GenerateError::Cancelled);
         }
         Ok((generated, timings))
     }
@@ -749,4 +724,64 @@ fn lookup_copies_the_latest_text_after_the_longest_match() {
     assert_eq!(lookup(&text, 3), (3, vec![3, 4, 9]));
     assert_eq!(lookup(&text[..10], 8), (1, vec![3, 5, 8, 3, 5, 8, 3, 5]));
     assert_eq!(lookup(&text[..9], 8), (0, vec![8]));
+}
+
+/// Replies to a prompt with the tokens that the function returns for it.
+#[cfg(test)]
+pub(crate) struct ScriptedModel<F>(pub(crate) F);
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ScriptedState {
+    ids: Vec<u32>,
+    reply: Option<std::vec::IntoIter<u32>>,
+}
+
+#[cfg(test)]
+impl StateCursor for ScriptedState {
+    fn cursor(&self) -> usize {
+        self.ids.len()
+    }
+}
+
+#[cfg(test)]
+impl<F: FnMut(&[u32]) -> Vec<u32>> Model for ScriptedModel<F> {
+    type State = ScriptedState;
+
+    fn start(&mut self) -> Result<ScriptedState, ModelError> {
+        Ok(ScriptedState::default())
+    }
+
+    fn advance(&mut self, _: &mut ScriptedState, _: &[u32]) -> Result<Logits, ModelError> {
+        Err(ModelError::Unsupported)
+    }
+
+    fn advance_greedy(
+        &mut self,
+        state: &mut ScriptedState,
+        ids: &[u32],
+    ) -> Result<u32, ModelError> {
+        state.ids.extend_from_slice(ids);
+        let reply = state
+            .reply
+            .get_or_insert_with(|| (self.0)(&state.ids).into_iter());
+        Ok(reply.next().unwrap_or(crate::muse_tokenizer::MUSE_EOT_ID))
+    }
+
+    fn prefill(&mut self, state: &mut ScriptedState, ids: &[u32]) -> Result<(), ModelError> {
+        state.ids.extend_from_slice(ids);
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, _: &ScriptedState) -> Result<breeze_models::Checkpoint, ModelError> {
+        Err(ModelError::Unsupported)
+    }
+
+    fn restore(&mut self, _: &breeze_models::Checkpoint) -> Result<ScriptedState, ModelError> {
+        Err(ModelError::Unsupported)
+    }
+
+    fn context_limit(&self) -> usize {
+        8192
+    }
 }

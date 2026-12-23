@@ -14,7 +14,7 @@ use breeze_models::qwen4::forward::Qwen4State;
 use crate::backend::{BackendError, load_source_with_budget, load_source_with_hardware};
 use crate::generate::{FinishReason, GenerateError, StateCursor, Worker};
 use crate::muse_backend::{is_muse_model, load_muse};
-use crate::muse_tokenizer::{MuseTokenizer, stop_token_ids as muse_stop_token_ids};
+use crate::muse_tokenizer::{MuseTokenizer, ReplyText, stop_token_ids as muse_stop_token_ids};
 use crate::options::parse_options;
 use crate::tokenizer::{Message, TokenId, Utf8Decoder, encode_chat, stop_token_ids};
 
@@ -328,7 +328,10 @@ where
             arguments.max_tokens,
             &stops,
             &cancel,
-            |delta| {
+            |text| {
+                let ReplyText::Content(delta) = text else {
+                    return true;
+                };
                 if let Err(error) = stdout
                     .write_all(delta.as_bytes())
                     .and_then(|_| stdout.flush())
@@ -540,5 +543,68 @@ pub fn run_cli(arguments: &[String]) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(code)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::muse_tokenizer::REPLY;
+
+    #[derive(Default)]
+    struct Output {
+        bytes: Vec<u8>,
+        flushes: Vec<usize>,
+    }
+
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes.push(self.bytes.len());
+            Ok(())
+        }
+    }
+
+    fn run_script(reply: impl FnMut(&[u32]) -> Vec<u32>, options: &[&str], input: &str) -> Output {
+        let mut arguments = vec![String::from("model")];
+        arguments.extend(options.iter().map(|option| String::from(*option)));
+        let RunParse::Run(arguments) = parse_run_arguments(&arguments) else {
+            panic!("invalid options {options:?}");
+        };
+        let mut stdout = Output::default();
+        run_muse_model(
+            crate::generate::ScriptedModel(reply),
+            &crate::muse_tokenizer::reply_tokenizer(),
+            &arguments,
+            &mut input.as_bytes(),
+            &mut stdout,
+        )
+        .unwrap();
+        stdout
+    }
+
+    #[test]
+    fn muse_streams_only_the_answer() {
+        let stdout = run_script(|_| REPLY.into(), &["-p", "a"], "");
+        assert_eq!(String::from_utf8(stdout.bytes).unwrap(), "あa\n");
+        assert_eq!(stdout.flushes, [3, 4, 5]);
+    }
+
+    #[test]
+    fn muse_chats_remember_answers_without_the_reasoning() {
+        let mut remembered = Vec::new();
+        let reply = |prompt: &[u32]| {
+            assert!(!prompt.contains(&200_007));
+            let answer = [200_023, 1, 2, 3, 0, 200_008];
+            remembered.push(prompt.windows(6).filter(|ids| *ids == answer).count());
+            REPLY.into()
+        };
+        let stdout = run_script(reply, &[], "a\na\n");
+        assert_eq!(String::from_utf8(stdout.bytes).unwrap(), "あa\nあa\n");
+        assert_eq!(remembered, [0, 1]);
     }
 }
