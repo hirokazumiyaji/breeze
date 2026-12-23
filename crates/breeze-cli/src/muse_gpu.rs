@@ -15,6 +15,7 @@ use crate::generate::{PREFILL_BATCH, PROMPT_TILE, next_batch};
 use crate::muse_backend::{LoadedMuseParts, load_muse_parts};
 use crate::muse_metal::AffineMatrix;
 use crate::muse_tokenizer::MuseTokenizer;
+use breeze_msl::AttentionLayout;
 
 const VERIFY_BATCH: usize = 32;
 const ATTENTION_TILE: u32 = 8;
@@ -24,11 +25,14 @@ const MAX_ATTENTION_SCORE: f32 = 64.0;
 const AFFINE_TILE: u32 = 8;
 const Q4K_TILE_ROWS: usize = 64;
 const Q4K_VEC4S_PER_BLOCK: usize = 576;
+const Q4K_BATCH_ROWS: u32 = 16;
+const Q4K_BATCH_TOKENS: u32 = 8;
 // Decode slows down when one dispatch launches more warps than the GPU can hold.
 const Q4K_CHUNK_ROWS: usize = 19_968;
 // Each row takes one of the 65,535 workgroups that a dispatch allows. Multiples
 // of 64 rows keep the binding offsets aligned.
 const AFFINE_CHUNK_ROWS: usize = 65_472;
+const LANES_SOURCE: &str = include_str!("../shaders/lanes.wgsl");
 const Q4K_SOURCE: &str = include_str!("../shaders/q4k.wgsl");
 const Q4K_DECODE_SOURCE: &str = include_str!("../shaders/q4k_decode.wgsl");
 const PACK_SOURCE: &str = include_str!("../shaders/pack.wgsl");
@@ -218,12 +222,20 @@ fn make_bind_group<'a>(
     })
 }
 
+/// Puts each two neighboring columns of the four 8-column groups side by side.
+fn column_pairs(codes: &[u8; 32]) -> [[[u8; 2]; 8]; 2] {
+    let pairs = codes.as_chunks::<2>().0;
+    std::array::from_fn(|word| std::array::from_fn(|i| pairs[i % 4 * 4 + word * 2 + i / 4]))
+}
+
 struct Projection {
     wide: bool,
     columns: u32,
     rows: u32,
     pack: wgpu::BindGroup,
     packed: wgpu::BindGroup,
+    whole: wgpu::BindGroup,
+    // Single tokens run in chunks. Each has its own row count.
     chunks: Vec<(wgpu::BindGroup, u32)>,
 }
 
@@ -283,11 +295,13 @@ impl Projection {
                     let dest = (tile * blocks + block) * Q4K_VEC4S_PER_BLOCK * 16;
                     let header_dst = dest + header * 16;
                     mapped[header_dst..header_dst + 16].copy_from_slice(&src[..16]);
-                    for plane in 0..8 {
-                        let slot = 64 + group * 64 + parity * 32 + plane * 4 + pair;
-                        let dst = dest + slot * 16;
-                        mapped[dst..dst + 16]
-                            .copy_from_slice(&src[16 + plane * 16..16 + plane * 16 + 16]);
+                    for (half, codes) in src[16..].as_chunks::<32>().0.iter().enumerate() {
+                        for (i, word) in column_pairs(codes).iter().enumerate() {
+                            let plane = half * 2 + i;
+                            let slot = 64 + group * 64 + parity * 32 + plane * 4 + pair;
+                            let dst = dest + slot * 16;
+                            mapped[dst..dst + 16].copy_from_slice(word.as_flattened());
+                        }
                     }
                 }
             }
@@ -316,7 +330,7 @@ impl Projection {
                     (count.next_multiple_of(Q4K_TILE_ROWS) * stride) as u64,
                 ),
             };
-            let bind = make_bind_group(
+            make_bind_group(
                 device,
                 &pipelines.projection_layout,
                 &[
@@ -329,8 +343,7 @@ impl Projection {
                     binding(3, &params),
                     binding(4, position),
                 ],
-            );
-            (bind, count as u32)
+            )
         };
         let max_rows = if q4k {
             Q4K_CHUNK_ROWS
@@ -339,9 +352,11 @@ impl Projection {
         };
         let chunks = (0..rows)
             .step_by(max_rows)
-            .map(|first| bind(input, first, max_rows.min(rows - first)))
+            .map(|first| {
+                let count = max_rows.min(rows - first);
+                (bind(input, first, count), count as u32)
+            })
             .collect();
-        let (packed_bind, _) = bind(packed, 0, rows);
         let params = create_buffer(
             device,
             queue,
@@ -359,7 +374,8 @@ impl Projection {
             columns: columns as u32,
             rows: rows as u32,
             pack,
-            packed: packed_bind,
+            packed: bind(packed, 0, rows),
+            whole: bind(input, 0, rows),
             chunks,
         })
     }
@@ -368,13 +384,6 @@ impl Projection {
 struct Q4kDecode {
     tall: wgpu::ComputePipeline,
     square: wgpu::ComputePipeline,
-    wide: wgpu::ComputePipeline,
-}
-
-struct Q4kTiles {
-    small: wgpu::ComputePipeline,
-    medium: wgpu::ComputePipeline,
-    large: wgpu::ComputePipeline,
     wide: wgpu::ComputePipeline,
 }
 
@@ -432,9 +441,10 @@ struct Pipelines {
     decode: wgpu::ComputePipeline,
     prefill: wgpu::ComputePipeline,
     q4k_decode: Q4kDecode,
-    q4k: Q4kTiles,
+    q4k_batch: wgpu::ComputePipeline,
     q4k_prompt: Option<Q4kPrompt>,
-    /// All projections are Q4_K.
+    /// All projections are Q4_K, whose kernels read inputs in the order of
+    /// lanes.wgsl.
     native: bool,
     projection_layout: wgpu::BindGroupLayout,
     pack_layout: wgpu::BindGroupLayout,
@@ -452,12 +462,42 @@ struct Pipelines {
     silu_layout: wgpu::BindGroupLayout,
 }
 
+/// Compiles a kernel that writes projection inputs.
+fn lane_pipeline(
+    device: &wgpu::Device,
+    lanes: bool,
+    source: &str,
+    entry: &str,
+    layout: &wgpu::BindGroupLayout,
+) -> Result<wgpu::ComputePipeline, BackendError> {
+    let source = format!("{LANES_SOURCE}\nconst LANES: bool = {lanes};\n{source}");
+    compute_pipeline(device, &source, entry, layout)
+}
+
+fn tiled_attention(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    options: &AttentionLayout,
+) -> Attention {
+    let pipeline = |entry| {
+        let shader = breeze_msl::attention(device, entry, options);
+        module_pipeline(device, &shader, entry, layout)
+    };
+    Attention {
+        score: pipeline("attention"),
+        merge: Some(pipeline("merge_attention")),
+    }
+}
+
 fn create_pipelines(
     device: &wgpu::Device,
     native: bool,
     tiled: bool,
 ) -> Result<Pipelines, BackendError> {
     let f16 = device.features().contains(wgpu::Features::SHADER_F16);
+    let writer = |source: &str, entry: &str, layout: &wgpu::BindGroupLayout| {
+        lane_pipeline(device, native, source, entry, layout)
+    };
     let projection_layout = compute_layout(
         device,
         &[
@@ -486,12 +526,12 @@ fn create_pipelines(
         square: q4k_decode(32, 2)?,
         wide: q4k_decode(32, 3)?,
     };
-    let q4k = Q4kTiles {
-        small: projection(&q4k, "prefill_tail", 8)?,
-        medium: projection(&q4k, "prefill_tail", 16)?,
-        large: projection(&q4k, "prefill_tail", 32)?,
-        wide: projection(&q4k, "prefill64", PROMPT_TILE as u32)?,
-    };
+    let q4k_batch = module_pipeline(
+        device,
+        &breeze_msl::q4k_batch(device),
+        "project_batch",
+        &projection_layout,
+    );
     let pack_layout = compute_layout(
         device,
         &[
@@ -520,7 +560,7 @@ fn create_pipelines(
             uniform_entry(5),
         ],
     );
-    let norm = compute_pipeline(device, RMS_NORM_SOURCE, "rms_norm", &norm_layout)?;
+    let norm = writer(RMS_NORM_SOURCE, "rms_norm", &norm_layout)?;
     let norm_pair_layout = compute_layout(
         device,
         &[
@@ -533,12 +573,7 @@ fn create_pipelines(
             uniform_entry(6),
         ],
     );
-    let norm_pair = compute_pipeline(
-        device,
-        RMS_NORM_PAIR_SOURCE,
-        "rms_norm_pair",
-        &norm_pair_layout,
-    )?;
+    let norm_pair = writer(RMS_NORM_PAIR_SOURCE, "rms_norm_pair", &norm_pair_layout)?;
     let qk_layout = compute_layout(
         device,
         &[
@@ -573,14 +608,11 @@ fn create_pipelines(
         ],
     );
     let attention = if tiled {
-        let pipeline = |entry| {
-            let shader = breeze_msl::attention(device, entry, f16_cache);
-            module_pipeline(device, &shader, entry, &attn_layout)
+        let options = AttentionLayout {
+            f16_cache,
+            lanes: native,
         };
-        Attention {
-            score: pipeline("attention"),
-            merge: Some(pipeline("merge_attention")),
-        }
+        tiled_attention(device, &attn_layout, &options)
     } else {
         Attention {
             score: compute_pipeline(device, ATTENTION_SOURCE, "attention", &attn_layout)?,
@@ -595,10 +627,10 @@ fn create_pipelines(
             uniform_entry(2),
         ],
     );
-    let silu = compute_pipeline(device, SILU_MUL_SOURCE, "silu_mul", &silu_layout)?;
+    let silu = writer(SILU_MUL_SOURCE, "silu_mul", &silu_layout)?;
     Ok(Pipelines {
         q4k_decode,
-        q4k,
+        q4k_batch,
         q4k_prompt,
         native,
         decode,
@@ -1121,30 +1153,22 @@ fn record_op(pass: &mut wgpu::ComputePass<'_>, pipelines: &Pipelines, op: &Proje
         record_pass(pass, &prompt.tile, &op.packed, op.rows / tile_rows, tiles);
         return;
     }
-    if batch < 4 {
-        let decode = &pipelines.q4k_decode;
-        for (bind, count) in &op.chunks {
-            let (pipeline, rows_per_group) = if *count > Q4K_CHUNK_ROWS as u32 / 2 {
-                (&decode.tall, tile_rows)
-            } else if op.wide {
-                (&decode.wide, 32)
-            } else {
-                (&decode.square, 32)
-            };
-            record_pass(pass, pipeline, bind, count.div_ceil(rows_per_group), batch);
-        }
+    if batch > 1 {
+        let groups = op.rows.div_ceil(Q4K_BATCH_ROWS);
+        let tiles = batch.div_ceil(Q4K_BATCH_TOKENS);
+        record_pass(pass, &pipelines.q4k_batch, &op.whole, groups, tiles);
         return;
     }
-    let tiles = &pipelines.q4k;
-    let tile = match batch {
-        ..=8 => &tiles.small,
-        9..=16 => &tiles.medium,
-        17..=32 => &tiles.large,
-        _ => &tiles.wide,
-    };
+    let decode = &pipelines.q4k_decode;
     for (bind, count) in &op.chunks {
-        let groups = count.div_ceil(tile_rows);
-        record_pass(pass, tile, bind, groups, batch.div_ceil(PROMPT_TILE as u32));
+        let (pipeline, rows_per_group) = if *count > Q4K_CHUNK_ROWS as u32 / 2 {
+            (&decode.tall, tile_rows)
+        } else if op.wide {
+            (&decode.wide, 32)
+        } else {
+            (&decode.square, 32)
+        };
+        record_pass(pass, pipeline, bind, count.div_ceil(rows_per_group), 1);
     }
 }
 
