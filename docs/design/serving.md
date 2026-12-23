@@ -41,7 +41,7 @@ For the optional `structured` feature, evaluate [llguidance](https://docs.rs/llg
 
 For tools with Qwen, support one function call per reply. Compile each name and its parameter schema into a corresponding branch. For `required` constrain the next answer to a call. For `auto` allow a normal answer or the pinned protocol's tool-opening marker, then constrain the selected call. Encode the native Qwen delimiters and parameter values with a protocol adapter. Convert the completed call to the API's name and JSON-string arguments. Support an explicit named choice and `none`. Reject simultaneous tools and a response schema. Match each tool result to a prior call ID. Never execute a function inside Breeze. Buffer constrained content until final validation. A length limit mid-object returns `length` with no claimed valid object or partial call.
 
-Muse picks its tokens on the GPU, so its calls are not constrained. It writes them in its own format, several per reply if it wants to. Convert each value by the type that the parameter schema declares and leave the check of the arguments to the client. Return a call that does not follow the format as text.
+No grammar constrains the calls of Muse. It writes them in its own format, several per reply if it wants to. Convert each value by the type that the parameter schema declares and leave the check of the arguments to the client. Return a call that does not follow the format as text.
 
 ## CLI surface
 
