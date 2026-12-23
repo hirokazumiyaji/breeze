@@ -172,7 +172,7 @@ pub fn raw_byte_token(byte: u8) -> Result<TokenId, TokenizerError> {
     }
 }
 
-fn render_as_text(value: &OrderedJson, output: &mut String) {
+pub(crate) fn render_as_text(value: &OrderedJson, output: &mut String) {
     match value {
         OrderedJson::String(text) => output.push_str(text),
         other => other.render_json(output),
@@ -397,8 +397,12 @@ impl Message {
         self.reasoning_content.as_deref()
     }
 
-    pub(crate) fn tool_call_count(&self) -> usize {
-        self.tool_calls.len()
+    pub(crate) fn tool_calls(&self) -> &[ToolCall] {
+        &self.tool_calls
+    }
+
+    pub(crate) fn tool_call_id(&self) -> Option<&str> {
+        self.tool_call_id.as_deref()
     }
 }
 

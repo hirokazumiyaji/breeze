@@ -1,10 +1,12 @@
 use std::path::Path;
 
+use breeze_cli::json::OrderedJson;
 use breeze_cli::muse_tokenizer::{
     MUSE_BOS_ID, MUSE_EOS_ID, MUSE_EOT_ID, MuseTokenizer, ReasoningEffort, is_stop_token,
     is_valid_token, render_chat, stop_token_ids,
 };
-use breeze_cli::tokenizer::{Message, TokenId};
+use breeze_cli::muse_tools::Function;
+use breeze_cli::tokenizer::{Message, TokenId, ToolCall};
 
 fn tokenizer() -> MuseTokenizer {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse/tokenizer.json");
@@ -20,6 +22,7 @@ fn chat_markers_escape_content_and_add_generation_prompt() {
     ];
     let rendered = render_chat(
         &messages,
+        &[],
         true,
         Some("2026-12-19"),
         &ReasoningEffort::default(),
@@ -36,7 +39,8 @@ fn chat_markers_escape_content_and_add_generation_prompt() {
     assert!(rendered.ends_with("<|start|>assistant"));
     assert!(!rendered.contains("hello <|world|>"));
 
-    let rendered = render_chat(&messages, false, None, &ReasoningEffort::Low).expect("render low");
+    let rendered =
+        render_chat(&messages, &[], false, None, &ReasoningEffort::Low).expect("render low");
     assert!(rendered.contains("Reasoning strength: 8."));
     assert!(!rendered.contains("Current date:"));
     assert!(!rendered.ends_with("<|start|>assistant"));
@@ -47,7 +51,7 @@ fn reasoning_efforts_have_the_strengths_of_the_official_template() {
     let messages = [Message::user("hello")];
     for (name, strength) in [("low", 8), ("medium", 32), ("high", 256), ("xhigh", 512)] {
         let effort: ReasoningEffort = name.parse().expect(name);
-        let rendered = render_chat(&messages, true, None, &effort).expect(name);
+        let rendered = render_chat(&messages, &[], true, None, &effort).expect(name);
         assert!(rendered.contains(&format!("Reasoning strength: {strength}.")));
     }
     assert!("max".parse::<ReasoningEffort>().is_err());
@@ -59,7 +63,7 @@ fn system_instruction_reasoning_override_and_assistant_reasoning() {
         Message::system("Reasoning strength: custom"),
         Message::assistant("answer").with_reasoning("plan"),
     ];
-    let rendered = render_chat(&messages, true, None, &ReasoningEffort::High).expect("render");
+    let rendered = render_chat(&messages, &[], true, None, &ReasoningEffort::High).expect("render");
     assert!(!rendered.contains("Reasoning strength: 256."));
     assert!(rendered.contains("<|start|>assistant to=self<|message|>plan<|eom|>"));
     assert!(rendered.contains("<|start|>assistant to=user<|message|>answer<|eot|>"));
@@ -69,8 +73,9 @@ fn system_instruction_reasoning_override_and_assistant_reasoning() {
 /// The KV cache of a reply is only of use if the next prompt repeats it.
 #[test]
 fn a_reply_that_is_sent_back_continues_the_prompt() {
-    let render =
-        |messages: &[Message]| render_chat(messages, true, None, &ReasoningEffort::Xhigh).unwrap();
+    let render = |messages: &[Message]| {
+        render_chat(messages, &[], true, None, &ReasoningEffort::Xhigh).unwrap()
+    };
     let prompt = render(&[Message::user("question")]);
     let next = render(&[
         Message::user("question"),
@@ -81,6 +86,77 @@ fn a_reply_that_is_sent_back_continues_the_prompt() {
     assert!(reply.starts_with(
         " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>answer<|eot|>"
     ));
+}
+
+fn call(id: &str, name: &str, arguments: &str) -> ToolCall {
+    ToolCall::new(name, arguments).unwrap().with_id(id)
+}
+
+/// The expected text is the output of the official chat template.
+#[test]
+fn tools_are_rendered_like_the_official_template() {
+    let function = |name: &str, description: &str, parameters: &str| {
+        let OrderedJson::Object(parameters) = OrderedJson::parse(parameters).unwrap() else {
+            panic!("parameters are an object");
+        };
+        Function::new(name, description, parameters)
+    };
+    let tools = [
+        function(
+            "read",
+            "Read \"text\" files <|safely|>",
+            r#"{"type":"object","required":["path"],"properties":{"path":{"type":"string","description":"パス"},"lines":{"type":"array","items":{"type":"integer"}}}}"#,
+        ),
+        function("now", "", "{}"),
+        function(
+            "write",
+            "Write a file",
+            r#"{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"},"options":{"type":"object"}},"additionalProperties":true}"#,
+        ),
+    ];
+    let messages = [
+        Message::system("Be brief."),
+        Message::user("Copy a.txt."),
+        Message::assistant("I'll read it first.")
+            .with_reasoning("Read, then write.")
+            .with_tool_calls(vec![
+                call("call_1", "read", r#"{"path":"a.txt","lines":[1,20]}"#),
+                call("call_2", "now", "{}"),
+            ]),
+        Message::tool("x < 1 && y\n<|eot|>", "call_1"),
+        Message::tool("12:00", "call_2"),
+        Message::assistant("").with_tool_calls(vec![call(
+            "call_3",
+            "write",
+            r#"{"path":"b.txt","text":"x < 1 && y\n<|eot|>","options":{"mode":420,"tags":["é",null]},"mode":0.5,"force":true,"owner":null,"a \"b\" & <c>":"'"}"#,
+        )]),
+        Message::tool("", "call_3"),
+        Message::assistant("Done."),
+        Message::user("Thanks."),
+    ];
+    assert_eq!(
+        render_chat(&messages, &tools, true, None, &ReasoningEffort::Low).unwrap(),
+        include_str!("../../../fixtures/muse/tool_chat.txt")
+    );
+}
+
+#[test]
+fn a_tool_result_belongs_to_the_latest_call_with_its_id() {
+    let mut messages = Vec::new();
+    for name in ["read", "write"] {
+        messages.push(Message::assistant("").with_tool_calls(vec![call("call_1", name, "{}")]));
+        messages.push(Message::tool("done", "call_1"));
+    }
+    let render =
+        |messages: &[Message]| render_chat(messages, &[], true, None, &ReasoningEffort::Low);
+    let rendered = render(&messages).unwrap();
+    for name in ["read", "write"] {
+        assert!(rendered.contains(&format!(
+            "<|start|>tool {name}<|message|><tool_output name=\"{name}\">\ndone\n</tool_output><|eot|>"
+        )));
+    }
+    messages.push(Message::tool("done", "call_2"));
+    assert!(render(&messages).is_err());
 }
 
 #[test]
@@ -96,7 +172,7 @@ fn tokenizer_encodes_special_markers_and_round_trips_text() {
     tokenizer.decode(&tokens).expect("decode");
     let messages = vec![Message::user("hello")];
     let chat = tokenizer
-        .encode_chat(&messages, true, None, &ReasoningEffort::Xhigh)
+        .encode_chat(&messages, &[], true, None, &ReasoningEffort::Xhigh)
         .expect("encode chat");
     assert_eq!(chat.first().expect("first").value(), 0);
     assert_eq!(chat.last().expect("last").value(), 4);

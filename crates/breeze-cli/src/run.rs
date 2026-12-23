@@ -313,7 +313,7 @@ fn encode_muse_chat(
     reasoning_effort: &ReasoningEffort,
 ) -> Result<Vec<u32>, RunError> {
     let tokens = tokenizer
-        .encode_chat(messages, add_generation_prompt, None, reasoning_effort)
+        .encode_chat(messages, &[], add_generation_prompt, None, reasoning_effort)
         .map_err(|error| RunError::Encode(error.to_string()))?;
     Ok(tokens.iter().map(|token| token.value()).collect())
 }
