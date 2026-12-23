@@ -649,13 +649,14 @@ baseline exactly. The follow-up processed just 24 new tokens, so dividing
 its entire input length by the time would overstate GPU throughput.
 
 The cache is off by default. The Muse Metal `run` and `serve` workers retain
-the last successful prompt's IDs and first prediction alongside the KV buffers.
+the last prompt's IDs and first prediction alongside the KV buffers.
 For a changed prompt, they reuse whole matching blocks of 64 tokens, also from
 [the reply](#follow-up-questions), and process a nonempty suffix to obtain the
 next prediction. For an exact match they reuse the whole prompt and recheck its
-prediction against the new stop list. A failed or cancelled generation
-invalidates reuse. All requests to the same server share the worker,
-so enable this only for a single trusted user. There is no disk persistence.
+prediction against the new stop list. A failed generation invalidates reuse. A
+cancelled one [leaves what the model has read](#follow-up-questions). All
+requests to the same server share the worker, so enable this only for a single
+trusted user. There is no disk persistence.
 Benchmarks remain independent. Usage counts the entire prompt, including
 the part reported as `cached_prompt_tokens` in `breeze_diagnostics`.
 
@@ -1617,6 +1618,17 @@ the Python function, changed after 261 tokens.
 **Without the reasoning.** A client that sends back only the answer changes the
 text right after the first prompt. The worker then processes the answer again, as
 before.
+
+**Stopped replies.** A client stops a reply when it closes the connection. This
+used to clear the cache. Now the worker keeps what the model has read. A coding
+agent's request of 8,258 tokens was stopped after 80 pieces of output. The next
+answer began after 0.5 instead of 43 s and reused 8,320 of 8,363 tokens. OpenCode
+continued a stopped answer after 0.9 instead of 86 s and reused 15,552 of 15,620
+tokens. The answers were the same as before.
+
+The server notices a closed connection only when it sends something. If the
+client leaves earlier, the model first processes the rest of the prompt or
+finishes the call that it is writing.
 
 **Chats with `run`.** These leave the reasoning out, too. With `--prefix-cache`,
 the chat now processes an answer right after printing it, while the user reads.
