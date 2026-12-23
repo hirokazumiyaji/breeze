@@ -104,6 +104,14 @@ impl OrderedJson {
         }
     }
 
+    pub(crate) fn get(&self, name: &str) -> Option<&Self> {
+        let Self::Object(pairs) = self else {
+            return None;
+        };
+        let (_, value) = pairs.iter().find(|(key, _)| key == name)?;
+        Some(value)
+    }
+
     fn into_value(self) -> JsonValue {
         match self {
             Self::Null => JsonValue::Null,

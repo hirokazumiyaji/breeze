@@ -367,7 +367,7 @@ where
                         reasoning = true;
                         publish(stderr, &delta)
                     }
-                    ReplyText::Content(delta) => {
+                    ReplyText::Content(delta) | ReplyText::Call { body: delta, .. } => {
                         response.push_str(&delta);
                         let gap = if take(&mut reasoning) { "\n\n" } else { "" };
                         publish(stderr, gap).and_then(|_| publish(stdout, &delta))
