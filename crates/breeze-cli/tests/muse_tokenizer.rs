@@ -66,6 +66,23 @@ fn system_instruction_reasoning_override_and_assistant_reasoning() {
     assert!(rendered.ends_with("<|start|>assistant"));
 }
 
+/// The KV cache of a reply is only of use if the next prompt repeats it.
+#[test]
+fn a_reply_that_is_sent_back_continues_the_prompt() {
+    let render =
+        |messages: &[Message]| render_chat(messages, true, None, &ReasoningEffort::Xhigh).unwrap();
+    let prompt = render(&[Message::user("question")]);
+    let next = render(&[
+        Message::user("question"),
+        Message::assistant("answer").with_reasoning("plan"),
+        Message::user("question"),
+    ]);
+    let reply = next.strip_prefix(&prompt).unwrap();
+    assert!(reply.starts_with(
+        " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>answer<|eot|>"
+    ));
+}
+
 #[test]
 fn tokenizer_encodes_special_markers_and_round_trips_text() {
     let tokenizer = tokenizer();

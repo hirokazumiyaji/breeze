@@ -300,22 +300,50 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
     }
 }
 
+fn fixture_worker(
+    prefix_cache: bool,
+) -> breeze_cli::generate::Worker<breeze_cli::muse_gpu::MuseGpuModel> {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
+    let loaded =
+        breeze_cli::muse_gpu::load_muse_gpu_with_cache(&fixture, 384, prefix_cache).unwrap();
+    breeze_cli::generate::Worker::new(loaded.model)
+}
+
 #[test]
-fn cached_prompt_reuses_exact_hits_and_complete_matching_batches() {
-    use breeze_cli::generate::{GenerateError, Worker};
-    use breeze_cli::muse_gpu::load_muse_gpu_with_cache;
+fn follow_ups_reuse_the_reply_that_they_repeat() {
     use std::sync::atomic::AtomicBool;
 
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
-    let make = |cache| {
-        Worker::new(
-            load_muse_gpu_with_cache(&fixture, 384, cache)
-                .unwrap()
-                .model,
-        )
-    };
-    let mut cached = make(true);
-    let mut cold = make(false);
+    let mut cached = fixture_worker(true);
+    let mut cold = fixture_worker(false);
+    let cancel = AtomicBool::new(false);
+    let ids: Vec<_> = (0..128).map(|i| (i * 3 + i / 4) % 14).collect();
+    // The model never reads the last token of a reply that reaches its limit.
+    // The token 5 stops the last reply after five others.
+    for (prompt, limit, stops, edit, hit) in [
+        (&ids[..100], 92, &[][..], 192, 128),
+        (&ids[..100], 93, &[], 193, 192),
+        (&ids[..100], 93, &[], 191, 128),
+        (&ids[..100], 93, &[], 127, 64),
+        (&ids[..123], 14, &[5], 128, 128),
+    ] {
+        let reply = cached.run(prompt, limit, stops, &cancel).unwrap().tokens;
+        let mut chat = [prompt, &reply, &[1, 2, 3]].concat();
+        chat[edit] = (chat[edit] + 1) % 14;
+        let (out, timing) = cached
+            .run_stream(&chat, 5, &[], &cancel, &mut |_| true)
+            .unwrap();
+        assert_eq!(timing.cached_prompt_tokens, hit);
+        assert_eq!(out.tokens, cold.run(&chat, 5, &[], &cancel).unwrap().tokens);
+    }
+}
+
+#[test]
+fn cached_prompt_reuses_exact_hits_and_complete_matching_batches() {
+    use breeze_cli::generate::GenerateError;
+    use std::sync::atomic::AtomicBool;
+
+    let mut cached = fixture_worker(true);
+    let mut cold = fixture_worker(false);
     let cancel = AtomicBool::new(false);
     let mut ids: Vec<_> = (0..320).map(|i| (i * 7 + i / 3) % 14).collect();
     for (length, edit, hit) in [
