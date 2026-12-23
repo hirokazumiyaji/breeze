@@ -122,8 +122,8 @@
 - `muse_run` checks the GGUF norm offsets and Q/K ordering against the dense
   fixture. `muse_metal` compares native Q4_K GPU logits with a synthetic CPU
   reference on a two-layer model with sliding and full attention. The test
-  covers batches of 1 to 128 tokens on both sides of each tile size. Drafts of 32
-  tokens must be accepted up to their first error. Logits must agree within
+  covers batches of 1 to 128 tokens on both sides of each tile size. Drafts of 2
+  and 8 tokens must be accepted up to their first error. Logits must agree within
   4e-4, or 1e-5 with `BREEZE_MUSE_F16_PREFILL=0`. A 600-token prompt that wraps
   around the KV ring must match the same prompt in batches of 32, and eleven splits
   of a 128-token input must match a single submission.
@@ -754,6 +754,8 @@ inference was uncontrolled. The later samples cannot tell us how much of
 the elapsed time was due to other applications.
 
 ### Verified prompt lookup
+
+The [current rule](#drafts-from-the-longest-match) is simpler and drafts more often.
 
 The Muse Metal worker in `run` and `serve` searches the current prompt
 and generated IDs for the last six output IDs. The most recent eligible
@@ -1486,6 +1488,22 @@ between the old and the new FP32 kernels was 5e-11.
 **Rejected.** A tile of 32 rows that staged its weights one step ahead took 67 ms
 for eight tokens. Exact integer codes in FP16 were slower and needed twice the
 code. A tile of 16 tokens was no faster than two of eight.
+
+### Drafts from the longest match
+
+[Prompt lookup](#verified-prompt-lookup) needed six equal tokens, drafted up to 31
+and paused after a poor match. Checking eight tokens now costs little more than a
+decode step, so every step drafts. It copies the text after the longest match of
+the latest tokens, up to 16 long, in the prompt or the output. The most recent
+match wins a tie. A copy that reaches the end of the text starts over, which
+covers runs of the same pattern.
+
+Over ten greedy runs of up to 512 tokens ([values](muse_drafts.csv)), generation
+reached 31.3 tok/s. The earlier lookup reached 26.6 on the same kernels, timed
+from the first to the last output, and generation without drafts 23.1. The gain
+over no drafts depends on repetition, from 5% for an essay to 6.9 times for
+explaining a shader. Nine of the ten outputs matched generation without drafts
+token for token.
 
 ## Historical measurements and limits
 

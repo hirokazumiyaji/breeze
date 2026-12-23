@@ -41,7 +41,7 @@ Q4_K prompts run in tiles of 64 tokens that round weights and inputs to FP16 and
 BREEZE_MUSE_BACKEND=metal cargo run --release --locked -p breeze-cli -- run "$model" --context 32768 --max-tokens 2048 --prefix-cache
 ```
 
-Muse Metal uses [prompt lookup](docs/results/muse_glimmer_model.md#verified-prompt-lookup) automatically in `run` and `serve`. When generated text matches code in the request or earlier output, the model can verify up to 32 positions together. The benefit depends on how much code recurs. The CLI prints complete UTF-8 text as it becomes available. The standard `bench` command measures serial generation with lookup disabled.
+Muse Metal [drafts ahead](docs/results/muse_glimmer_model.md#drafts-from-the-longest-match) in `run` and `serve`. It copies up to eight tokens that followed the longest match in the request or the earlier output, and the model checks them together. The benefit depends on how much text recurs. The CLI prints complete UTF-8 text as it becomes available. The standard `bench` command measures serial generation without drafts.
 
 ```sh
 cargo run --release --locked -p breeze-cli -- run "$model" --context 32768 --max-tokens 2048 --prefix-cache

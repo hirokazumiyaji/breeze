@@ -277,19 +277,19 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
     }
     let mut state = gpu.start().unwrap();
     let mut expected = vec![gpu.advance_greedy(&mut state, &ids).unwrap()];
-    for i in 0..33 {
+    for i in 0..9 {
         let next = gpu.advance_greedy(&mut state, &expected[i..]).unwrap();
         expected.push(next);
     }
-    for wrong in [1, 7, 16, 31, 32] {
+    for (length, wrong) in [(2, 1), (2, 2), (8, 1), (8, 4), (8, 7), (8, 8)] {
         let mut state = gpu.start().unwrap();
         gpu.prefill(&mut state, &ids).unwrap();
-        let mut draft = [0; 32];
-        draft.copy_from_slice(&expected[..32]);
-        if wrong < draft.len() {
+        let mut draft = [0; 8];
+        draft.copy_from_slice(&expected[..8]);
+        if wrong < length {
             draft[wrong] = (draft[wrong] + 1) % 17;
         }
-        let verified = gpu.verify_greedy(&mut state, &draft).unwrap();
+        let verified = gpu.verify_greedy(&mut state, &draft[..length]).unwrap();
         assert_eq!(verified, expected[1..=wrong]);
         assert_eq!(state.position(), ids.len() + wrong);
         assert_eq!(
