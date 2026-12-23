@@ -48,6 +48,15 @@ impl core::fmt::Display for ModelError {
 
 impl core::error::Error for ModelError {}
 
+const SCAN_BLOCK: usize = 256;
+
+// Visits every value so that the compiler can vectorize the comparison.
+fn needs_scan(block: &[f32], highest: f32) -> bool {
+    block.iter().fold(false, |found, &value| {
+        found | !((value > f32::NEG_INFINITY) & (value <= highest))
+    })
+}
+
 /// Next-position logits for one token position.
 pub struct Logits {
     values: Vec<f32>,
@@ -79,19 +88,25 @@ impl Logits {
         let mut best = f32::NEG_INFINITY;
         let mut highest = f32::NEG_INFINITY;
         let mut token = None;
-        for (index, &raw) in values.iter().take(valid_count).enumerate() {
-            if !raw.is_finite() {
-                return Err(ModelError::NonFinite);
+        let count = values.len().min(valid_count);
+        for (block, chunk) in values[..count].chunks(SCAN_BLOCK).enumerate() {
+            if !needs_scan(chunk, highest) {
+                continue;
             }
-            if raw > highest {
-                highest = raw;
-                let value = transform(raw);
-                if !value.is_finite() {
+            for (index, &raw) in chunk.iter().enumerate() {
+                if !raw.is_finite() {
                     return Err(ModelError::NonFinite);
                 }
-                if value > best {
-                    best = value;
-                    token = Some(index as u32);
+                if raw > highest {
+                    highest = raw;
+                    let value = transform(raw);
+                    if !value.is_finite() {
+                        return Err(ModelError::NonFinite);
+                    }
+                    if value > best {
+                        best = value;
+                        token = Some((block * SCAN_BLOCK + index) as u32);
+                    }
                 }
             }
         }

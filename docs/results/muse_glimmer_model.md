@@ -1341,6 +1341,53 @@ it reread queries for every key block. The best variant took 5% less attention
 time at 512 tokens, about 0.5% of prefill, which does not justify a second Metal
 kernel.
 
+### Bounded softmax and shared norm reductions
+
+Skipping one kind of dispatch at a time showed where decode steps lose time.
+These changes cut a step at position 2,048 from about 45.5 to 43.9 ms. The
+savings are means of paired steps in random order.
+
+| Change | Saved per step |
+| --- | ---: |
+| Attention sums its keys without tracking a running maximum | 0.7 ms |
+| Both norms at a block boundary share one reduction | 0.46 ms |
+| Poll for completion every 20 µs instead of 50 µs, at the same 6% CPU use | 0.14 ms |
+| Vectorized argmax | 0.09 ms |
+
+**Attention.** A softmax usually subtracts the largest score so that `exp` stays
+in range. Muse normalizes queries and keys, so no score exceeds
+`qk_scale_factor` × √`head_dim`, or 43.8 for this checkpoint. `exp(43.8)` is far
+below the FP32 limit. Each warp can therefore sum its own keys without barriers.
+Loading rejects a model whose bound exceeds 64.
+
+**Norms.** With y the weighted block output, r the residual and p the first
+inverse RMS, Σ(py + r)² = p²Σy² + 2pΣyr + Σr². One pass over the inputs collects
+every sum that both norms need.
+
+Four alternating rounds, set up as before but with llama.cpp decoding from
+position 2,048 too, gave these medians
+([individual runs](muse_warp_decode.csv), rounds 13–16):
+
+| Build | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: |
+| 512-token batches | 214.09 | 21.84 |
+| Updated | 214.18 | 22.41 |
+| llama.cpp build 13496 | 214.06 | 21.56 |
+
+A browser was active during these runs. In three earlier rounds on a quieter
+machine, the same decode path and llama.cpp both ran at 22.8 tok/s.
+
+**What remains.** A 43.9 ms step spends 40.9 ms in projections, 1.8 ms in
+attention, 1.1 ms in norms and 0.3 ms in other shaders. Reading the weights at
+the read probe's 371 GB/s takes 40.2 ms, so decode runs at 92% of that ceiling.
+Both coding prompts still matched the output from before this series.
+
+**Rejected.** An FP16 key and value cache made no measurable difference at 2,048
+tokens, so attention is limited by latency rather than bandwidth. Decode tiles
+of 128 rows gained 3–7% on synthetic matrices but nothing in the model.
+Recording the commands of the next step in advance was no faster than submitting
+the first layer early.
+
 ## Historical measurements and limits
 
 - This is the portable text-only model core plus tokenizer, loader and
