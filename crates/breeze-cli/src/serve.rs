@@ -20,7 +20,9 @@ use crate::backend::LoadedModel;
 use crate::generate::{FinishReason, GenerateError, StateCursor, Worker};
 use crate::muse_backend::{is_muse_model, load_muse};
 use crate::muse_tokenizer::{MuseTokenizer, ReplyText, stop_token_ids as muse_stop_token_ids};
-use crate::sse::{render_content_chunk, render_diagnostics_chunk, render_tool_chunk};
+use crate::sse::{
+    render_content_chunk, render_diagnostics_chunk, render_reasoning_chunk, render_tool_chunk,
+};
 use crate::tokenizer::{Message, TokenId, Utf8Decoder, encode_chat, stop_token_ids};
 use breeze_models::Model;
 
@@ -46,6 +48,7 @@ impl std::fmt::Display for ServeError {
 impl std::error::Error for ServeError {}
 
 pub enum OutputEvent {
+    Reasoning(String),
     Content(String),
     ToolCall(ResponseToolCall),
 }
@@ -404,43 +407,31 @@ fn handle_connection(mut stream: Box<dyn ReadWrite>, worker: &ServeWorker, tcp: 
         let mut headers_sent = false;
         let mut first = true;
         let mut tool_index = 0_usize;
-        let result = permit.run(&chat, &cancel, &mut |event| match event {
-            OutputEvent::Content(text) => {
-                if !ensure_stream_headers(&mut stream, &mut headers_sent) {
-                    cancel.store(true, Ordering::SeqCst);
-                    return false;
-                }
-                let frame = render_content_chunk(
-                    &id,
-                    created,
-                    chat.model.as_str(),
-                    &text,
-                    first,
-                    None,
-                    None,
-                );
-                first = false;
-                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
-                    cancel.store(true, Ordering::SeqCst);
-                    return false;
-                }
-                true
+        let result = permit.run(&chat, &cancel, &mut |event| {
+            if !ensure_stream_headers(&mut stream, &mut headers_sent) {
+                cancel.store(true, Ordering::SeqCst);
+                return false;
             }
-            OutputEvent::ToolCall(tool) => {
-                if !ensure_stream_headers(&mut stream, &mut headers_sent) {
-                    cancel.store(true, Ordering::SeqCst);
-                    return false;
+            let model = chat.model.as_str();
+            let frame = match event {
+                OutputEvent::Reasoning(text) => {
+                    render_reasoning_chunk(&id, created, model, &text, first)
                 }
-                let frame =
-                    render_tool_chunk(&id, created, chat.model.as_str(), tool_index, &tool, first);
-                first = false;
-                tool_index += 1;
-                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
-                    cancel.store(true, Ordering::SeqCst);
-                    return false;
+                OutputEvent::Content(text) => {
+                    render_content_chunk(&id, created, model, &text, first, None, None)
                 }
-                true
+                OutputEvent::ToolCall(tool) => {
+                    let frame = render_tool_chunk(&id, created, model, tool_index, &tool, first);
+                    tool_index += 1;
+                    frame
+                }
+            };
+            first = false;
+            if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                cancel.store(true, Ordering::SeqCst);
+                return false;
             }
+            true
         });
         match result {
             Ok(completion) => {
@@ -493,16 +484,15 @@ fn handle_connection(mut stream: Box<dyn ReadWrite>, worker: &ServeWorker, tcp: 
             }
         };
         let mut content = String::new();
+        let mut reasoning_content = String::new();
         let mut tool_calls = Vec::new();
-        let result = permit.run(&chat, &cancel, &mut |event| match event {
-            OutputEvent::Content(text) => {
-                content.push_str(&text);
-                true
+        let result = permit.run(&chat, &cancel, &mut |event| {
+            match event {
+                OutputEvent::Reasoning(text) => reasoning_content.push_str(&text),
+                OutputEvent::Content(text) => content.push_str(&text),
+                OutputEvent::ToolCall(tool) => tool_calls.push(tool),
             }
-            OutputEvent::ToolCall(tool) => {
-                tool_calls.push(tool);
-                true
-            }
+            true
         });
         match result {
             Ok(completion) => {
@@ -516,6 +506,7 @@ fn handle_connection(mut stream: Box<dyn ReadWrite>, worker: &ServeWorker, tcp: 
                     created,
                     model: chat.model,
                     content,
+                    reasoning_content,
                     tool_calls,
                     finish_reason: completion.finish_reason,
                     usage: completion.usage,
@@ -743,6 +734,24 @@ pub fn start(
     })
 }
 
+fn chat_messages(request: &ChatRequest) -> Result<Vec<Message>, ApiError> {
+    let mut messages = Vec::with_capacity(request.messages.len());
+    for message in &request.messages {
+        let content = message.content.as_str();
+        messages.push(match message.role.as_str() {
+            "system" => Message::system(content),
+            "developer" => Message::developer(content),
+            "user" => Message::user(content),
+            "assistant" => match &message.reasoning_content {
+                Some(reasoning) => Message::assistant(content).with_reasoning(reasoning.as_str()),
+                None => Message::assistant(content),
+            },
+            _ => return Err(ApiError::new(400, "invalid_request_error", "invalid role")),
+        });
+    }
+    Ok(messages)
+}
+
 pub struct WorkerBackend {
     worker: Worker<LoadedModel>,
     model_id: String,
@@ -765,16 +774,7 @@ impl ChatBackend for WorkerBackend {
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(OutputEvent) -> bool,
     ) -> Result<Completion, ApiError> {
-        let mut messages = Vec::with_capacity(request.messages.len());
-        for (role, content) in &request.messages {
-            messages.push(match role.as_str() {
-                "system" => Message::system(content.as_str()),
-                "developer" => Message::developer(content.as_str()),
-                "user" => Message::user(content.as_str()),
-                "assistant" => Message::assistant(content.as_str()),
-                _ => return Err(ApiError::new(400, "invalid_request_error", "invalid role")),
-            });
-        }
+        let messages = chat_messages(request)?;
         let encoded = encode_chat(&messages, &[])
             .map_err(|error| ApiError::new(400, "invalid_request_error", error.to_string()))?;
         let mut prompt = Vec::with_capacity(encoded.len());
@@ -879,16 +879,7 @@ where
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(OutputEvent) -> bool,
     ) -> Result<Completion, ApiError> {
-        let mut messages = Vec::with_capacity(request.messages.len());
-        for (role, content) in &request.messages {
-            messages.push(match role.as_str() {
-                "system" => Message::system(content.as_str()),
-                "developer" => Message::developer(content.as_str()),
-                "user" => Message::user(content.as_str()),
-                "assistant" => Message::assistant(content.as_str()),
-                _ => return Err(ApiError::new(400, "invalid_request_error", "invalid role")),
-            });
-        }
+        let messages = chat_messages(request)?;
         let encoded = self
             .tokenizer
             .encode_chat(&messages, true, None, "xhigh")
@@ -904,9 +895,11 @@ where
             request.max_tokens,
             &stops,
             cancel,
-            |text| match text {
-                ReplyText::Reasoning(_) => true,
-                ReplyText::Content(delta) => emit(OutputEvent::Content(delta)),
+            |text| {
+                emit(match text {
+                    ReplyText::Reasoning(delta) => OutputEvent::Reasoning(delta),
+                    ReplyText::Content(delta) => OutputEvent::Content(delta),
+                })
             },
         );
         let (generated, timings) = result.map_err(|error| match error {
@@ -1189,28 +1182,31 @@ pub fn run_cli(args: &[String]) -> i32 {
 }
 
 #[test]
-fn muse_answers_leave_out_the_reasoning_and_the_message_headers() {
+fn muse_reports_its_reasoning_and_reads_that_of_earlier_replies() {
+    let body = br#"{"model":"muse","breeze_diagnostics":true,"messages":[
+        {"role":"user","content":"a"},
+        {"role":"assistant","content":"a","reasoning_content":"aaa"},
+        {"role":"user","content":"a"}
+    ]}"#;
+    let request = parse_chat_request(body, "muse").unwrap();
     let mut backend = MuseBackend::new_loaded(
         crate::generate::ScriptedModel(|_: &[u32]| crate::muse_tokenizer::REPLY.into()),
         crate::muse_tokenizer::reply_tokenizer(),
         String::from("muse"),
     );
-    let request = ChatRequest {
-        model: String::from("muse"),
-        messages: vec![(String::from("user"), String::from("a"))],
-        max_tokens: 32,
-        stream: true,
-        token_limit_field: "max_tokens",
-        diagnostics: false,
-    };
-    let mut content = String::new();
-    backend
+    let (mut reasoning, mut content) = (String::new(), String::new());
+    let completion = backend
         .generate(&request, &AtomicBool::new(false), &mut |event| {
-            if let OutputEvent::Content(delta) = event {
-                content.push_str(&delta);
+            match event {
+                OutputEvent::Reasoning(delta) => reasoning.push_str(&delta),
+                OutputEvent::Content(delta) => content.push_str(&delta),
+                OutputEvent::ToolCall(_) => unreachable!(),
             }
             true
         })
         .unwrap();
-    assert_eq!(content, "あa");
+    assert_eq!((reasoning.as_str(), content.as_str()), ("aa", "あa"));
+    let prompt = completion.diagnostics.unwrap().prompt_ids;
+    let earlier = [200_023, 0, 0, 0, 200_007];
+    assert!(prompt.windows(5).any(|ids| ids == earlier));
 }

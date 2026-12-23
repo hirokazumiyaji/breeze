@@ -19,7 +19,7 @@ fn breeze_run_loads_tiny_muse_model_and_generates() {
     let mut stderr = Vec::new();
     let code = run_command(&arguments, &mut stdin, &mut stdout, &mut stderr);
     assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
-    assert!(stdout.is_empty(), "the tiny model starts no message");
+    assert!(String::from_utf8_lossy(&stderr).contains("--max-tokens 1 ended the reply"));
 }
 
 #[test]
@@ -55,7 +55,7 @@ fn breeze_run_loads_tiny_int4_muse_model() {
     let mut stderr = Vec::new();
     let code = run_command(&arguments, &mut stdin, &mut stdout, &mut stderr);
     assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
-    assert!(stdout.is_empty(), "the tiny model starts no message");
+    assert!(String::from_utf8_lossy(&stderr).contains("--max-tokens 1 ended the reply"));
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn breeze_run_loads_tiny_gguf_muse_model() {
     let mut stderr = Vec::new();
     let code = run_command(&arguments, &mut stdin, &mut stdout, &mut stderr);
     assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
-    assert!(stdout.is_empty(), "the tiny model starts no message");
+    assert!(String::from_utf8_lossy(&stderr).contains("--max-tokens 1 ended the reply"));
 }
 
 #[test]
