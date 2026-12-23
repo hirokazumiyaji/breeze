@@ -55,11 +55,16 @@ fn cached_muse_reports_reuse_and_repeats_the_reply() {
             role: String::from("user"),
             content: "hello".repeat(40),
             reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         }],
         max_tokens: Some(12),
         stream: true,
         token_limit_field: "max_tokens",
         reasoning_effort: None,
+        tools: Vec::new(),
+        tool_choice: None,
+        parallel_tool_calls: true,
         diagnostics: true,
     };
     let mut first = None;

@@ -6,7 +6,9 @@ use std::time::Instant;
 
 #[cfg(feature = "structured")]
 use crate::grammar::{Constraint, ConstraintError, TokenMask, forced_span_with_mask};
-use crate::muse_tokenizer::{MuseTokenizer, ReplyDecoder, ReplyText};
+use crate::muse_tokenizer::{
+    MUSE_START_ID, MuseTokenizer, MuseTokenizerError, ReplyDecoder, ReplyText,
+};
 #[cfg(feature = "structured")]
 use crate::speculate::{consume_forced_token, verify_constrained_candidate};
 use breeze_core::session::{Command, Session, decide};
@@ -719,7 +721,13 @@ where
         cancel: &AtomicBool,
         mut emit: impl FnMut(ReplyText) -> bool,
     ) -> Result<(Generated, GenerationTimings), GenerateError> {
+        let failed = |error: MuseTokenizerError| GenerateError::Decode(error.to_string());
         let mut reply = ReplyDecoder::new(tokenizer);
+        // The prompt opens the first message.
+        let header = prompt.rsplit(|id| *id == MUSE_START_ID).next();
+        for id in header.into_iter().flatten() {
+            reply.step(*id).map_err(failed)?;
+        }
         let mut decode_error = None;
         let result = self.run_stream(
             prompt,
@@ -735,12 +743,12 @@ where
             },
         );
         if let Some(error) = decode_error {
-            return Err(GenerateError::Decode(error.to_string()));
+            return Err(failed(error));
         }
         let (generated, timings) = result?;
         let tail = reply
             .finish(generated.finish_reason == FinishReason::Stop)
-            .map_err(|error| GenerateError::Decode(error.to_string()))?;
+            .map_err(failed)?;
         if !tail.is_none_or(emit) {
             return Err(GenerateError::Cancelled);
         }

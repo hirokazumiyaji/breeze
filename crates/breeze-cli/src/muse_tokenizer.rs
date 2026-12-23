@@ -392,13 +392,15 @@ pub fn map_error(error: MuseTokenizerError) -> TokenizerError {
     }
 }
 
-/// A few text tokens plus the control tokens of the real vocabulary.
+/// A few text tokens and a call plus the control tokens of the real vocabulary.
 #[cfg(test)]
 pub(crate) fn reply_tokenizer() -> MuseTokenizer {
     let inner = tokenizers::from_str(
         r#"{
         "version":"1.0",
         "added_tokens":[
+            {"id":10,"content":" to=now","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
+            {"id":11,"content":"<atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
             {"id":200007,"content":"<|eom|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
             {"id":200008,"content":"<|eot|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
             {"id":200022,"content":"<|start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
@@ -407,7 +409,8 @@ pub(crate) fn reply_tokenizer() -> MuseTokenizer {
         "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
         "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
         "model":{"type":"BPE","vocab":{
-            "a":0,"ã":1,"ģ":2,"Ĥ":3,"aã":4,"assistant":5,"Ġto=self":6,"Ġto=commentary":7,"Ġto=user":8,"5":9,"Ġto=now":10,
+            "a":0,"ã":1,"ģ":2,"Ĥ":3,"aã":4,"assistant":5,"Ġto=self":6,"Ġto=commentary":7,"Ġto=user":8,"5":9,
+            " to=now":10,"<atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls>":11,
             "<|eom|>":200007,"<|eot|>":200008,"<|start|>":200022,"<|message|>":200023
         },"merges":[]}
     }"#,

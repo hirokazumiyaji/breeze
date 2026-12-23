@@ -49,7 +49,7 @@ Tool Use Constraints:
 You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message."#;
 
 /// A function that the model may call.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Function {
     name: String,
     description: String,

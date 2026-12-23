@@ -202,7 +202,7 @@ fn parse_arguments(arguments_json: &str) -> Result<Vec<(String, OrderedJson)>, T
 }
 
 /// One assistant tool call in a history message.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ToolCall {
     id: Option<String>,
     name: String,

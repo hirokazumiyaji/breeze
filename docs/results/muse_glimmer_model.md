@@ -1634,11 +1634,40 @@ module after a pause of six. The chat also processes its last answer before it
 ends. That took 0.3 seconds after two sentences and ten after the Python module.
 Ctrl-C ends it at once.
 
+### Coding agents
+
+`serve` puts the tools of a client into the prompt and returns the calls that the
+model writes. Two recorded requests with 12 and 34 tools produced the same text
+as the official chat template.
+
+On 2026-12-23, three agents worked with `serve --prefix-cache` on AC power and
+next to other programs. OpenCode ran with the default effort and the other two
+with `low`. All four tasks succeeded.
+
+| Agent | Task | First prompt | Later prompts (s) | Whole task (s) |
+| --- | --- | ---: | ---: | ---: |
+| OpenCode 2.5.1 | Fix a bug and run the tests | 12,877 tokens, 57.4 s | 0.3–3.3 | 83 |
+| Another coding agent | Fix the same bug | 8,267 tokens, 39.3 s | 1.4–5.9 | 65 |
+| The same agent | Write a todo program with ten tests | 8,310 tokens, 34.7 s | 0.2–10.5 | 88 |
+| A review agent | Report two bugs in a change | 3,827 tokens, 15.5 s | 0.2–1.1 | 33 |
+
+**Reuse.** The clients sent the calls back word for word, so the next prompt
+reused the reply with its calls. The second agent leaves the reasoning out. The
+worker then processed a reply with reasoning again, which took 10.5 s after a new
+file of 1,109 tokens.
+
+**Title.** OpenCode first asks for a title of the session. This took 9.3 s and
+replaced the cache, so every new session processes its instructions again.
+
+**Arguments.** The schema of a tool does not constrain the model. One of the 24
+calls left out a required parameter. The agent returned an error, and the model
+repeated the call correctly.
+
 ## Historical measurements and limits
 
 - This is the portable text-only model core plus tokenizer, loader and
-  `run`/`bench`/`serve` integration. Tool use, images/video and the full
-  multimodal projectors are not implemented.
+  `run`/`bench`/`serve` integration. Images/video and the full multimodal
+  projectors are not implemented.
 - The BF16 safetensors path materializes weights as f32 and cannot fit a
   production Muse checkpoint in 48 GiB. Two quantized paths fit and were run on
   the M3 Max with `breeze bench --prompt-len 2 --gen-len 1 --runs 1
