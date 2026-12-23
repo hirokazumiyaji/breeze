@@ -34,9 +34,9 @@ Forbid `unsafe` blocks, functions, traits, implementations and unsafe attributes
 
 ## The unsafe exception
 
-`breeze-msl` contains the only first-party `unsafe` block. WGSL has no equivalent of Metal's `simdgroup_matrix`, and wgpu accepts Metal source only through an unsafe call. The [Q4_K prompt kernel](../results/muse_glimmer_model.md#matrix-instructions-for-prefill) needs it.
+`breeze-msl` contains the only first-party `unsafe` block. WGSL has no equivalent of Metal's `simdgroup_matrix`, and wgpu accepts Metal source only through an unsafe call. The [Q4_K prompt kernel](../results/muse_glimmer_model.md#matrix-instructions-for-prefill) and the attention kernel need it.
 
-The crate denies unsafe code except in the function that loads this kernel. All other crates keep `#![forbid(unsafe_code)]`. The source check accepts one `unsafe` in `crates/breeze-msl/src/lib.rs` and rejects a second. The shader ships with the crate, so callers cannot pass their own source. wgpu does not bounds-check it: callers must follow the shape rules documented on the function.
+The crate denies unsafe code except in the private function that loads these kernels. All other crates keep `#![forbid(unsafe_code)]`. The source check accepts one `unsafe` in `crates/breeze-msl/src/lib.rs` and rejects a second. The shaders ship with the crate, so callers cannot pass their own source. wgpu does not bounds-check them: callers must follow the shape rules documented on each function.
 
 ## Enforcement in B01
 

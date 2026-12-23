@@ -15,8 +15,8 @@ struct Position {
 
 @group(0) @binding(0) var<storage, read> qkv: array<f32>;
 @group(0) @binding(1) var<storage, read_write> q_out: array<f32>;
-@group(0) @binding(2) var<storage, read_write> keys: array<f32>;
-@group(0) @binding(3) var<storage, read_write> values: array<f32>;
+@group(0) @binding(2) var<storage, read_write> keys: array<Cached>;
+@group(0) @binding(3) var<storage, read_write> values: array<Cached>;
 @group(0) @binding(4) var<uniform> params: Params;
 @group(0) @binding(5) var<uniform> position_uniform: Position;
 
@@ -33,6 +33,16 @@ fn rope_pair(
     let inverse = 1.0 / pow(theta, frequency);
     let angle = f32(position) * inverse;
     return vec2<f32>(cos(angle), sin(angle));
+}
+
+// attention.metal scores 8 by 8 matrices. A lane holds two neighboring channels
+// of 16 query and key matrices, but one channel of 16 value matrices.
+fn key_slot(channel: u32) -> u32 {
+    return select(channel, channel % 8u / 2u * 32u + channel / 8u * 2u + channel % 2u, TILED);
+}
+
+fn value_slot(channel: u32) -> u32 {
+    return select(channel, channel % 8u * 16u + channel / 8u, TILED);
 }
 
 @compute @workgroup_size(32)
@@ -64,15 +74,15 @@ fn qk_rope_kv(
         let b = second * rotation.x + first * rotation.y;
         if (is_q) {
             let dst = wg.y * params.q_dim + wg.x * dim;
-            q_out[dst + i] = a;
-            q_out[dst + i + half] = b;
+            q_out[dst + key_slot(i)] = a;
+            q_out[dst + key_slot(i + half)] = b;
         } else {
             let cache = (position % params.slots) * params.kv_dim + (wg.x - params.num_heads) * dim;
             let v = base + params.kv_dim;
-            values[cache + i] = qkv[v + i];
-            values[cache + i + half] = qkv[v + i + half];
-            keys[cache + i] = a;
-            keys[cache + i + half] = b;
+            values[cache + value_slot(i)] = Cached(qkv[v + i]);
+            values[cache + value_slot(i + half)] = Cached(qkv[v + i + half]);
+            keys[cache + key_slot(i)] = Cached(a);
+            keys[cache + key_slot(i + half)] = Cached(b);
         }
     }
 }

@@ -127,7 +127,7 @@ fn batched_muse_preserves_causal_history_and_decode() {
 }
 
 #[test]
-fn split_attention_matches_prefill_at_context_limit() {
+fn decode_matches_prefill_at_context_limit() {
     use breeze_cli::muse_gpu::load_muse_gpu;
     use breeze_models::Model;
 
@@ -165,7 +165,7 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
             hidden_size: 256,
             intermediate_size: 512,
             num_hidden_layers: 2,
-            num_attention_heads: 8,
+            num_attention_heads: 16,
             num_key_value_heads: 2,
             head_dim: 128,
             hidden_activation: "silu".into(),
@@ -208,11 +208,11 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
                     post_attention_layernorm: vec![0.2; 256],
                     pre_feedforward_layernorm: vec![0.3; 256],
                     post_feedforward_layernorm: vec![0.4; 256],
-                    q_proj: matrix(1024, 256),
+                    q_proj: matrix(2048, 256),
                     k_proj: matrix(256, 256),
                     v_proj: matrix(256, 256),
-                    attention_gate: matrix(1024, 256),
-                    o_proj: matrix(256, 1024),
+                    attention_gate: matrix(2048, 256),
+                    o_proj: matrix(256, 2048),
                     mlp_gate: matrix(512, 256),
                     mlp_up: matrix(512, 256),
                     mlp_down: matrix(256, 512),
@@ -221,10 +221,10 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
         }
     }
 
-    // Batches above 32 tokens may round to FP16, and later tokens read their KV.
-    const F32_TOLERANCE: f32 = 1e-5;
-    const F16_TOLERANCE: f32 = 4e-4;
-    let assert_close = |a: &[f32], b: &[f32], tolerance: f32, label: &str| {
+    // The KV cache and large batches round to FP16 unless this is off.
+    let f32_only = std::env::var("BREEZE_MUSE_F16_PREFILL").as_deref() == Ok("0");
+    let tolerance = if f32_only { 1e-5 } else { 4e-4 };
+    let assert_close = |a: &[f32], b: &[f32], label: &str| {
         assert_eq!(a.len(), b.len());
         for (a, b) in a.iter().zip(b) {
             assert!((a - b).abs() < tolerance, "{label}: {a} vs {b}");
@@ -235,18 +235,14 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
     let mut device_state = gpu.start().unwrap();
     let mut reference = cpu.start().unwrap();
     let ids: Vec<_> = (0..251).map(|i| (i * 3 + i / 7) % 17).collect();
-    let mut tolerance = F32_TOLERANCE;
     for end in [4, 12, 21, 37, 54, 86, 119, 247, 250, 251] {
         let tokens = &ids[device_state.position()..end];
-        if tokens.len() > 32 {
-            tolerance = F16_TOLERANCE;
-        }
         let actual = gpu.advance(&mut device_state, tokens).unwrap();
         let expected = cpu.advance(&mut reference, tokens).unwrap();
         let label = format!("position {end}");
-        assert_close(actual.values(), expected.values(), tolerance, &label);
+        assert_close(actual.values(), expected.values(), &label);
     }
-    // The sliding layer keeps 514 positions, so this prompt wraps around its ring.
+    // The sliding layer keeps 520 positions, so this prompt wraps around its ring.
     let wrapped: Vec<_> = (0..600).map(|i| (i * 11 + i / 5) % 17).collect();
     let mut whole = gpu.start().unwrap();
     let expected = gpu.advance(&mut whole, &wrapped).unwrap();
@@ -256,13 +252,7 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
         gpu.prefill(&mut device_state, tokens).unwrap();
     }
     let actual = gpu.advance(&mut device_state, last).unwrap();
-    assert_close(
-        actual.values(),
-        expected.values(),
-        F16_TOLERANCE,
-        "wrapped ring",
-    );
-    // Keep both batches above the precision cutoff while exercising each tile boundary.
+    assert_close(actual.values(), expected.values(), "wrapped ring");
     let mut whole = gpu.start().unwrap();
     let full = gpu.advance(&mut whole, &ids[..128]).unwrap();
     for split in [33, 40, 41, 48, 49, 64, 65, 72, 73, 80, 81] {
@@ -271,7 +261,7 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
         let tail = gpu.advance(&mut state, &ids[split..128]).unwrap();
         // Rounding depends on the position in a 64-token tile and on the batch size.
         let label = format!("split at {split}");
-        assert_close(tail.values(), full.values(), F16_TOLERANCE, &label);
+        assert_close(tail.values(), full.values(), &label);
     }
     let long: Vec<_> = (0..320).map(|i| (i * 5 + i / 11) % 17).collect();
     for length in [257, 300, 320] {
