@@ -90,8 +90,8 @@
   adds the sums, normalizes and applies the output gate. Heads that do not have
   128 channels, or KV heads that do not serve a multiple of eight query heads, use
   a plain WGSL kernel.
-- On intermediate prompt batches, the last layer stops after storing its
-  keys and values. Only the final batch needs its attention, output projection
+- On intermediate prompt batches, the last layer only computes its keys and
+  values. Only the final batch needs its attention, output projection
   and MLP. Only the final position needs the vocabulary projection and CPU
   readback. Cancellation checks occur between batches.
 - The CPU maps the logits buffer directly. Greedy inference scans the full
@@ -180,12 +180,12 @@ sampling. The effective weight bandwidth below is inferred from throughput.
 one-based position in the entire prompt. The latter covers query-key and weighted
 value products for 13 full and 39 sliding layers. For each intermediate
 batch, subtract the last layer's attention products and the cost of
-`H × (Q + 3F)` output and MLP weights. The fused input projection still
-computes all its rows. For each batch, take the larger of the ideal
+`H × (3Q + 3F)` query, gate, output and MLP weights. For each batch, take the larger of the ideal
 one-read weight time and the FP32 time. Add the vocabulary projection
 once per prompt. This assumes perfect reuse across the batch and omits
-work on padded positions. At 2,048 tokens the current estimate is 103.53
-TFLOP and 278.85 tok/s. Measurements below from before the 512-token batches
+work on padded positions. At 2,048 tokens the current estimate is 103.37
+TFLOP and 279.30 tok/s. It was 103.53 TFLOP while the last layer still
+computed its queries. Measurements below from before the 512-token batches
 used 128 (12.81 TFLOP and 281.36 tok/s at 256 tokens). The earliest ones also
 used all layers for every position and a readout per 128 tokens including the
 tail (12.92 TFLOP and 278.41 tok/s at 256 tokens).

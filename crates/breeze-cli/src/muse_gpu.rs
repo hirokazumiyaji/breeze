@@ -4,7 +4,9 @@ use std::future::Future;
 use std::io::Read;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::mpsc::TryRecvError;
 use std::task::{Context, Poll, Wake, Waker};
+use std::time::Duration;
 
 use breeze_models::muse_glimmer::config::{LayerType, MuseGlimmerConfig};
 use breeze_models::muse_glimmer::weights::{MuseLayerWeights, MuseMatrix, MuseWeights};
@@ -17,6 +19,8 @@ use crate::muse_metal::AffineMatrix;
 use crate::muse_tokenizer::MuseTokenizer;
 use breeze_msl::AttentionLayout;
 
+// PollType::Wait checks once per millisecond, which delays every token.
+const POLL_INTERVAL: Duration = Duration::from_micros(20);
 // Checking one token takes almost as long as checking a tile of eight.
 const VERIFY_BATCH: usize = 8;
 const ATTENTION_TILE: u32 = 8;
@@ -222,6 +226,18 @@ fn make_bind_group<'a>(
     })
 }
 
+/// Binds the buffers in the order of their binding numbers.
+fn bind_buffers(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffers: &[&wgpu::Buffer],
+) -> wgpu::BindGroup {
+    let numbered = (0..)
+        .zip(buffers)
+        .map(|(number, buffer)| binding(number, buffer));
+    make_bind_group(device, layout, &numbered.collect::<Vec<_>>())
+}
+
 /// Puts each two neighboring columns of the four 8-column groups side by side.
 fn column_pairs(codes: &[u8; 32]) -> [[[u8; 2]; 8]; 2] {
     let pairs = codes.as_chunks::<2>().0;
@@ -235,8 +251,8 @@ struct Projection {
     pack: wgpu::BindGroup,
     packed: wgpu::BindGroup,
     whole: wgpu::BindGroup,
-    // Single tokens run in chunks. Each has its own row count.
-    chunks: Vec<(wgpu::BindGroup, u32)>,
+    // Single tokens run in chunks. Each has a first row and a row count.
+    chunks: Vec<(wgpu::BindGroup, u32, u32)>,
 }
 
 impl Projection {
@@ -353,7 +369,7 @@ impl Projection {
             .step_by(max_rows)
             .map(|first| {
                 let count = max_rows.min(rows - first);
-                (bind(input, first, count), count as u32)
+                (bind(input, first, count), first as u32, count as u32)
             })
             .collect();
         let params = create_buffer(
@@ -580,6 +596,7 @@ fn create_pipelines(
             storage_entry(3, false),
             uniform_entry(4),
             uniform_entry(5),
+            storage_entry(6, true),
         ],
     );
     let f16_cache = f16 && tiled;
@@ -664,6 +681,16 @@ fn uniform_bytes(values: &[u32]) -> Vec<u8> {
     bytes
 }
 
+fn uniform_buffer(device: &wgpu::Device, queue: &wgpu::Queue, values: &[u32]) -> wgpu::Buffer {
+    create_buffer(
+        device,
+        queue,
+        values.len() * 4,
+        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        &uniform_bytes(values),
+    )
+}
+
 struct Shared {
     hidden0: wgpu::Buffer,
     hidden1: wgpu::Buffer,
@@ -709,6 +736,8 @@ struct GpuRunner {
     silu_bind: wgpu::BindGroup,
     num_heads: usize,
     num_kv_heads: usize,
+    /// Leading rows of each `qkv` projection that hold keys and values.
+    kv_rows: u32,
     intermediate: usize,
 }
 
@@ -920,7 +949,9 @@ impl GpuRunner {
             &shared.normed,
             &shared.input_norm_params,
         );
-        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+        let mut qk_weights = vec![config.qk_scale_factor(); head_dim];
+        qk_weights.resize(2 * head_dim, 1.0);
+        let qk_weights = upload_f32(&device, &queue, &qk_weights);
         let project =
             |matrices: &[&MuseMatrix], columns, input: &wgpu::Buffer, output: &wgpu::Buffer| {
                 Projection::new(
@@ -977,7 +1008,7 @@ impl GpuRunner {
                     ),
                 };
                 let qkv_op = project(
-                    &[&q_proj, &k_proj, &v_proj, &attention_gate],
+                    &[&k_proj, &v_proj, &q_proj, &attention_gate],
                     hidden,
                     &shared.normed,
                     &shared.qkv,
@@ -996,75 +1027,22 @@ impl GpuRunner {
                 } else {
                     capacity
                 };
-                let slots = kv_slots(window, capacity, prefix_cache);
-                let kv_bytes = slots * kv_dim * if pipelines.f16_cache { 2 } else { 4 };
-                let keys = create_buffer(&device, &queue, kv_bytes, storage_usage(), &[]);
-                let values = create_buffer(&device, &queue, kv_bytes, storage_usage(), &[]);
-                let mut qk_params = Vec::with_capacity(32);
-                for value in [
-                    head_dim as u32,
-                    num_heads as u32,
-                    slots as u32,
-                    q_dim as u32,
-                    kv_dim as u32,
-                    config.qk_scale_factor().to_bits(),
-                    config.layer_rope_theta()[index].to_bits(),
-                    config.rms_norm_eps().to_bits(),
-                ] {
-                    qk_params.extend_from_slice(&value.to_le_bytes());
-                }
-                let qk_params = create_buffer(
-                    &device,
-                    &queue,
-                    32,
-                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    &qk_params,
-                );
-                let mut attn_params = Vec::with_capacity(32);
-                for value in [
-                    head_dim as u32,
-                    num_heads as u32,
-                    num_kv_heads as u32,
-                    window as u32,
-                    slots as u32,
-                    kv_dim as u32,
-                    q_dim as u32,
-                    scale.to_bits(),
-                ] {
-                    attn_params.extend_from_slice(&value.to_le_bytes());
-                }
-                let attn_params = create_buffer(
-                    &device,
-                    &queue,
-                    32,
-                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    &attn_params,
-                );
-                let qk_entries = [
-                    binding(0, &shared.qkv),
-                    binding(1, &shared.q_out),
-                    binding(2, &keys),
-                    binding(3, &values),
-                    binding(4, &qk_params),
-                    binding(5, &shared.position),
-                ];
-                let qk_bind = make_bind_group(&device, &pipelines.qk_layout, &qk_entries);
-                let attn_entries = [
-                    binding(0, &shared.q_out),
-                    binding(1, &keys),
-                    binding(2, &values),
-                    binding(3, &shared.qkv),
-                    binding(4, &shared.attention),
-                    binding(5, &attn_params),
-                    binding(6, &shared.position),
-                ];
-                let attention_bind =
-                    make_bind_group(&device, &pipelines.attn_layout, &attn_entries);
+                let heads = HeadLayout {
+                    qkv: &shared.qkv,
+                    stride: qkv_len,
+                    qk_weights: &qk_weights,
+                    kv_heads: num_kv_heads,
+                    window,
+                    slots: kv_slots(window, capacity, prefix_cache),
+                    theta: config.layer_rope_theta()[index],
+                };
+                let [qk, attention] =
+                    bind_heads(&device, &queue, &pipelines, &shared, config, &heads);
                 Ok(LayerGpu {
                     attn_norms,
                     ffn_norms,
-                    qk: qk_bind,
-                    attention: attention_bind,
+                    qk,
+                    attention,
                     qkv: qkv_op,
                     o_proj: o_proj_op,
                     mlp_gate_up: gate_up_op,
@@ -1098,9 +1076,88 @@ impl GpuRunner {
             silu_bind,
             num_heads,
             num_kv_heads,
+            kv_rows: 2 * kv_dim as u32,
             intermediate,
         })
     }
+}
+
+/// Where one layer finds its projected heads and how it caches them.
+struct HeadLayout<'a> {
+    qkv: &'a wgpu::Buffer,
+    /// Floats per token in `qkv`.
+    stride: usize,
+    qk_weights: &'a wgpu::Buffer,
+    kv_heads: usize,
+    window: usize,
+    slots: usize,
+    theta: f32,
+}
+
+/// Creates the KV cache of one layer. Binds it to the kernels that write and read it.
+fn bind_heads(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipelines: &Pipelines,
+    shared: &Shared,
+    config: &MuseGlimmerConfig,
+    heads: &HeadLayout<'_>,
+) -> [wgpu::BindGroup; 2] {
+    let head_dim = config.head_dim();
+    let q_dim = config.num_attention_heads() * head_dim;
+    let kv_dim = heads.kv_heads * head_dim;
+    let bytes = heads.slots * kv_dim * if pipelines.f16_cache { 2 } else { 4 };
+    let keys = create_buffer(device, queue, bytes, storage_usage(), &[]);
+    let values = create_buffer(device, queue, bytes, storage_usage(), &[]);
+    let qk_params = uniform_buffer(
+        device,
+        queue,
+        &[
+            head_dim as u32,
+            heads.slots as u32,
+            q_dim as u32,
+            kv_dim as u32,
+            heads.stride as u32,
+            heads.theta.to_bits(),
+            config.rms_norm_eps().to_bits(),
+        ],
+    );
+    let attention_params = uniform_buffer(
+        device,
+        queue,
+        &[
+            head_dim as u32,
+            config.num_attention_heads() as u32,
+            heads.kv_heads as u32,
+            heads.window as u32,
+            heads.slots as u32,
+            kv_dim as u32,
+            q_dim as u32,
+            (head_dim as f32).sqrt().recip().to_bits(),
+        ],
+    );
+    let qk = [
+        heads.qkv,
+        &shared.q_out,
+        &keys,
+        &values,
+        &qk_params,
+        &shared.position,
+        heads.qk_weights,
+    ];
+    let attention = [
+        &shared.q_out,
+        &keys,
+        &values,
+        heads.qkv,
+        &shared.attention,
+        &attention_params,
+        &shared.position,
+    ];
+    [
+        bind_buffers(device, &pipelines.qk_layout, &qk),
+        bind_buffers(device, &pipelines.attn_layout, &attention),
+    ]
 }
 
 fn kv_slots(window: usize, capacity: usize, prefix_cache: bool) -> usize {
@@ -1127,14 +1184,29 @@ fn record_pass(
 }
 
 fn record_op(pass: &mut wgpu::ComputePass<'_>, pipelines: &Pipelines, op: &Projection, batch: u32) {
+    record_rows(pass, pipelines, op, op.rows, batch);
+}
+
+/// Computes only the first `rows` outputs of a projection.
+fn record_rows(
+    pass: &mut wgpu::ComputePass<'_>,
+    pipelines: &Pipelines,
+    op: &Projection,
+    rows: u32,
+    batch: u32,
+) {
+    let chunks = op.chunks.iter().filter_map(|(bind, first, count)| {
+        let count = rows.saturating_sub(*first).min(*count);
+        (count > 0).then_some((bind, count))
+    });
     if !pipelines.native {
         let (pipeline, tile) = if batch < 4 {
             (&pipelines.decode, 1)
         } else {
             (&pipelines.prefill, AFFINE_TILE)
         };
-        for (bind, count) in &op.chunks {
-            record_pass(pass, pipeline, bind, *count, batch.div_ceil(tile));
+        for (bind, count) in chunks {
+            record_pass(pass, pipeline, bind, count, batch.div_ceil(tile));
         }
         return;
     }
@@ -1147,18 +1219,18 @@ fn record_op(pass: &mut wgpu::ComputePass<'_>, pipelines: &Pipelines, op: &Proje
         let tiles = batch.div_ceil(PROMPT_TILE as u32);
         let groups = tiles * PROMPT_TILE as u32 / 8;
         record_pass(pass, &prompt.pack, &op.pack, op.columns / 256, groups);
-        record_pass(pass, &prompt.tile, &op.packed, op.rows / tile_rows, tiles);
+        record_pass(pass, &prompt.tile, &op.packed, rows / tile_rows, tiles);
         return;
     }
     if batch > 1 {
-        let groups = op.rows.div_ceil(Q4K_BATCH_ROWS);
+        let groups = rows.div_ceil(Q4K_BATCH_ROWS);
         let tiles = batch.div_ceil(Q4K_BATCH_TOKENS);
         record_pass(pass, &pipelines.q4k_batch, &op.whole, groups, tiles);
         return;
     }
     let decode = &pipelines.q4k_decode;
-    for (bind, count) in &op.chunks {
-        let (pipeline, rows_per_group) = if *count > Q4K_CHUNK_ROWS as u32 / 2 {
+    for (bind, count) in chunks {
+        let (pipeline, rows_per_group) = if count > Q4K_CHUNK_ROWS as u32 / 2 {
             (&decode.tall, tile_rows)
         } else if op.wide {
             (&decode.wide, 32)
@@ -1170,18 +1242,25 @@ fn record_op(pass: &mut wgpu::ComputePass<'_>, pipelines: &Pipelines, op: &Proje
 }
 
 impl GpuRunner {
+    fn poll(&self) -> Result<wgpu::PollStatus, BackendError> {
+        self.device
+            .poll(wgpu::PollType::Poll)
+            .map_err(|error| BackendError::Io(format!("Metal poll failed: {error}")))
+    }
+
     fn wait(&self) -> Result<(), BackendError> {
-        // PollType::Wait checks once per millisecond, which delays every token.
-        loop {
-            let status = self
-                .device
-                .poll(wgpu::PollType::Poll)
-                .map_err(|error| BackendError::Io(format!("Metal poll failed: {error}")))?;
-            if status.is_queue_empty() {
-                return Ok(());
-            }
-            std::thread::sleep(std::time::Duration::from_micros(20));
+        while !self.poll()?.is_queue_empty() {
+            std::thread::sleep(POLL_INTERVAL);
         }
+        Ok(())
+    }
+
+    fn submit(&self, record: impl FnOnce(&mut wgpu::ComputePass<'_>)) {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        record(&mut pass);
+        drop(pass);
+        self.queue.submit(Some(encoder.finish()));
     }
 
     fn advance_hidden(
@@ -1198,75 +1277,84 @@ impl GpuRunner {
             &uniform_bytes(&[position as u32, batch, Attention::splits(batch)]),
         );
         let heads = self.num_heads as u32;
-        let qk_groups = heads + self.num_kv_heads as u32;
+        let kv_heads = self.num_kv_heads as u32;
         let silu_groups = (self.intermediate as u32).div_ceil(256);
         let p = &self.pipelines;
         let layer_count = self.layers.len();
         // The GPU starts on the first layer while the CPU records the others.
         for part in [0..1, 1..layer_count] {
             let is_tail = part.start == 1;
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("breeze-muse-gpu-batch"),
-                });
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("breeze-muse-gpu-batch"),
-                timestamp_writes: None,
-            });
-            if !is_tail {
-                record_pass(&mut pass, &p.norm, &self.first_norm, 1, batch);
-            }
-            for index in part {
-                let layer = &self.layers[index];
-                let is_last = index + 1 == layer_count;
-                record_op(&mut pass, p, &layer.qkv, batch);
-                record_pass(&mut pass, &p.qk, &layer.qk, qk_groups, batch);
-                // Later positions only need the last layer's cached keys and values.
-                if outputs == 0 && is_last {
-                    break;
+            self.submit(|pass| {
+                if !is_tail {
+                    record_pass(pass, &p.norm, &self.first_norm, 1, batch);
                 }
-                p.attention
-                    .record(&mut pass, &layer.attention, heads, batch);
-                record_op(&mut pass, p, &layer.o_proj, batch);
-                record_pass(&mut pass, &p.norm_pair, &layer.attn_norms, 1, batch);
-                record_op(&mut pass, p, &layer.mlp_gate_up, batch);
-                record_pass(&mut pass, &p.silu, &self.silu_bind, silu_groups, batch);
-                record_op(&mut pass, p, &layer.mlp_down, batch);
-                let norms = if is_last { &p.norm } else { &p.norm_pair };
-                record_pass(&mut pass, norms, &layer.ffn_norms, 1, batch);
-            }
-            if is_tail && outputs != 0 {
-                record_pass(&mut pass, &p.norm, &self.final_norm, 1, outputs);
-                record_op(&mut pass, p, &self.lm_head, outputs);
-            }
-            drop(pass);
-            self.queue.submit(Some(encoder.finish()));
+                for index in part {
+                    let layer = &self.layers[index];
+                    let is_last = index + 1 == layer_count;
+                    // Later positions only need the last layer's cached keys and values.
+                    if outputs == 0 && is_last {
+                        record_rows(pass, p, &layer.qkv, self.kv_rows, batch);
+                        record_pass(pass, &p.qk, &layer.qk, kv_heads, batch);
+                        return;
+                    }
+                    record_op(pass, p, &layer.qkv, batch);
+                    record_pass(pass, &p.qk, &layer.qk, heads + kv_heads, batch);
+                    p.attention.record(pass, &layer.attention, heads, batch);
+                    record_op(pass, p, &layer.o_proj, batch);
+                    record_pass(pass, &p.norm_pair, &layer.attn_norms, 1, batch);
+                    record_op(pass, p, &layer.mlp_gate_up, batch);
+                    record_pass(pass, &p.silu, &self.silu_bind, silu_groups, batch);
+                    record_op(pass, p, &layer.mlp_down, batch);
+                    let norms = if is_last { &p.norm } else { &p.norm_pair };
+                    record_pass(pass, norms, &layer.ffn_norms, 1, batch);
+                }
+                if is_tail && outputs != 0 {
+                    record_pass(pass, &p.norm, &self.final_norm, 1, outputs);
+                    record_op(pass, p, &self.lm_head, outputs);
+                }
+            });
         }
         if outputs == 0 {
             return Ok(Vec::new());
         }
-        let size = self.shared.logits.size() / VERIFY_BATCH as u64 * u64::from(outputs);
-        let slice = self.shared.logits.slice(..size);
+        self.read_logits(outputs)
+    }
+
+    fn read_logits(&self, rows: u32) -> Result<Vec<f32>, BackendError> {
+        let logits = &self.shared.logits;
+        let row = logits.size() / VERIFY_BATCH as u64;
+        self.read(logits, row * u64::from(rows))
+    }
+
+    fn read(&self, buffer: &wgpu::Buffer, size: u64) -> Result<Vec<f32>, BackendError> {
+        let slice = buffer.slice(..size);
         let (sender, receiver) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-        self.wait()?;
-        let result = receiver
-            .recv()
-            .map_err(|_| BackendError::Io(String::from("Metal readback callback dropped")))?;
+        let result = loop {
+            self.poll()?;
+            match receiver.try_recv() {
+                Ok(result) => break result,
+                Err(TryRecvError::Empty) => std::thread::sleep(POLL_INTERVAL),
+                Err(TryRecvError::Disconnected) => {
+                    return Err(BackendError::Io(String::from(
+                        "Metal readback callback dropped",
+                    )));
+                }
+            }
+        };
         result.map_err(|error| BackendError::Io(format!("Metal map failed: {error}")))?;
         let data = slice.get_mapped_range();
-        let logits = data
+        let values = data
             .as_chunks::<4>()
             .0
             .iter()
             .map(|bytes| f32::from_le_bytes(*bytes))
             .collect();
         drop(data);
-        self.shared.logits.unmap();
-        Ok(logits)
+        buffer.unmap();
+        Ok(values)
     }
 }
 
