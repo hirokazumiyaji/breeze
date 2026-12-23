@@ -124,7 +124,9 @@ fn greedy_error(error: ModelError) -> GenerateError {
 pub trait StateCursor {
     fn cursor(&self) -> usize;
 
-    fn resume_prompt(&mut self, _previous: &[u32], _prompt: &[u32]) -> bool {
+    /// Go on after this many tokens of the last request. False if the model
+    /// does not keep them.
+    fn resume(&mut self, _position: usize) -> bool {
         false
     }
 }
@@ -154,8 +156,8 @@ impl StateCursor for crate::muse_gpu::MuseGpuState {
         self.position()
     }
 
-    fn resume_prompt(&mut self, previous: &[u32], prompt: &[u32]) -> bool {
-        self.reuse_prefix(previous, prompt)
+    fn resume(&mut self, position: usize) -> bool {
+        self.resume_at(position)
     }
 }
 
@@ -602,6 +604,7 @@ pub fn generate_constrained_verified<M: Model>(
 pub struct Worker<M: Model> {
     model: M,
     previous_prompt: Vec<u32>,
+    previous_reply: Vec<u32>,
     first_prediction: Option<u32>,
 }
 
@@ -613,8 +616,20 @@ where
         Self {
             model,
             previous_prompt: Vec::new(),
+            previous_reply: Vec::new(),
             first_prediction: None,
         }
+    }
+
+    /// How many tokens at the start of the prompt the last request has left in
+    /// the KV cache. A changed prompt starts at a tile, see `next_batch`.
+    fn reusable(&self, prompt: &[u32]) -> usize {
+        if self.previous_prompt == prompt {
+            return prompt.len();
+        }
+        let previous = self.previous_prompt.iter().chain(&self.previous_reply);
+        let shared = previous.zip(prompt).take_while(|(a, b)| a == b).count();
+        shared.min(prompt.len().saturating_sub(1)) / PROMPT_TILE * PROMPT_TILE
     }
 
     pub fn run(
@@ -642,9 +657,10 @@ where
         };
         let result = (|| {
             let mut state = self.model.start()?;
-            let reusable = state.resume_prompt(&self.previous_prompt, prompt);
+            let reusable = state.resume(self.reusable(prompt));
             let cached = state.cursor();
             self.previous_prompt.clear();
+            self.previous_reply.clear();
             let input = GreedyInput {
                 prompt,
                 cached,
@@ -661,6 +677,10 @@ where
             )?;
             if reusable {
                 self.previous_prompt.extend_from_slice(prompt);
+                // The model never reads the last token of a reply that reaches its limit.
+                let read = state.cursor() - prompt.len();
+                self.previous_reply
+                    .extend(generated.tokens.iter().take(read));
                 self.first_prediction = generated.tokens.first().copied().or(generated.stop_token);
                 timings.cached_prompt_tokens = cached;
             }
@@ -712,6 +732,7 @@ where
 
     pub fn model(&mut self) -> &mut M {
         self.previous_prompt.clear();
+        self.previous_reply.clear();
         self.first_prediction = None;
         &mut self.model
     }

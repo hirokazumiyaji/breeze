@@ -1403,32 +1403,21 @@ pub struct MuseGpuModel {
     embed: MuseMatrix,
     runner: GpuRunner,
     capacity: usize,
-    prefix_block: Option<usize>,
+    prefix_cache: bool,
 }
 
 /// Recurrent state for the GPU runner (KV caches live on the GPU).
 pub struct MuseGpuState {
     position: usize,
-    prefix_block: Option<usize>,
+    prefix_cache: bool,
 }
 
 impl MuseGpuState {
-    pub(crate) fn reuse_prefix(&mut self, previous: &[u32], prompt: &[u32]) -> bool {
-        let Some(block) = self.prefix_block else {
-            return false;
-        };
-        self.position = if previous == prompt {
-            prompt.len()
-        } else {
-            let shared = previous
-                .iter()
-                .zip(prompt)
-                .take(prompt.len().saturating_sub(1))
-                .take_while(|(a, b)| a == b)
-                .count();
-            shared / block * block
-        };
-        true
+    pub(crate) fn resume_at(&mut self, position: usize) -> bool {
+        if self.prefix_cache {
+            self.position = position;
+        }
+        self.prefix_cache
     }
 
     pub fn position(&self) -> usize {
@@ -1490,7 +1479,7 @@ impl MuseGpuModel {
             embed: embed_tokens,
             runner,
             capacity,
-            prefix_block: prefix_cache.then_some(PROMPT_TILE),
+            prefix_cache,
         })
     }
 
@@ -1570,7 +1559,7 @@ impl Model for MuseGpuModel {
     fn start(&mut self) -> Result<Self::State, ModelError> {
         Ok(MuseGpuState {
             position: 0,
-            prefix_block: self.prefix_block,
+            prefix_cache: self.prefix_cache,
         })
     }
 

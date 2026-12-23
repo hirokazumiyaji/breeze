@@ -650,10 +650,10 @@ its entire input length by the time would overstate GPU throughput.
 
 The cache is off by default. The Muse Metal `run` and `serve` workers retain
 the last successful prompt's IDs and first prediction alongside the KV buffers.
-For a changed prompt, they reuse whole matching blocks (128 tokens, or 64 with FP32 prefill) and process
-a nonempty suffix to obtain the next prediction. For an exact match they
-reuse the whole prompt and recheck its prediction against the new stop list.
-No generated suffix is treated as input. A failed or cancelled generation
+For a changed prompt, they reuse whole matching blocks of 64 tokens, also from
+[the reply](#follow-up-questions), and process a nonempty suffix to obtain the
+next prediction. For an exact match they reuse the whole prompt and recheck its
+prediction against the new stop list. A failed or cancelled generation
 invalidates reuse. All requests to the same server share the worker,
 so enable this only for a single trusted user. There is no disk persistence.
 Benchmarks remain independent. Usage counts the entire prompt, including
@@ -1585,6 +1585,38 @@ these tokens:
 
 The answers had 233 to 237 tokens at every level. One request does not show how
 the effort changes the quality.
+
+### Follow-up questions
+
+A chat sends the whole conversation in every turn. With `--prefix-cache`, the
+worker used to reuse the last prompt and process the reply to it again. Now it
+also reuses the reply, whose keys and values are still in the KV cache.
+
+Six chats with two turns ran in `serve` on 2026-12-23, once per build, on AC
+power and next to other programs. The client sent the `reasoning_content` of the
+first reply back. In all six, the second prompt repeated the first prompt and its
+reply token for token.
+
+| Chat | First reply (tokens) | Reused before → after | First token before → after (s) |
+| --- | ---: | ---: | ---: |
+| Rust function | 282 | 128 → 448 | 1.48 → 0.19 |
+| Python function | 1,500 | 128 → 1,664 | 7.37 → 0.16 |
+| Explanation | 1,059 | 128 → 1,216 | 5.48 → 0.17 |
+| Japanese text | 311 | 128 → 448 | 1.98 → 0.31 |
+| Markdown table | 628 | 128 → 768 | 3.97 → 0.31 |
+| JSON | 406 | 128 → 512 | 2.92 → 0.52 |
+
+The rest is the new question and up to 63 tokens before it, because reuse ends at
+a multiple of 64.
+
+**Rounding.** Generation rounds less than the FP16 tiles that process a prompt. A
+follow-up can therefore differ from the same request to a fresh server. Five of
+the six second replies were identical, up to 300 tokens long. The sixth, about
+the Python function, changed after 261 tokens.
+
+**Without the reasoning.** A client that sends back only the answer changes the
+text right after the first prompt. The worker then processes the answer again, as
+before.
 
 ## Historical measurements and limits
 
