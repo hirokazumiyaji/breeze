@@ -56,7 +56,7 @@ fn cached_muse_reports_reuse_and_repeats_the_reply() {
             content: "hello".repeat(40),
             reasoning_content: None,
         }],
-        max_tokens: 12,
+        max_tokens: Some(12),
         stream: true,
         token_limit_field: "max_tokens",
         reasoning_effort: None,

@@ -201,7 +201,7 @@ pub struct RequestMessage {
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<RequestMessage>,
-    pub max_tokens: usize,
+    pub max_tokens: Option<usize>,
     pub stream: bool,
     pub token_limit_field: &'static str,
     pub reasoning_effort: Option<String>,
@@ -364,6 +364,24 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
+fn content_text(content: Option<&JsonValue>) -> Option<String> {
+    match content {
+        None | Some(JsonValue::Null) => Some(String::new()),
+        Some(JsonValue::String(text)) => Some(text.to_string()),
+        Some(JsonValue::Array(parts)) => parts
+            .iter()
+            .map(|part| {
+                let part = part.as_object()?;
+                match part.get("type")?.as_str()? {
+                    "text" => part.get("text")?.as_str(),
+                    _ => None,
+                }
+            })
+            .collect(),
+        Some(_) => None,
+    }
+}
+
 pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest, ApiError> {
     let text = std::str::from_utf8(body)
         .map_err(|_| ApiError::new(400, "invalid_request_error", "body is not UTF-8"))?;
@@ -382,6 +400,8 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
                 | "temperature"
                 | "n"
                 | "stream"
+                | "stream_options"
+                | "prompt_cache_key"
                 | "reasoning_effort"
                 | "breeze_diagnostics"
         ) {
@@ -439,18 +459,17 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
         .get("max_tokens")
         .or_else(|| fields.get("max_completion_tokens"))
     {
-        Some(JsonValue::Number(value)) => value
-            .parse::<usize>()
-            .ok()
-            .filter(|value| *value > 0)
-            .ok_or_else(|| {
+        Some(JsonValue::Number(value)) => {
+            let limit = value.parse::<usize>().ok().filter(|value| *value > 0);
+            Some(limit.ok_or_else(|| {
                 ApiError::new(
                     400,
                     "invalid_request_error",
                     format!("{token_limit_field} must be a positive integer"),
                 )
                 .with_param(token_limit_field)
-            })?,
+            })?)
+        }
         Some(_) => {
             return Err(ApiError::new(
                 400,
@@ -459,7 +478,7 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
             )
             .with_param(token_limit_field));
         }
-        None => 256,
+        None => None,
     };
     let reasoning_effort = match fields.get("reasoning_effort") {
         Some(JsonValue::String(effort)) => Some(effort.to_string()),
@@ -506,7 +525,7 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
     };
     let mut parsed_messages = Vec::new();
     let mut has_turn = false;
-    for (current_index, message) in messages.iter().enumerate() {
+    for message in messages {
         let message_fields = message.as_object().ok_or_else(|| {
             ApiError::new(400, "invalid_request_error", "message must be an object")
                 .with_param("messages")
@@ -534,25 +553,18 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
                 );
             }
         };
-        if matches!(role, "system" | "developer") && current_index != 0 {
+        if matches!(role, "system" | "developer") && has_turn {
             return Err(ApiError::new(
                 400,
                 "invalid_request_error",
-                "system/developer message must be first",
+                "system/developer messages must be first",
             )
             .with_param("messages"));
         }
-        let content = match message_fields.get("content") {
-            Some(JsonValue::String(text)) => text.as_str(),
-            _ => {
-                return Err(ApiError::new(
-                    400,
-                    "invalid_request_error",
-                    "message content must be text",
-                )
-                .with_param("messages"));
-            }
-        };
+        let content = content_text(message_fields.get("content")).ok_or_else(|| {
+            ApiError::new(400, "invalid_request_error", "message content must be text")
+                .with_param("messages")
+        })?;
         if matches!(role, "user" | "assistant") {
             has_turn = true;
         }
@@ -576,7 +588,7 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
         };
         parsed_messages.push(RequestMessage {
             role: role.to_string(),
-            content: content.to_string(),
+            content,
             reasoning_content,
         });
     }

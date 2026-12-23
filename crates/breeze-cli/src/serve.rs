@@ -792,18 +792,21 @@ impl ChatBackend for WorkerBackend {
             prompt.push(token.value());
         }
         let stops: Vec<u32> = stop_token_ids().iter().map(|token| token.value()).collect();
+        let max_tokens = request
+            .max_tokens
+            .unwrap_or_else(|| self.worker.longest_reply(&prompt));
         let mut decoder = Utf8Decoder::new();
         let mut decode_error = None;
-        let result =
-            self.worker
-                .run_stream(&prompt, request.max_tokens, &stops, cancel, &mut |token| {
-                    let mut delta = String::new();
-                    if let Err(error) = decoder.push_token(TokenId::new(token), &mut delta) {
-                        decode_error = Some(error);
-                        return false;
-                    }
-                    delta.is_empty() || emit(OutputEvent::Content(delta))
-                });
+        let result = self
+            .worker
+            .run_stream(&prompt, max_tokens, &stops, cancel, &mut |token| {
+                let mut delta = String::new();
+                if let Err(error) = decoder.push_token(TokenId::new(token), &mut delta) {
+                    decode_error = Some(error);
+                    return false;
+                }
+                delta.is_empty() || emit(OutputEvent::Content(delta))
+            });
         if let Some(error) = decode_error {
             return Err(ApiError::new(500, "internal_error", error.to_string()));
         }
@@ -914,10 +917,13 @@ where
             .iter()
             .map(|token| token.value())
             .collect();
+        let max_tokens = request
+            .max_tokens
+            .unwrap_or_else(|| self.worker.longest_reply(&prompt));
         let result = self.worker.stream_muse(
             &self.tokenizer,
             &prompt,
-            request.max_tokens,
+            max_tokens,
             &stops,
             cancel,
             |text| {
@@ -1262,4 +1268,30 @@ fn requests_choose_how_long_muse_reasons() {
     let error = is_strong(r#","reasoning_effort":"max""#).unwrap_err();
     assert_eq!(error.status, 400);
     assert_eq!(error.param.as_deref(), Some("reasoning_effort"));
+}
+
+#[test]
+fn replies_without_a_limit_may_fill_the_context() {
+    let mut backend = MuseBackend::new_loaded(
+        crate::generate::ScriptedModel::new(|_: &[u32], _| {
+            let mut reply = vec![8, 200_023];
+            reply.resize(9000, 0);
+            reply
+        }),
+        crate::muse_tokenizer::reply_tokenizer(),
+        String::from("muse"),
+    );
+    let mut reply = |content: &str| {
+        let body =
+            format!(r#"{{"model":"muse","messages":[{{"role":"user","content":"{content}"}}]}}"#);
+        let request = parse_chat_request(body.as_bytes(), "muse").unwrap();
+        backend.generate(&request, &AtomicBool::new(false), &mut |_| true)
+    };
+    let completion = reply("a").unwrap();
+    assert_eq!(completion.finish_reason, "length");
+    assert_eq!(completion.usage.total_tokens, 8192);
+    let Err(error) = reply(&"a".repeat(9000)) else {
+        panic!("the prompt does not fit");
+    };
+    assert_eq!(error.code, "context_length_exceeded");
 }
