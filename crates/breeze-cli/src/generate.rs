@@ -624,12 +624,30 @@ where
     /// How many tokens at the start of the prompt the last request has left in
     /// the KV cache. A changed prompt starts at a tile, see `next_batch`.
     fn reusable(&self, prompt: &[u32]) -> usize {
-        if self.previous_prompt == prompt {
+        if self.first_prediction.is_some() && self.previous_prompt == prompt {
             return prompt.len();
         }
         let previous = self.previous_prompt.iter().chain(&self.previous_reply);
         let shared = previous.zip(prompt).take_while(|(a, b)| a == b).count();
         shared.min(prompt.len().saturating_sub(1)) / PROMPT_TILE * PROMPT_TILE
+    }
+
+    /// Process the start of the next prompt before the rest is known. What does
+    /// not fill a tile waits for the prompt.
+    pub fn read_ahead(&mut self, text: &[u32]) -> Result<(), GenerateError> {
+        let mut state = self.model.start()?;
+        if !state.resume(self.reusable(text)) {
+            return Ok(());
+        }
+        self.forget();
+        let end = text.len() / PROMPT_TILE * PROMPT_TILE;
+        while state.cursor() < end {
+            let start = state.cursor();
+            let batch = &text[start..start + next_batch(end - start)];
+            self.model.prefill(&mut state, batch)?;
+        }
+        self.previous_prompt.extend_from_slice(&text[..end]);
+        Ok(())
     }
 
     pub fn run(
@@ -659,13 +677,12 @@ where
             let mut state = self.model.start()?;
             let reusable = state.resume(self.reusable(prompt));
             let cached = state.cursor();
-            self.previous_prompt.clear();
-            self.previous_reply.clear();
             let input = GreedyInput {
                 prompt,
                 cached,
-                first: self.first_prediction.take(),
+                first: self.first_prediction,
             };
+            self.forget();
             let (generated, mut timings) = generate_greedy_timed(
                 &mut self.model,
                 &mut state,
@@ -731,10 +748,14 @@ where
     }
 
     pub fn model(&mut self) -> &mut M {
+        self.forget();
+        &mut self.model
+    }
+
+    fn forget(&mut self) {
         self.previous_prompt.clear();
         self.previous_reply.clear();
         self.first_prediction = None;
-        &mut self.model
     }
 }
 
@@ -747,26 +768,47 @@ fn lookup_copies_the_latest_text_after_the_longest_match() {
     assert_eq!(lookup(&text[..9], 8), (0, vec![8]));
 }
 
-/// Replies to a prompt with the tokens that the function returns for it.
+/// Replies to a prompt with the tokens that the function returns for it and for
+/// the number of its tokens that were cached.
 #[cfg(test)]
-pub(crate) struct ScriptedModel<F>(pub(crate) F);
+pub(crate) struct ScriptedModel<F> {
+    script: F,
+    cache: Vec<u32>,
+}
+
+#[cfg(test)]
+impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
+    pub(crate) fn new(script: F) -> Self {
+        Self {
+            script,
+            cache: Vec::new(),
+        }
+    }
+}
 
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct ScriptedState {
-    ids: Vec<u32>,
+    position: usize,
+    cached: usize,
     reply: Option<std::vec::IntoIter<u32>>,
 }
 
 #[cfg(test)]
 impl StateCursor for ScriptedState {
     fn cursor(&self) -> usize {
-        self.ids.len()
+        self.position
+    }
+
+    fn resume(&mut self, position: usize) -> bool {
+        self.position = position;
+        self.cached = position;
+        true
     }
 }
 
 #[cfg(test)]
-impl<F: FnMut(&[u32]) -> Vec<u32>> Model for ScriptedModel<F> {
+impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
     type State = ScriptedState;
 
     fn start(&mut self) -> Result<ScriptedState, ModelError> {
@@ -782,15 +824,17 @@ impl<F: FnMut(&[u32]) -> Vec<u32>> Model for ScriptedModel<F> {
         state: &mut ScriptedState,
         ids: &[u32],
     ) -> Result<u32, ModelError> {
-        state.ids.extend_from_slice(ids);
+        self.prefill(state, ids)?;
         let reply = state
             .reply
-            .get_or_insert_with(|| (self.0)(&state.ids).into_iter());
+            .get_or_insert_with(|| (self.script)(&self.cache, state.cached).into_iter());
         Ok(reply.next().unwrap_or(crate::muse_tokenizer::MUSE_EOT_ID))
     }
 
     fn prefill(&mut self, state: &mut ScriptedState, ids: &[u32]) -> Result<(), ModelError> {
-        state.ids.extend_from_slice(ids);
+        self.cache.truncate(state.position);
+        self.cache.extend_from_slice(ids);
+        state.position += ids.len();
         Ok(())
     }
 

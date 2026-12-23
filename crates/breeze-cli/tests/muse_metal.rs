@@ -338,6 +338,27 @@ fn follow_ups_reuse_the_reply_that_they_repeat() {
 }
 
 #[test]
+fn a_prompt_goes_on_after_the_tiles_that_were_read_ahead() {
+    use std::sync::atomic::AtomicBool;
+
+    let cancel = AtomicBool::new(false);
+    let ids: Vec<_> = (0..256).map(|i| (i * 7 + i / 3) % 14).collect();
+    let expected = fixture_worker(false).run(&ids, 5, &[], &cancel).unwrap();
+    for (prefix_cache, hit) in [(false, 0), (true, 192)] {
+        let mut worker = fixture_worker(prefix_cache);
+        for end in [250, ids.len()] {
+            worker.run(&ids[..100], 100, &[], &cancel).unwrap();
+            worker.read_ahead(&ids[..end]).unwrap();
+            let (out, timing) = worker
+                .run_stream(&ids, 5, &[], &cancel, &mut |_| true)
+                .unwrap();
+            assert_eq!(timing.cached_prompt_tokens, hit);
+            assert_eq!(out.tokens, expected.tokens);
+        }
+    }
+}
+
+#[test]
 fn cached_prompt_reuses_exact_hits_and_complete_matching_batches() {
     use breeze_cli::generate::GenerateError;
     use std::sync::atomic::AtomicBool;

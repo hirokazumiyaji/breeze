@@ -1618,6 +1618,22 @@ the Python function, changed after 261 tokens.
 text right after the first prompt. The worker then processes the answer again, as
 before.
 
+**Chats with `run`.** These leave the reasoning out, too. With `--prefix-cache`,
+the chat now processes an answer right after printing it, while the user reads.
+It processes whole tiles only, so that predictions stay those of a fresh prompt.
+Two chats produced the same reasoning and answers as before.
+
+| Chat, `--reasoning-effort low` | Answer (characters) | Pause (s) | First output before → after (s) |
+| --- | ---: | ---: | ---: |
+| Rust function | 749 | 5 | 1.68 → 0.57 |
+| Explanation | 1,156 | 5 | 1.74 → 0.50 |
+| Python module | 10,376 | 15 | 11.85 → 0.63 |
+
+A question that comes too early waits for the rest: 5.9 seconds for the Python
+module after a pause of six. The chat also processes its last answer before it
+ends. That took 0.3 seconds after two sentences and ten after the Python module.
+Ctrl-C ends it at once.
+
 ## Historical measurements and limits
 
 - This is the portable text-only model core plus tokenizer, loader and

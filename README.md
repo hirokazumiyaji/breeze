@@ -56,6 +56,8 @@ Put stable instructions and source files first, then the changing question. With
 
 Clients of `serve` should send the `reasoning_content` of earlier replies back. A reply matches only with its reasoning, and [follow-up questions](docs/results/muse_glimmer_model.md#follow-up-questions) then started to answer after 0.2 to 0.5 instead of 1.5 to 7.4 seconds. A reused reply rounds differently from a fresh prompt, which can change predictions.
 
+A chat with `run` leaves the reasoning out. With `--prefix-cache`, it processes each answer right after printing it, while you read. The next reply then began after 0.5 to 0.6 instead of 1.7 to 11.8 seconds.
+
 ## Implementation rules
 
 - Keep domain logic and model math in `no_std` crates. Isolate files, threads, networking and GPU access in host adapters.
