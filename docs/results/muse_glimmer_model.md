@@ -94,6 +94,11 @@
   values. Only the final batch needs its attention, output projection
   and MLP. Only the final position needs the vocabulary projection and CPU
   readback. Cancellation checks occur between batches.
+- A [DFlash2 draft model](#dflash2-draft-model) in a `dflash-*.gguf` file next to
+  the model guesses seven tokens per pass. `muse_draft.rs` holds its weights and
+  the selector, and `muse_gpu/draft.rs` runs it on the kernels and buffers of its
+  target. Its KV cache adds 50 MiB, or 0.63 GiB with `--prefix-cache` at 32,768
+  positions.
 - The CPU maps the logits buffer directly. Greedy inference scans the full
   valid vocabulary and applies the monotonic softcap to new maxima. Comparing
   the transformed scores preserves the first ID on rounded ties. The full
@@ -134,6 +139,9 @@
   match, edits on either side of a batch boundary, a shortened input,
   cancellation, external model access and context overflow. Streaming
   tests cover multi-token UTF-8 and cache accounting in diagnostics.
+- `muse_draft` writes a tiny model and a draft model to GGUF files. The draft model
+  must load with its BF16 matrices converted, follow its context independently of
+  the batch sizes, and leave the generated tokens unchanged.
 - The portable reference test uses 4 layers, hidden 16, 4 Q heads, 2 KV heads, head width 4,
   intermediate 24, vocab 32 and window 3; expected logits are stored in the test
   from the Python reference.
@@ -1504,6 +1512,62 @@ from the first to the last output, and generation without drafts 23.1. The gain
 over no drafts depends on repetition, from 5% for an essay to 6.9 times for
 explaining a shader. Nine of the ten outputs matched generation without drafts
 token for token.
+
+### DFlash2 draft model
+
+A DFlash2 model guesses the next seven tokens in one pass, and one pass through
+Muse then checks all of them. The [file for this
+model](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) has five layers. It
+reads the hidden states that enter five layers of Muse and shares the embeddings
+and the output head. A selector picks each guess by its score and by how well it
+follows the guess before it.
+
+Breeze loads the `dflash-*.gguf` file in the model directory. A copy still goes
+first when at least eight tokens match, because it costs nothing and was right as
+often as the draft model in replays of recorded outputs.
+
+Greedy generation of up to 512 tokens in tok/s ([values](muse_drafts.csv)). The
+last line divides all tokens by the total time:
+
+| Prompt | Breeze, no drafts | Breeze, copies | Breeze, copies and DFlash2 | llama.cpp, no drafts | llama.cpp, `ngram-mod` | llama.cpp, DFlash2 | llama.cpp, both |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Commit message for a diff | 23.0 | 33.9 | 67.7 | 22.5 | 22.5 | 41.1 | 40.4 |
+| Rename a function in a file | 23.0 | 33.0 | 63.9 | 22.5 | 22.4 | 38.0 | 36.4 |
+| Explain a shader | 23.0 | 159.8 | 156.2 | 22.6 | 102.1 | 85.1 | 118.9 |
+| Change a shader | 23.0 | 44.6 | 81.5 | 22.6 | 24.8 | 50.2 | 43.3 |
+| Rust ownership, in Japanese | 23.2 | 25.6 | 47.3 | 22.9 | 22.9 | 30.6 | 30.6 |
+| Merge function in Rust | 23.2 | 31.1 | 85.0 | 22.9 | 22.8 | 54.5 | 52.2 |
+| French Revolution | 23.2 | 24.3 | 50.9 | 22.9 | 22.9 | 31.9 | 31.8 |
+| Log parser in Python | 23.1 | 25.4 | 51.6 | 22.9 | 22.9 | 32.4 | 32.3 |
+| Database schema and queries | 23.1 | 25.7 | 48.6 | 22.9 | 22.9 | 30.7 | 30.6 |
+| Tests for a Rust file | 23.0 | 24.6 | 52.6 | 22.2 | 22.2 | 33.7 | 33.7 |
+| **All** | **23.1** | **31.3** | **62.3** | **22.7** | **24.8** | **38.8** | **38.4** |
+
+llama.cpp is build 13496 with `--spec-draft-n-max 7`, its fastest setting on three
+of the prompts among 2, 3, 4, 5, 7, 10 and 15. Breeze generates 2.7 times as fast
+as without drafts and 1.6 times as fast as the fastest llama.cpp column.
+
+Nine of the ten outputs matched generation without drafts token for token. A
+batch rounds differently from a single token, so an output can change where two
+tokens score almost the same. llama.cpp's drafted outputs also matched its plain
+ones nine times out of ten.
+
+**Time per round.** The draft takes 8.1 ms and the check 48.5 ms. A round yields 3.2
+tokens from the draft model and 7.0 from copies. Reading the weights of both
+passes at the read probe's 371 GB/s would take 46.3 ms, so a drafted round runs at
+82% of that ceiling. The check also needs most of the GPU's arithmetic: after a long
+prompt it slowed from 48 to 55 ms within 500 tokens as the GPU warmed up.
+
+**Costs.** The file has 1.88 GB. Every batch also computes the draft model's keys
+and values. Prompts of 2,048 tokens therefore run at 256 instead of 258 tok/s
+(medians of runs 17–20 and 17–19 in the [list](muse_warp_decode.csv)). Starting
+Breeze takes 1.9 seconds longer with the file in the page cache.
+
+**Formats.** The draft file stores some matrices in BF16. Loading converts those
+that run on the GPU to Q4_K, the only format of the fast kernels.
+
+**Rejected.** Replays showed no gain from blocks of 16 tokens, trees of guesses or
+a learned choice between copies and the model.
 
 ## Historical measurements and limits
 

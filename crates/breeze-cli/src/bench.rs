@@ -890,7 +890,7 @@ fn execute(
                     {
                         return Err(BenchError::Backend(error));
                     }
-                    Err(_) => {}
+                    Err(error) => eprintln!("Metal failed, running on the CPU instead: {error}"),
                 }
             }
         }
