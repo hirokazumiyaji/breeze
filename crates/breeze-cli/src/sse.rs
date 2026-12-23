@@ -16,15 +16,7 @@ pub struct SseSummary {
     pub events: usize,
 }
 
-pub fn render_content_chunk(
-    id: &str,
-    created: u64,
-    model: &str,
-    content: &str,
-    first: bool,
-    finish_reason: Option<&str>,
-    usage: Option<&crate::api::Usage>,
-) -> String {
+fn begin_chunk(id: &str, created: u64, model: &str, first: bool) -> String {
     let mut output = String::from("data: {\"id\":");
     push_json_string(id, &mut output);
     output.push_str(",\"object\":\"chat.completion.chunk\"");
@@ -36,6 +28,33 @@ pub fn render_content_chunk(
     if first {
         output.push_str("\"role\":\"assistant\",");
     }
+    output
+}
+
+pub fn render_reasoning_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    reasoning: &str,
+    first: bool,
+) -> String {
+    let mut output = begin_chunk(id, created, model, first);
+    output.push_str("\"reasoning_content\":");
+    push_json_string(reasoning, &mut output);
+    output.push_str("},\"finish_reason\":null}]}\n\n");
+    output
+}
+
+pub fn render_content_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    content: &str,
+    first: bool,
+    finish_reason: Option<&str>,
+    usage: Option<&crate::api::Usage>,
+) -> String {
+    let mut output = begin_chunk(id, created, model, first);
     output.push_str("\"content\":");
     push_json_string(content, &mut output);
     output.push_str("},\"finish_reason\":");
@@ -57,17 +76,7 @@ pub fn render_tool_chunk(
     tool: &crate::api::ResponseToolCall,
     first: bool,
 ) -> String {
-    let mut output = String::from("data: {\"id\":");
-    push_json_string(id, &mut output);
-    output.push_str(",\"object\":\"chat.completion.chunk\"");
-    output.push_str(",\"created\":");
-    output.push_str(&created.to_string());
-    output.push_str(",\"model\":");
-    push_json_string(model, &mut output);
-    output.push_str(",\"choices\":[{\"index\":0,\"delta\":{");
-    if first {
-        output.push_str("\"role\":\"assistant\",");
-    }
+    let mut output = begin_chunk(id, created, model, first);
     output.push_str("\"tool_calls\":[{\"index\":");
     output.push_str(&index.to_string());
     output.push_str(",\"id\":");

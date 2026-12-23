@@ -41,7 +41,7 @@ fn breeze_serve_streams_and_diagnoses_tiny_muse_model() {
 #[cfg(target_os = "macos")]
 #[test]
 fn cached_muse_reports_reuse_and_repeats_the_reply() {
-    use breeze_cli::api::ChatRequest;
+    use breeze_cli::api::{ChatRequest, RequestMessage};
     use breeze_cli::muse_gpu::load_muse_gpu_with_cache;
     use breeze_cli::serve::ChatBackend;
     use std::sync::atomic::AtomicBool;
@@ -51,7 +51,11 @@ fn cached_muse_reports_reuse_and_repeats_the_reply() {
     let mut backend = MuseBackend::new_loaded(loaded.model, loaded.tokenizer, String::from("tiny"));
     let request = ChatRequest {
         model: String::from("tiny"),
-        messages: vec![(String::from("user"), "hello".repeat(40))],
+        messages: vec![RequestMessage {
+            role: String::from("user"),
+            content: "hello".repeat(40),
+            reasoning_content: None,
+        }],
         max_tokens: 12,
         stream: true,
         token_limit_field: "max_tokens",

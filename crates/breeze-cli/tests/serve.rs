@@ -66,7 +66,7 @@ impl ChatBackend for MockBackend {
         let last = request
             .messages
             .last()
-            .map(|(_, text)| text.as_str())
+            .map(|message| message.content.as_str())
             .unwrap_or("");
         if last == "fail500" {
             return Err(ApiError::new(500, "internal_error", "backend failed"));
@@ -77,6 +77,9 @@ impl ChatBackend for MockBackend {
         if last == "streamfail" {
             let _ = emit(OutputEvent::Content(String::from("partial")));
             return Err(ApiError::new(500, "internal_error", "mid-stream failure"));
+        }
+        if last == "reason" {
+            assert!(emit(OutputEvent::Reasoning(String::from("plan"))));
         }
         if self.loop_until_cancel {
             for index in 0..1000 {
@@ -263,6 +266,59 @@ fn acceptance_sse_reply_has_one_done_marker() {
     assert_eq!(summary.errors, 0);
     assert_eq!(server.worker().active(), 0);
     server.shutdown();
+}
+
+#[test]
+fn reasoning_is_reported_apart_from_the_content() {
+    let server = start(
+        Box::new(MockBackend::new("ok")),
+        ServerConfig::tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+    )
+    .expect("server");
+    let address = server.tcp_addr().expect("addr");
+    let reply = |stream, message| {
+        let response = read_response_tcp(address, &chat_request(stream, message));
+        String::from_utf8(split_response(&response).1).expect("reply utf8")
+    };
+    let whole = reply(false, "reason");
+    assert!(
+        whole.contains(r#"{"role":"assistant","content":"ok","reasoning_content":"plan"}"#),
+        "{whole}"
+    );
+    let chunks = reply(true, "reason");
+    for delta in [
+        r#""delta":{"role":"assistant","reasoning_content":"plan"},"finish_reason":null"#,
+        r#""delta":{"content":"o"},"finish_reason":null"#,
+    ] {
+        assert!(chunks.contains(delta), "{chunks}");
+    }
+    assert!(!reply(false, "hi").contains("reasoning_content"));
+    server.shutdown();
+}
+
+#[test]
+fn clients_may_send_the_reasoning_of_earlier_replies_back() {
+    let parse = |message: &str| {
+        let body = format!(
+            r#"{{"model":"test-model","messages":[{{"role":"user","content":"x"}},{message}]}}"#
+        );
+        parse_chat_request(body.as_bytes(), "test-model")
+    };
+    let request = parse(r#"{"role":"assistant","content":"y","reasoning_content":"plan"}"#)
+        .expect("assistant reasoning");
+    assert_eq!(request.messages[0].reasoning_content, None);
+    assert_eq!(
+        request.messages[1].reasoning_content.as_deref(),
+        Some("plan")
+    );
+    for message in [
+        r#"{"role":"user","content":"y","reasoning_content":"plan"}"#,
+        r#"{"role":"assistant","content":"y","reasoning_content":1}"#,
+    ] {
+        let error = parse(message).expect_err("reject");
+        assert_eq!(error.status, 400, "{message}");
+        assert_eq!(error.param.as_deref(), Some("messages"), "{message}");
+    }
 }
 
 #[test]
@@ -577,7 +633,7 @@ fn full_queue_returns_429_and_cancel_releases_worker() {
     let cancel = AtomicBool::new(false);
     let request = ChatRequest {
         model: String::from("test-model"),
-        messages: vec![(String::from("user"), String::from("hi"))],
+        messages: Vec::new(),
         max_tokens: 8,
         stream: true,
         token_limit_field: "max_tokens",

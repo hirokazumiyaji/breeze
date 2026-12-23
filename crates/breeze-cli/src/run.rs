@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io::{BufRead, Write};
+use std::mem::take;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
@@ -301,12 +302,18 @@ pub(crate) fn muse_metal_enabled() -> bool {
 
 pub(crate) const PREFIX_CACHE_ERROR: &str = "--prefix-cache requires Muse on Metal";
 
+fn publish(output: &mut dyn Write, text: &str) -> std::io::Result<()> {
+    output.write_all(text.as_bytes())?;
+    output.flush()
+}
+
 fn run_muse_model<M>(
     model: M,
     tokenizer: &MuseTokenizer,
     arguments: &RunArguments,
     stdin: &mut dyn BufRead,
     stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
 ) -> Result<(), RunError>
 where
     M: Model,
@@ -321,6 +328,7 @@ where
     let mut respond = |messages: &[Message]| -> Result<String, RunError> {
         let prompt = encode_muse_prompt(tokenizer, messages)?;
         let mut response = String::new();
+        let mut reasoning = false;
         let mut write_error = None;
         let result = worker.stream_muse(
             tokenizer,
@@ -329,24 +337,33 @@ where
             &stops,
             &cancel,
             |text| {
-                let ReplyText::Content(delta) = text else {
-                    return true;
+                let written = match text {
+                    ReplyText::Reasoning(delta) => {
+                        reasoning = true;
+                        publish(stderr, &delta)
+                    }
+                    ReplyText::Content(delta) => {
+                        response.push_str(&delta);
+                        let gap = if take(&mut reasoning) { "\n\n" } else { "" };
+                        publish(stderr, gap).and_then(|_| publish(stdout, &delta))
+                    }
                 };
-                if let Err(error) = stdout
-                    .write_all(delta.as_bytes())
-                    .and_then(|_| stdout.flush())
-                {
-                    write_error = Some(error);
-                    return false;
-                }
-                response.push_str(&delta);
-                true
+                write_error = written.err();
+                write_error.is_none()
             },
         );
         if let Some(error) = write_error {
             return Err(RunError::Io(error.to_string()));
         }
-        result?;
+        let (generated, _) = result?;
+        if response.is_empty() && generated.finish_reason == FinishReason::Length {
+            writeln!(
+                stderr,
+                "\nbreeze: --max-tokens {} ended the reply before its answer",
+                arguments.max_tokens
+            )
+            .map_err(|error| RunError::Io(error.to_string()))?;
+        }
         if !response.is_empty() || arguments.prompt.is_none() {
             writeln!(stdout)
                 .and_then(|_| stdout.flush())
@@ -383,6 +400,7 @@ fn execute_muse(
     arguments: &RunArguments,
     stdin: &mut dyn BufRead,
     stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
 ) -> Result<(), RunError> {
     #[cfg(target_os = "macos")]
     let strict_metal = arguments.prefix_cache
@@ -395,14 +413,28 @@ fn execute_muse(
             arguments.prefix_cache,
         ) {
             Ok(loaded) => {
-                return run_muse_model(loaded.model, &loaded.tokenizer, arguments, stdin, stdout);
+                return run_muse_model(
+                    loaded.model,
+                    &loaded.tokenizer,
+                    arguments,
+                    stdin,
+                    stdout,
+                    stderr,
+                );
             }
             Err(error) if strict_metal => return Err(RunError::Backend(error)),
             Err(error) => eprintln!("Metal failed, running on the CPU instead: {error}"),
         }
     }
     let loaded = load_muse(&arguments.model)?;
-    run_muse_model(loaded.model, &loaded.tokenizer, arguments, stdin, stdout)
+    run_muse_model(
+        loaded.model,
+        &loaded.tokenizer,
+        arguments,
+        stdin,
+        stdout,
+        stderr,
+    )
 }
 
 fn execute(
@@ -410,13 +442,14 @@ fn execute(
     hardware: Option<&Hardware>,
     stdin: &mut dyn BufRead,
     stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
 ) -> Result<(), RunError> {
     let muse = is_muse_model(&arguments.model)?;
     if arguments.prefix_cache && !(muse && muse_metal_enabled()) {
         return Err(RunError::InvalidInput(PREFIX_CACHE_ERROR));
     }
     if muse {
-        return execute_muse(arguments, stdin, stdout);
+        return execute_muse(arguments, stdin, stdout, stderr);
     }
     let loaded = match hardware {
         Some(hardware) => load_source_with_hardware(
@@ -494,7 +527,7 @@ fn run_command_inner(
             let _ = write!(stderr, "{RUN_USAGE}");
             2
         }
-        RunParse::Run(parsed) => match execute(&parsed, hardware, stdin, stdout) {
+        RunParse::Run(parsed) => match execute(&parsed, hardware, stdin, stdout, stderr) {
             Ok(()) => 0,
             Err(error) => {
                 let _ = writeln!(stderr, "breeze: {error}");
@@ -549,7 +582,8 @@ pub fn run_cli(arguments: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::muse_tokenizer::REPLY;
+    use crate::generate::ScriptedModel;
+    use crate::muse_tokenizer::{REPLY, reply_tokenizer};
 
     #[derive(Default)]
     struct Output {
@@ -569,29 +603,35 @@ mod tests {
         }
     }
 
-    fn run_script(reply: impl FnMut(&[u32]) -> Vec<u32>, options: &[&str], input: &str) -> Output {
+    fn run_script(
+        reply: impl FnMut(&[u32]) -> Vec<u32>,
+        options: &[&str],
+        input: &str,
+    ) -> (Output, String) {
         let mut arguments = vec![String::from("model")];
         arguments.extend(options.iter().map(|option| String::from(*option)));
         let RunParse::Run(arguments) = parse_run_arguments(&arguments) else {
             panic!("invalid options {options:?}");
         };
         let mut stdout = Output::default();
+        let mut stderr = Vec::new();
         run_muse_model(
-            crate::generate::ScriptedModel(reply),
-            &crate::muse_tokenizer::reply_tokenizer(),
+            ScriptedModel(reply),
+            &reply_tokenizer(),
             &arguments,
             &mut input.as_bytes(),
             &mut stdout,
+            &mut stderr,
         )
         .unwrap();
-        stdout
+        (stdout, String::from_utf8(stderr).unwrap())
     }
-
     #[test]
-    fn muse_streams_only_the_answer() {
-        let stdout = run_script(|_| REPLY.into(), &["-p", "a"], "");
+    fn muse_sends_the_answer_and_the_reasoning_to_different_streams() {
+        let (stdout, stderr) = run_script(|_| REPLY.into(), &["-p", "a"], "");
         assert_eq!(String::from_utf8(stdout.bytes).unwrap(), "あa\n");
         assert_eq!(stdout.flushes, [3, 4, 5]);
+        assert_eq!(stderr, "aa\n\n");
     }
 
     #[test]
@@ -603,8 +643,19 @@ mod tests {
             remembered.push(prompt.windows(6).filter(|ids| *ids == answer).count());
             REPLY.into()
         };
-        let stdout = run_script(reply, &[], "a\na\n");
+        let (stdout, _) = run_script(reply, &[], "a\na\n");
         assert_eq!(String::from_utf8(stdout.bytes).unwrap(), "あa\nあa\n");
         assert_eq!(remembered, [0, 1]);
+    }
+
+    #[test]
+    fn muse_explains_a_reply_that_ends_before_the_answer() {
+        let options = ["-p", "a", "--max-tokens", "4"];
+        let (stdout, stderr) = run_script(|_| REPLY.into(), &options, "");
+        assert!(stdout.bytes.is_empty());
+        assert_eq!(
+            stderr,
+            "aa\nbreeze: --max-tokens 4 ended the reply before its answer\n"
+        );
     }
 }

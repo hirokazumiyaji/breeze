@@ -129,6 +129,7 @@ pub struct ChatResponse {
     pub created: u64,
     pub model: String,
     pub content: String,
+    pub reasoning_content: String,
     pub tool_calls: Vec<ResponseToolCall>,
     pub finish_reason: String,
     pub usage: Usage,
@@ -150,6 +151,10 @@ impl ChatResponse {
             output.push_str("null");
         } else {
             push_json_string(&self.content, &mut output);
+        }
+        if !self.reasoning_content.is_empty() {
+            output.push_str(",\"reasoning_content\":");
+            push_json_string(&self.reasoning_content, &mut output);
         }
         if !self.tool_calls.is_empty() {
             output.push_str(",\"tool_calls\":[");
@@ -186,9 +191,16 @@ impl ChatResponse {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub struct RequestMessage {
+    pub role: String,
+    pub content: String,
+    pub reasoning_content: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct ChatRequest {
     pub model: String,
-    pub messages: Vec<(String, String)>,
+    pub messages: Vec<RequestMessage>,
     pub max_tokens: usize,
     pub stream: bool,
     pub token_limit_field: &'static str,
@@ -486,7 +498,7 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
                 .with_param("messages")
         })?;
         for key in message_fields.keys() {
-            if key != "role" && key != "content" {
+            if !matches!(key.as_str(), "role" | "content" | "reasoning_content") {
                 return Err(ApiError::new(
                     400,
                     "invalid_request_error",
@@ -536,7 +548,23 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
                     .with_param("messages"),
             );
         }
-        parsed_messages.push((role.to_string(), content.to_string()));
+        let reasoning_content = match message_fields.get("reasoning_content") {
+            None => None,
+            Some(JsonValue::String(text)) if role == "assistant" => Some(text.to_string()),
+            Some(_) => {
+                return Err(ApiError::new(
+                    400,
+                    "invalid_request_error",
+                    "reasoning_content must be text in an assistant message",
+                )
+                .with_param("messages"));
+            }
+        };
+        parsed_messages.push(RequestMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+            reasoning_content,
+        });
     }
     if !has_turn {
         return Err(ApiError::new(
