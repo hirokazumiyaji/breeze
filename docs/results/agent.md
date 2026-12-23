@@ -32,9 +32,9 @@
   tool_calls and exactly one tool call matching the scripted call ID, tool and
   arguments; endpoint errors/extra calls/wrong IDs are failures and raw returned
   calls are preserved on the attempt.
-  Because the Breeze serve API rejects `tools` and tool roles, endpoint mode is
-  a scripted single-message adapter and cannot yet drive a real multi-turn
-  tool-calling agent (documented blocker).
+  Endpoint mode is a scripted single-message adapter and does not drive a real
+  multi-turn tool-calling agent. Muse has since
+  [worked with three agents](muse_glimmer_model.md#coding-agents) in `serve`.
 - Energy is reported only when the transcript supplies an external `meter`
   callable invoked with the step-loop window (excluding project setup/initial
   and final checks) start/end/jobs and returning
@@ -61,8 +61,7 @@
 
 ## Limits and blocked evidence
 
-- No pinned real coding agent, real model/tool-calling endpoint (Breeze serve
-  rejects `tools`/tool roles), 35B checkpoint, calibrated AC meter (optional diagnostic) or hardware
+- No pinned real coding agent, 35B checkpoint, calibrated AC meter (optional diagnostic) or hardware
   is available; fixture uses scripted mock tool responses/delays and a
   disposable sample project. No real-agent redacted event capture, real
   TCP/UDS model round-trip or hardware measurement is claimed.
@@ -71,8 +70,7 @@
   verifier is future work); it runs with a minimal environment and fixed
   working directory, so connecting a real untrusted agent requires a sandbox
   before use. Endpoint mode does not send tool schemas or prior tool results
-  (scripted single-message exchange), and real multi-turn agent support remains
-  blocked. Energy requires a caller-supplied meter callback; the fixture has
+  (scripted single-message exchange). Energy requires a caller-supplied meter callback; the fixture has
   none. Rejected/truncated endpoint response handling requires exactly one
   choice/finish tool_calls; CLI replay_invocation tracks actual arguments and
   wall_ns remains separate from the step-loop meter window.

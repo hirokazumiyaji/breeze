@@ -1115,7 +1115,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         crate::run::RunParse::Help => {
             println!("Usage: breeze serve MODEL [--listen ADDR] [--uds PATH] [run options]");
             println!(
-                "Unavailable in this build: --idle-evict, --offload-ple, --mtp-depth, --kv q8, tool serving, real-model streaming cancellation"
+                "Unavailable in this build: --idle-evict, --offload-ple, --mtp-depth, --kv q8, tools with Qwen, real-model streaming cancellation"
             );
             println!(
                 "Run options: --context N, --prefix-cache (local Muse Metal), --reasoning-effort LEVEL (default of Muse requests), --kv bf16, --profile NAME, --cap SIZE, --max-mem SIZE, --measured-empty-process-peak SIZE, --allow-lossy"

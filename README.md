@@ -56,6 +56,8 @@ Put stable instructions and source files first, then the changing question. With
 
 Clients of `serve` should send the `reasoning_content` of earlier replies back. A reply matches only with its reasoning, and [follow-up questions](docs/results/muse_glimmer_model.md#follow-up-questions) then started to answer after 0.2 to 0.5 instead of 1.5 to 7.4 seconds. A reused reply rounds differently from a fresh prompt, which can change predictions.
 
+Coding agents can work with Muse through `serve`, which accepts their tools and returns the calls that Muse writes. Set their base URL to `http://127.0.0.1:8080/v1` and the model to the ID from `/v1/models`. Tell them the size of the context, and leave the temperature out or set it to 0. [Three agents](docs/results/muse_glimmer_model.md#coding-agents) fixed a bug, wrote a small program and reviewed a change. Their instructions took 16 to 57 seconds to process at the start and later prompts 0.2 to 11 seconds.
+
 A chat with `run` leaves the reasoning out. With `--prefix-cache`, it processes each answer right after printing it, while you read. The next reply then began after 0.5 to 0.6 instead of 1.7 to 11.8 seconds.
 
 ## Implementation rules
