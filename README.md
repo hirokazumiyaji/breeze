@@ -50,6 +50,8 @@ cargo run --release --locked -p breeze-cli --features serve -- serve "$model" --
 
 Muse reasons in private before it answers. `run` writes the reasoning to standard error and the answer to standard output. `serve` returns them as `reasoning_content` and `content`. Both count towards the token limit.
 
+Choose how long Muse reasons with `--reasoning-effort low`, `medium`, `high` or `xhigh`, which is the default. A request to `serve` can set its own `reasoning_effort`. With `low`, the answer to [one coding request](docs/results/muse_glimmer_model.md#reasoning-effort) began after 45 instead of 585 tokens. The effort is part of the instructions at the start of the prompt, so `--prefix-cache` reuses nothing right after a change.
+
 Put stable instructions and source files first, then the changing question. With `--prefix-cache`, the worker reuses matching blocks of the last successful prompt. Blocks contain 64 tokens. For an identical prompt, it reuses the entire input and its first prediction. The cache stays in memory within that worker. Use it only for a trusted single-user session. At 32,768 positions, KV storage for this checkpoint grows from 0.50 to 1.63 GiB. Set `breeze_diagnostics` to `true` on a local chat request to see `cached_prompt_tokens`. The [long-context measurements](docs/results/muse_glimmer_model.md#long-coding-prompts) separate initial processing from reuse.
 
 ## Implementation rules

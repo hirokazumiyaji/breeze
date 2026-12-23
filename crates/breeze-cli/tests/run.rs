@@ -395,6 +395,36 @@ fn argmax(logits: &[f32]) -> u32 {
 }
 
 #[test]
+fn reasoning_effort_is_refused_for_qwen() {
+    let (root, manifest) = fixture_manifest();
+    let source = build_fixture_source(&root, &manifest);
+    let model = source.path().display().to_string();
+    let arguments = [&model, "-p", "x", "--reasoning-effort", "low"].map(String::from);
+    let mut stderr = Vec::new();
+    let code = run_command(
+        &arguments,
+        &mut Cursor::new(b""),
+        &mut Vec::new(),
+        &mut stderr,
+    );
+    assert_eq!(code, 1);
+    assert!(String::from_utf8_lossy(&stderr).contains("--reasoning-effort requires Muse"));
+
+    #[cfg(feature = "serve")]
+    {
+        use breeze_cli::serve::{ChatBackend, WorkerBackend};
+        let loaded = load_source(source.path(), 64, false).expect("load fixture model");
+        let mut backend = WorkerBackend::new(Worker::new(loaded), String::from("qwen"));
+        let body = br#"{"model":"qwen","reasoning_effort":"low","messages":[{"role":"user","content":"x"}]}"#;
+        let request = breeze_cli::api::parse_chat_request(body, "qwen").expect("request");
+        let refused = backend.generate(&request, &AtomicBool::new(false), &mut |_| true);
+        let error = refused.err().expect("refused");
+        assert_eq!(error.status, 400);
+        assert_eq!(error.param.as_deref(), Some("reasoning_effort"));
+    }
+}
+
+#[test]
 fn fixture_forward_matches_all_positions_and_checkpoint_restore() {
     let (root, manifest) = fixture_manifest();
     let temp = build_fixture_source(&root, &manifest);

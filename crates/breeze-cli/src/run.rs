@@ -15,7 +15,9 @@ use breeze_models::qwen4::forward::Qwen4State;
 use crate::backend::{BackendError, load_source_with_budget, load_source_with_hardware};
 use crate::generate::{FinishReason, GenerateError, StateCursor, Worker};
 use crate::muse_backend::{is_muse_model, load_muse};
-use crate::muse_tokenizer::{MuseTokenizer, ReplyText, stop_token_ids as muse_stop_token_ids};
+use crate::muse_tokenizer::{
+    MuseTokenizer, ReasoningEffort, ReplyText, stop_token_ids as muse_stop_token_ids,
+};
 use crate::options::parse_options;
 use crate::tokenizer::{Message, TokenId, Utf8Decoder, encode_chat, stop_token_ids};
 
@@ -27,6 +29,8 @@ Options:
       --max-tokens N   Maximum generated tokens (default: 256)
       --context N      Maximum context positions (default: 8192)
       --prefix-cache   Reuse the previous prompt in memory (Muse Metal, local use)
+      --reasoning-effort LEVEL
+                       Muse reasoning: low, medium, high or xhigh (default)
       --kv bf16        KV precision (q8 is unavailable in this build)
       --profile NAME   Explicit EcoStream or BalancedFast admission profile
       --cap SIZE       Explicit admission cap (alias --max-mem)
@@ -54,6 +58,7 @@ pub struct RunArguments {
     pub context: usize,
     pub allow_lossy: bool,
     pub prefix_cache: bool,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub budget: Options,
 }
 
@@ -75,6 +80,7 @@ pub fn parse_run_arguments(arguments: &[String]) -> RunParse {
     let mut context = 8192_usize;
     let mut allow_lossy = false;
     let mut prefix_cache = false;
+    let mut reasoning_effort = None;
     let mut max_tokens_set = false;
     let mut context_set = false;
     let mut kv_set = false;
@@ -160,6 +166,19 @@ pub fn parse_run_arguments(arguments: &[String]) -> RunParse {
                 }
                 prefix_cache = true;
             }
+            "--reasoning-effort" => {
+                if reasoning_effort.is_some() {
+                    return RunParse::Error(String::from("duplicate option: reasoning-effort"));
+                }
+                let Some(value) = arguments.get(index) else {
+                    return RunParse::Error(String::from("missing value for reasoning-effort"));
+                };
+                index += 1;
+                match value.parse::<ReasoningEffort>() {
+                    Ok(effort) => reasoning_effort = Some(effort),
+                    Err(error) => return RunParse::Error(String::from(error)),
+                }
+            }
             "--mtp-depth" | "--offload-ple" | "--idle-evict" => {
                 return RunParse::Error(format!("{argument} is unavailable in this build"));
             }
@@ -194,6 +213,7 @@ pub fn parse_run_arguments(arguments: &[String]) -> RunParse {
         context,
         allow_lossy,
         prefix_cache,
+        reasoning_effort,
         budget,
     })
 }
@@ -289,9 +309,10 @@ fn run_once<M: Model<State = Qwen4State>>(
 fn encode_muse_prompt(
     tokenizer: &MuseTokenizer,
     messages: &[Message],
+    reasoning_effort: &ReasoningEffort,
 ) -> Result<Vec<u32>, RunError> {
     let tokens = tokenizer
-        .encode_chat(messages, true, None, "xhigh")
+        .encode_chat(messages, true, None, reasoning_effort)
         .map_err(|error| RunError::Encode(error.to_string()))?;
     Ok(tokens.iter().map(|token| token.value()).collect())
 }
@@ -301,6 +322,7 @@ pub(crate) fn muse_metal_enabled() -> bool {
 }
 
 pub(crate) const PREFIX_CACHE_ERROR: &str = "--prefix-cache requires Muse on Metal";
+pub(crate) const REASONING_EFFORT_ERROR: &str = "--reasoning-effort requires Muse";
 
 fn publish(output: &mut dyn Write, text: &str) -> std::io::Result<()> {
     output.write_all(text.as_bytes())?;
@@ -325,8 +347,10 @@ where
         .iter()
         .map(|token| token.value())
         .collect();
+    let default = ReasoningEffort::default();
+    let effort = arguments.reasoning_effort.as_ref().unwrap_or(&default);
     let mut respond = |messages: &[Message]| -> Result<String, RunError> {
-        let prompt = encode_muse_prompt(tokenizer, messages)?;
+        let prompt = encode_muse_prompt(tokenizer, messages, effort)?;
         let mut response = String::new();
         let mut reasoning = false;
         let mut write_error = None;
@@ -450,6 +474,9 @@ fn execute(
     }
     if muse {
         return execute_muse(arguments, stdin, stdout, stderr);
+    }
+    if arguments.reasoning_effort.is_some() {
+        return Err(RunError::InvalidInput(REASONING_EFFORT_ERROR));
     }
     let loaded = match hardware {
         Some(hardware) => load_source_with_hardware(
@@ -583,7 +610,7 @@ pub fn run_cli(arguments: &[String]) -> ExitCode {
 mod tests {
     use super::*;
     use crate::generate::ScriptedModel;
-    use crate::muse_tokenizer::{REPLY, reply_tokenizer};
+    use crate::muse_tokenizer::{REPLY, STRENGTH_512, reply_tokenizer};
 
     #[derive(Default)]
     struct Output {
@@ -646,6 +673,19 @@ mod tests {
         let (stdout, _) = run_script(reply, &[], "a\na\n");
         assert_eq!(String::from_utf8(stdout.bytes).unwrap(), "あa\nあa\n");
         assert_eq!(remembered, [0, 1]);
+    }
+
+    #[test]
+    fn muse_reasons_as_long_as_the_option_says() {
+        let mut strong = Vec::new();
+        for options in [&["-p", "a"][..], &["-p", "a", "--reasoning-effort", "low"]] {
+            let reply = |prompt: &[u32]| {
+                strong.push(prompt.contains(&STRENGTH_512));
+                REPLY.into()
+            };
+            run_script(reply, options, "");
+        }
+        assert_eq!(strong, [true, false]);
     }
 
     #[test]

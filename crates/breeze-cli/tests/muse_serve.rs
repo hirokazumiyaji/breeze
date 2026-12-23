@@ -59,6 +59,7 @@ fn cached_muse_reports_reuse_and_repeats_the_reply() {
         max_tokens: 12,
         stream: true,
         token_limit_field: "max_tokens",
+        reasoning_effort: None,
         diagnostics: true,
     };
     let mut first = None;

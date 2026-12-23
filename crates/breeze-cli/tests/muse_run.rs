@@ -117,6 +117,29 @@ fn gguf_restores_unit_offsets_and_rotary_pairs() {
 }
 
 #[test]
+fn reasoning_effort_is_checked_before_a_model_loads() {
+    use breeze_cli::muse_tokenizer::ReasoningEffort;
+    use breeze_cli::run::{RunParse, parse_run_arguments};
+    let parse = |options: &[&str]| {
+        let mut args = vec![String::from("model")];
+        args.extend(options.iter().map(|option| String::from(*option)));
+        parse_run_arguments(&args)
+    };
+    assert!(matches!(parse(&[]), RunParse::Run(run) if run.reasoning_effort.is_none()));
+    assert!(matches!(
+        parse(&["--reasoning-effort", "low"]),
+        RunParse::Run(run) if run.reasoning_effort == Some(ReasoningEffort::Low)
+    ));
+    for options in [
+        &["--reasoning-effort"][..],
+        &["--reasoning-effort", "max"],
+        &["--reasoning-effort", "low", "--reasoning-effort", "low"],
+    ] {
+        assert!(matches!(parse(options), RunParse::Error(_)), "{options:?}");
+    }
+}
+
+#[test]
 fn prompt_cache_requires_an_explicit_flag() {
     use breeze_cli::run::{RunParse, parse_run_arguments};
     let mut args = vec![String::from("model")];

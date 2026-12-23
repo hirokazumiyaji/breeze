@@ -637,6 +637,7 @@ fn full_queue_returns_429_and_cancel_releases_worker() {
         max_tokens: 8,
         stream: true,
         token_limit_field: "max_tokens",
+        reasoning_effort: None,
         diagnostics: false,
     };
     let result = worker.run(&request, &cancel, &mut |_event| {
@@ -746,6 +747,10 @@ fn validation_edges_and_overlong_socket_path() {
         (
             "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"n\":2}",
             "n",
+        ),
+        (
+            "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"reasoning_effort\":1}",
+            "reasoning_effort",
         ),
     ] {
         let error = parse_chat_request(body.as_bytes(), "test-model").expect_err("reject");
