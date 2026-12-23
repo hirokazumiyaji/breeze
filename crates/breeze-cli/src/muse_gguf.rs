@@ -1,8 +1,8 @@
 //! GGUF reader and Muse Glimmer text-weight loader.
 //!
 //! Supports the GGUF v3 container used by Unsloth's Muse Glimmer 1.5
-//! `UD-Q4_K_XL` export: F32 norms and GGML Q4_K language matrices. The Q4_K
-//! payload is kept packed and dequantized per row during matvec.
+//! `UD-Q4_K_XL` export: F32 norms and GGML Q4_K language matrices. BF16 matrices
+//! load too. The Q4_K payload is kept packed and dequantized per row during matvec.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -21,6 +21,7 @@ const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const MAX_HEADER_BYTES: usize = 256 * 1024 * 1024;
 const GGML_TYPE_F32: u32 = 0;
 const GGML_TYPE_Q4_K: u32 = 12;
+const GGML_TYPE_BF16: u32 = 30;
 const Q4_K_BLOCK_BYTES: u64 = 144;
 const Q4_K_BLOCK_ELEMENTS: u64 = 256;
 
@@ -199,6 +200,9 @@ fn parse_header(
         let size = match kind {
             GGML_TYPE_F32 => elements
                 .checked_mul(4)
+                .ok_or_else(|| BackendError::Json(String::from("GGUF tensor size overflow")))?,
+            GGML_TYPE_BF16 => elements
+                .checked_mul(2)
                 .ok_or_else(|| BackendError::Json(String::from("GGUF tensor size overflow")))?,
             GGML_TYPE_Q4_K => {
                 if elements % Q4_K_BLOCK_ELEMENTS != 0 {
@@ -385,19 +389,15 @@ impl GgufFile {
             split_rotary_pairs(&mut bytes, rows, head_dim)?;
         }
         match tensor.kind {
-            GGML_TYPE_Q4_K => {
-                let matrix =
-                    MuseGgufMatrix::from_q4k(rows, columns, bytes).map_err(BackendError::Model)?;
-                Ok(MuseMatrix::Gguf(matrix))
-            }
+            GGML_TYPE_Q4_K => MuseGgufMatrix::from_q4k(rows, columns, bytes),
+            GGML_TYPE_BF16 => MuseGgufMatrix::from_bf16(rows, columns, bytes),
             GGML_TYPE_F32 => {
-                let values = Self::decode_f32(&bytes, rows * columns)?;
-                let matrix =
-                    MuseGgufMatrix::from_f32(rows, columns, values).map_err(BackendError::Model)?;
-                Ok(MuseMatrix::Gguf(matrix))
+                MuseGgufMatrix::from_f32(rows, columns, Self::decode_f32(&bytes, rows * columns)?)
             }
-            _ => Err(BackendError::Model(ModelError::InvalidTensor)),
+            _ => Err(ModelError::InvalidTensor),
         }
+        .map(MuseMatrix::Gguf)
+        .map_err(BackendError::Model)
     }
 
     fn validate_qk_norm(
