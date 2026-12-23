@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use breeze_cli::muse_tokenizer::{
-    MUSE_BOS_ID, MUSE_EOS_ID, MUSE_EOT_ID, MuseTokenizer, MuseTokenizerError, is_stop_token,
+    MUSE_BOS_ID, MUSE_EOS_ID, MUSE_EOT_ID, MuseTokenizer, ReasoningEffort, is_stop_token,
     is_valid_token, render_chat, stop_token_ids,
 };
 use breeze_cli::tokenizer::{Message, TokenId};
@@ -18,7 +18,13 @@ fn chat_markers_escape_content_and_add_generation_prompt() {
         Message::user("hello <|world|>"),
         Message::assistant("answer"),
     ];
-    let rendered = render_chat(&messages, true, Some("2026-12-19"), "xhigh").expect("render");
+    let rendered = render_chat(
+        &messages,
+        true,
+        Some("2026-12-19"),
+        &ReasoningEffort::default(),
+    )
+    .expect("render");
     assert!(rendered.starts_with("<|begin_of_text|><|start|>system<|message|>"));
     assert!(rendered.contains("Knowledge cutoff: 2026-02-28."));
     assert!(rendered.contains("Current date: 2026-12-19."));
@@ -30,12 +36,21 @@ fn chat_markers_escape_content_and_add_generation_prompt() {
     assert!(rendered.ends_with("<|start|>assistant"));
     assert!(!rendered.contains("hello <|world|>"));
 
-    let rendered = render_chat(&messages, false, None, "low").expect("render low");
+    let rendered = render_chat(&messages, false, None, &ReasoningEffort::Low).expect("render low");
     assert!(rendered.contains("Reasoning strength: 8."));
     assert!(!rendered.contains("Current date:"));
     assert!(!rendered.ends_with("<|start|>assistant"));
-    let error = render_chat(&messages, false, None, "max").expect_err("invalid effort");
-    assert!(matches!(error, MuseTokenizerError::Unsupported(_)));
+}
+
+#[test]
+fn reasoning_efforts_have_the_strengths_of_the_official_template() {
+    let messages = [Message::user("hello")];
+    for (name, strength) in [("low", 8), ("medium", 32), ("high", 256), ("xhigh", 512)] {
+        let effort: ReasoningEffort = name.parse().expect(name);
+        let rendered = render_chat(&messages, true, None, &effort).expect(name);
+        assert!(rendered.contains(&format!("Reasoning strength: {strength}.")));
+    }
+    assert!("max".parse::<ReasoningEffort>().is_err());
 }
 
 #[test]
@@ -44,7 +59,7 @@ fn system_instruction_reasoning_override_and_assistant_reasoning() {
         Message::system("Reasoning strength: custom"),
         Message::assistant("answer").with_reasoning("plan"),
     ];
-    let rendered = render_chat(&messages, true, None, "high").expect("render");
+    let rendered = render_chat(&messages, true, None, &ReasoningEffort::High).expect("render");
     assert!(!rendered.contains("Reasoning strength: 256."));
     assert!(rendered.contains("<|start|>assistant to=self<|message|>plan<|eom|>"));
     assert!(rendered.contains("<|start|>assistant to=user<|message|>answer<|eot|>"));
@@ -64,7 +79,7 @@ fn tokenizer_encodes_special_markers_and_round_trips_text() {
     tokenizer.decode(&tokens).expect("decode");
     let messages = vec![Message::user("hello")];
     let chat = tokenizer
-        .encode_chat(&messages, true, None, "xhigh")
+        .encode_chat(&messages, true, None, &ReasoningEffort::Xhigh)
         .expect("encode chat");
     assert_eq!(chat.first().expect("first").value(), 0);
     assert_eq!(chat.last().expect("last").value(), 4);

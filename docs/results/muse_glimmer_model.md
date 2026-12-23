@@ -1569,6 +1569,23 @@ that run on the GPU to Q4_K, the only format of the fast kernels.
 **Rejected.** Replays showed no gain from blocks of 16 tokens, trees of guesses or
 a learned choice between copies and the model.
 
+### Reasoning effort
+
+The official chat template writes the effort into the instructions as a strength
+of 8, 32, 256 or 512. The model reads it as a hint and not as a limit. On
+2026-12-23, one request for a Rust function that merges two sorted slices needed
+these tokens:
+
+| Effort | Before the answer | Whole reply |
+| --- | ---: | ---: |
+| `low` | 45 | 282 |
+| `medium` | 462 | 695 |
+| `high` | 723 | 956 |
+| `xhigh` (default) | 585 | 818 |
+
+The answers had 233 to 237 tokens at every level. One request does not show how
+the effort changes the quality.
+
 ## Historical measurements and limits
 
 - This is the portable text-only model core plus tokenizer, loader and

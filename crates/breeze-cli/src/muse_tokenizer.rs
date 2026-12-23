@@ -90,7 +90,7 @@ impl MuseTokenizer {
         messages: &[Message],
         add_generation_prompt: bool,
         current_date: Option<&str>,
-        reasoning_effort: &str,
+        reasoning_effort: &ReasoningEffort,
     ) -> Result<Vec<TokenId>, MuseTokenizerError> {
         let rendered = render_chat(
             messages,
@@ -108,15 +108,28 @@ fn escape_content(text: &str) -> String {
         .replace("<video>", "< video>")
 }
 
-fn reasoning_strength(effort: &str) -> Result<&'static str, MuseTokenizerError> {
-    match effort {
-        "low" => Ok("8"),
-        "medium" => Ok("32"),
-        "high" => Ok("256"),
-        "xhigh" => Ok("512"),
-        other => Err(MuseTokenizerError::Unsupported(format!(
-            "unsupported reasoning_effort {other:?}"
-        ))),
+/// How long the model reasons before it answers. The official chat template
+/// defines the levels and the default.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+    #[default]
+    Xhigh,
+}
+
+impl std::str::FromStr for ReasoningEffort {
+    type Err = &'static str;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "xhigh" => Ok(Self::Xhigh),
+            _ => Err("reasoning effort must be low, medium, high or xhigh"),
+        }
     }
 }
 
@@ -135,9 +148,14 @@ pub fn render_chat(
     messages: &[Message],
     add_generation_prompt: bool,
     current_date: Option<&str>,
-    reasoning_effort: &str,
+    reasoning_effort: &ReasoningEffort,
 ) -> Result<String, MuseTokenizerError> {
-    let strength = reasoning_strength(reasoning_effort)?;
+    let strength = match reasoning_effort {
+        ReasoningEffort::Low => 8,
+        ReasoningEffort::Medium => 32,
+        ReasoningEffort::High => 256,
+        ReasoningEffort::Xhigh => 512,
+    };
     let mut output = String::from("<|begin_of_text|>");
     let mut rest = messages;
     let mut instructions: Option<String> = None;
@@ -350,7 +368,7 @@ pub(crate) fn reply_tokenizer() -> MuseTokenizer {
         "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
         "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
         "model":{"type":"BPE","vocab":{
-            "a":0,"ã":1,"ģ":2,"Ĥ":3,"aã":4,"assistant":5,"Ġto=self":6,"Ġto=commentary":7,"Ġto=user":8,
+            "a":0,"ã":1,"ģ":2,"Ĥ":3,"aã":4,"assistant":5,"Ġto=self":6,"Ġto=commentary":7,"Ġto=user":8,"5":9,
             "<|eom|>":200007,"<|eot|>":200008,"<|start|>":200022,"<|message|>":200023
         },"merges":[]}
     }"#,
@@ -358,6 +376,10 @@ pub(crate) fn reply_tokenizer() -> MuseTokenizer {
     .unwrap();
     MuseTokenizer { inner }
 }
+
+/// The digit 5, which no other default instruction contains.
+#[cfg(test)]
+pub(crate) const STRENGTH_512: u32 = 9;
 
 /// Reasons "aa" and answers "あa".
 #[cfg(test)]

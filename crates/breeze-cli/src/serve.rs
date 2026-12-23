@@ -19,7 +19,9 @@ use crate::api::{
 use crate::backend::LoadedModel;
 use crate::generate::{FinishReason, GenerateError, StateCursor, Worker};
 use crate::muse_backend::{is_muse_model, load_muse};
-use crate::muse_tokenizer::{MuseTokenizer, ReplyText, stop_token_ids as muse_stop_token_ids};
+use crate::muse_tokenizer::{
+    MuseTokenizer, ReasoningEffort, ReplyText, stop_token_ids as muse_stop_token_ids,
+};
 use crate::sse::{
     render_content_chunk, render_diagnostics_chunk, render_reasoning_chunk, render_tool_chunk,
 };
@@ -774,6 +776,14 @@ impl ChatBackend for WorkerBackend {
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(OutputEvent) -> bool,
     ) -> Result<Completion, ApiError> {
+        if request.reasoning_effort.is_some() {
+            return Err(ApiError::new(
+                400,
+                "invalid_request_error",
+                "reasoning_effort requires Muse",
+            )
+            .with_param("reasoning_effort"));
+        }
         let messages = chat_messages(request)?;
         let encoded = encode_chat(&messages, &[])
             .map_err(|error| ApiError::new(400, "invalid_request_error", error.to_string()))?;
@@ -844,6 +854,7 @@ pub struct MuseBackend<M: Model> {
     worker: Worker<M>,
     tokenizer: MuseTokenizer,
     model_id: String,
+    reasoning_effort: ReasoningEffort,
 }
 
 impl MuseBackend<breeze_models::muse_glimmer::forward::MuseModel> {
@@ -861,7 +872,14 @@ where
             worker: Worker::new(model),
             tokenizer,
             model_id,
+            reasoning_effort: ReasoningEffort::default(),
         }
+    }
+
+    /// Set the effort for requests that do not ask for one.
+    pub fn with_reasoning_effort(mut self, reasoning_effort: ReasoningEffort) -> Self {
+        self.reasoning_effort = reasoning_effort;
+        self
     }
 }
 
@@ -880,9 +898,16 @@ where
         emit: &mut dyn FnMut(OutputEvent) -> bool,
     ) -> Result<Completion, ApiError> {
         let messages = chat_messages(request)?;
+        let requested = match &request.reasoning_effort {
+            Some(name) => Some(name.parse::<ReasoningEffort>().map_err(|error| {
+                ApiError::new(400, "invalid_request_error", error).with_param("reasoning_effort")
+            })?),
+            None => None,
+        };
+        let effort = requested.as_ref().unwrap_or(&self.reasoning_effort);
         let encoded = self
             .tokenizer
-            .encode_chat(&messages, true, None, "xhigh")
+            .encode_chat(&messages, true, None, effort)
             .map_err(|error| ApiError::new(400, "invalid_request_error", error.to_string()))?;
         let prompt: Vec<u32> = encoded.iter().map(|token| token.value()).collect();
         let stops: Vec<u32> = muse_stop_token_ids()
@@ -1043,7 +1068,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 "Unavailable in this build: --idle-evict, --offload-ple, --mtp-depth, --kv q8, tool serving, real-model streaming cancellation"
             );
             println!(
-                "Run options: --context N, --prefix-cache (local Muse Metal), --kv bf16, --profile NAME, --cap SIZE, --max-mem SIZE, --measured-empty-process-peak SIZE, --allow-lossy"
+                "Run options: --context N, --prefix-cache (local Muse Metal), --reasoning-effort LEVEL (default of Muse requests), --kv bf16, --profile NAME, --cap SIZE, --max-mem SIZE, --measured-empty-process-peak SIZE, --allow-lossy"
             );
             return 0;
         }
@@ -1099,6 +1124,11 @@ pub fn run_cli(args: &[String]) -> i32 {
         eprintln!("{}", crate::run::PREFIX_CACHE_ERROR);
         return 2;
     }
+    if arguments.reasoning_effort.is_some() && !muse {
+        eprintln!("{}", crate::run::REASONING_EFFORT_ERROR);
+        return 2;
+    }
+    let effort = arguments.reasoning_effort.unwrap_or_default();
     let backend: Box<dyn ChatBackend> = if muse {
         #[cfg(target_os = "macos")]
         {
@@ -1110,11 +1140,10 @@ pub fn run_cli(args: &[String]) -> i32 {
                 ) {
                     Ok(loaded) => {
                         return start_muse_server(
-                            Box::new(MuseBackend::new_loaded(
-                                loaded.model,
-                                loaded.tokenizer,
-                                model_id,
-                            )),
+                            Box::new(
+                                MuseBackend::new_loaded(loaded.model, loaded.tokenizer, model_id)
+                                    .with_reasoning_effort(effort),
+                            ),
                             bind,
                             uds,
                         );
@@ -1132,11 +1161,10 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
         }
         match load_muse(&arguments.model) {
-            Ok(loaded) => Box::new(MuseBackend::new_loaded(
-                loaded.model,
-                loaded.tokenizer,
-                model_id,
-            )),
+            Ok(loaded) => Box::new(
+                MuseBackend::new_loaded(loaded.model, loaded.tokenizer, model_id)
+                    .with_reasoning_effort(effort),
+            ),
             Err(error) => {
                 eprintln!("{error}");
                 return 1;
@@ -1209,4 +1237,27 @@ fn muse_reports_its_reasoning_and_reads_that_of_earlier_replies() {
     let prompt = completion.diagnostics.unwrap().prompt_ids;
     let earlier = [200_023, 0, 0, 0, 200_007];
     assert!(prompt.windows(5).any(|ids| ids == earlier));
+}
+
+#[test]
+fn requests_choose_how_long_muse_reasons() {
+    let mut backend = MuseBackend::new_loaded(
+        crate::generate::ScriptedModel(|_: &[u32]| crate::muse_tokenizer::REPLY.into()),
+        crate::muse_tokenizer::reply_tokenizer(),
+        String::from("muse"),
+    )
+    .with_reasoning_effort(ReasoningEffort::Low);
+    let mut is_strong = |field: &str| {
+        let body =
+            format!(r#"{{"model":"muse"{field},"messages":[{{"role":"user","content":"a"}}]}}"#);
+        let request = parse_chat_request(body.as_bytes(), "muse").unwrap();
+        let completion = backend.generate(&request, &AtomicBool::new(false), &mut |_| true)?;
+        let prompt = completion.diagnostics.unwrap().prompt_ids;
+        Ok::<bool, ApiError>(prompt.contains(&crate::muse_tokenizer::STRENGTH_512))
+    };
+    assert_eq!(is_strong(""), Ok(false));
+    assert_eq!(is_strong(r#","reasoning_effort":"xhigh""#), Ok(true));
+    let error = is_strong(r#","reasoning_effort":"max""#).unwrap_err();
+    assert_eq!(error.status, 400);
+    assert_eq!(error.param.as_deref(), Some("reasoning_effort"));
 }

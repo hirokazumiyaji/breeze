@@ -204,6 +204,7 @@ pub struct ChatRequest {
     pub max_tokens: usize,
     pub stream: bool,
     pub token_limit_field: &'static str,
+    pub reasoning_effort: Option<String>,
     pub diagnostics: bool,
 }
 
@@ -381,6 +382,7 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
                 | "temperature"
                 | "n"
                 | "stream"
+                | "reasoning_effort"
                 | "breeze_diagnostics"
         ) {
             return Err(ApiError::new(
@@ -458,6 +460,18 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
             .with_param(token_limit_field));
         }
         None => 256,
+    };
+    let reasoning_effort = match fields.get("reasoning_effort") {
+        Some(JsonValue::String(effort)) => Some(effort.to_string()),
+        Some(_) => {
+            return Err(ApiError::new(
+                400,
+                "invalid_request_error",
+                "reasoning_effort must be text",
+            )
+            .with_param("reasoning_effort"));
+        }
+        None => None,
     };
     let stream = match fields.get("stream") {
         Some(JsonValue::Bool(value)) => *value,
@@ -580,6 +594,7 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
         max_tokens,
         stream,
         token_limit_field,
+        reasoning_effort,
         diagnostics,
     })
 }
