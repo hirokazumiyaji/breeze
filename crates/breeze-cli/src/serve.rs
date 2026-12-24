@@ -1,10 +1,11 @@
 //! Local HTTP/Unix-socket serving behind the `serve` feature.
 
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -313,7 +314,24 @@ fn ensure_stream_headers(stream: &mut dyn Write, headers_sent: &mut bool) -> boo
     true
 }
 
-fn handle_connection(mut stream: Box<dyn ReadWrite>, worker: &ServeWorker, tcp: bool) {
+/// Returns when the client has closed the connection.
+fn wait_for_close(mut client: impl Read) {
+    // The time limit is meant for reading a request.
+    while matches!(
+        io::copy(&mut client, &mut io::sink()),
+        Err(error) if error.kind() == ErrorKind::WouldBlock
+    ) {}
+}
+
+fn handle_connection<S: Sync>(
+    client: &S,
+    stop_reading: impl Fn() -> io::Result<()>,
+    worker: &ServeWorker,
+    tcp: bool,
+) where
+    for<'a> &'a S: Read + Write,
+{
+    let mut stream = client;
     let request = match read_request(&mut stream) {
         Ok(request) => request,
         Err(error) => {
@@ -322,6 +340,27 @@ fn handle_connection(mut stream: Box<dyn ReadWrite>, worker: &ServeWorker, tcp: 
             return;
         }
     };
+    let cancel = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            wait_for_close(client);
+            cancel.store(true, Ordering::SeqCst);
+        });
+        // The reading thread has to end even if the backend panics.
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            answer(&request, stream, worker, tcp, &cancel);
+        }));
+        let _ = stop_reading();
+    });
+}
+
+fn answer(
+    request: &Request,
+    mut stream: impl Write,
+    worker: &ServeWorker,
+    tcp: bool,
+    cancel: &AtomicBool,
+) {
     for (name, value) in &request.headers {
         if name == "origin" {
             let error = ApiError::new(
@@ -397,7 +436,6 @@ fn handle_connection(mut stream: Box<dyn ReadWrite>, worker: &ServeWorker, tcp: 
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
-    let cancel = AtomicBool::new(false);
     if chat.stream {
         let permit = match worker.admit() {
             Ok(permit) => permit,
@@ -410,7 +448,7 @@ fn handle_connection(mut stream: Box<dyn ReadWrite>, worker: &ServeWorker, tcp: 
         let mut headers_sent = false;
         let mut first = true;
         let mut tool_index = 0_usize;
-        let result = permit.run(&chat, &cancel, &mut |event| {
+        let result = permit.run(&chat, cancel, &mut |event| {
             if !ensure_stream_headers(&mut stream, &mut headers_sent) {
                 cancel.store(true, Ordering::SeqCst);
                 return false;
@@ -489,7 +527,7 @@ fn handle_connection(mut stream: Box<dyn ReadWrite>, worker: &ServeWorker, tcp: 
         let mut content = String::new();
         let mut reasoning_content = String::new();
         let mut tool_calls = Vec::new();
-        let result = permit.run(&chat, &cancel, &mut |event| {
+        let result = permit.run(&chat, cancel, &mut |event| {
             match event {
                 OutputEvent::Reasoning(text) => reasoning_content.push_str(&text),
                 OutputEvent::Content(text) => content.push_str(&text),
@@ -526,23 +564,18 @@ fn handle_connection(mut stream: Box<dyn ReadWrite>, worker: &ServeWorker, tcp: 
     }
 }
 
-trait ReadWrite: Read + Write {}
-impl<T: Read + Write> ReadWrite for T {}
-
 fn handle_tcp(stream: TcpStream, worker: &'static ServeWorker) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let boxed: Box<dyn ReadWrite> = Box::new(stream);
-    handle_connection(boxed, worker, true);
+    handle_connection(&stream, || stream.shutdown(Shutdown::Read), worker, true);
 }
 
 fn handle_uds(stream: UnixStream, worker: &'static ServeWorker) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let boxed: Box<dyn ReadWrite> = Box::new(stream);
-    handle_connection(boxed, worker, false);
+    handle_connection(&stream, || stream.shutdown(Shutdown::Read), worker, false);
 }
 
 pub fn model_id_for_path(path: &Path) -> String {
@@ -1416,4 +1449,17 @@ fn a_reply_starts_inside_the_call_that_the_client_chose() {
             .prompt_ids
             .ends_with(&[10, 200_023])
     );
+}
+
+#[test]
+fn a_silent_client_is_still_there_after_the_time_limit_of_a_request() {
+    let (stream, client) = UnixStream::pair().unwrap();
+    let limit = Duration::from_millis(1);
+    stream.set_read_timeout(Some(limit)).unwrap();
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| wait_for_close(&stream));
+        thread::sleep(limit * 50);
+        assert!(!waiting.is_finished());
+        drop(client);
+    });
 }

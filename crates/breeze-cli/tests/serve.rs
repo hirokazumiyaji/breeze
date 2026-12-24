@@ -17,7 +17,8 @@ use breeze_cli::api::{ChatRequest, CompletionDiagnostics, ResponseToolCall, Usag
 use breeze_cli::json::OrderedJson;
 use breeze_cli::muse_tools::Function;
 use breeze_cli::serve::{
-    ChatBackend, Completion, OutputEvent, ServeError, ServeWorker, ServerConfig, start,
+    ChatBackend, Completion, OutputEvent, RunningServer, ServeError, ServeWorker, ServerConfig,
+    start,
 };
 use breeze_cli::sse::collect_sse;
 
@@ -740,6 +741,94 @@ fn full_queue_returns_429_and_cancel_releases_worker() {
     assert!(result.is_err());
     assert!(cancel_observed.load(Ordering::SeqCst));
     assert_eq!(worker.active(), 0);
+    server.shutdown();
+}
+
+fn blocked_server(gate: &'static (Mutex<bool>, Condvar), config: ServerConfig) -> RunningServer {
+    let backend = MockBackend {
+        block: Some(gate),
+        ..MockBackend::new("ok")
+    };
+    start(Box::new(backend), config).expect("server")
+}
+
+fn wait_for_active(server: &RunningServer, wanted: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.worker().active() != wanted && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(server.worker().active(), wanted);
+}
+
+#[test]
+fn a_client_that_leaves_ends_a_request_that_has_nothing_to_send() {
+    let gate = Box::leak(Box::new((Mutex::new(false), Condvar::new())));
+    let path = socket_path("leave");
+    let address = SocketAddr::from(([127, 0, 0, 1], 0));
+    let server = blocked_server(gate, ServerConfig::both(address, path.to_path_buf()));
+    let leave = |mut client: Box<dyn Write>, stream| {
+        let request = chat_request(stream, "hi");
+        client.write_all(request.as_bytes()).expect("write request");
+        wait_for_active(&server, 1);
+        drop(client);
+        wait_for_active(&server, 0);
+    };
+    let address = server.tcp_addr().expect("addr");
+    for stream in [true, false] {
+        leave(Box::new(TcpStream::connect(address).expect("tcp")), stream);
+        leave(Box::new(UnixStream::connect(&path).expect("uds")), stream);
+    }
+    server.shutdown();
+}
+
+#[test]
+fn a_client_may_send_more_than_its_request() {
+    let gate = Box::leak(Box::new((Mutex::new(false), Condvar::new())));
+    let address = SocketAddr::from(([127, 0, 0, 1], 0));
+    let server = blocked_server(gate, ServerConfig::tcp(address));
+    let mut client = TcpStream::connect(server.tcp_addr().expect("addr")).expect("connect");
+    let request = chat_request(false, "hi");
+    client.write_all(request.as_bytes()).expect("write request");
+    wait_for_active(&server, 1);
+    client.write_all(b"\r\n").expect("write more");
+    thread::sleep(Duration::from_millis(50));
+    *gate.0.lock().expect("gate") = true;
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).expect("read response");
+    assert_eq!(status(&split_response(&response).0), 200);
+    server.shutdown();
+}
+
+struct PanickingBackend;
+
+impl ChatBackend for PanickingBackend {
+    fn model_id(&self) -> String {
+        String::from("test-model")
+    }
+
+    fn generate(
+        &mut self,
+        _: &ChatRequest,
+        _: &AtomicBool,
+        _: &mut dyn FnMut(OutputEvent) -> bool,
+    ) -> Result<Completion, ApiError> {
+        panic!("backend panicked")
+    }
+}
+
+#[test]
+fn a_panic_of_the_backend_closes_the_connection() {
+    let config = ServerConfig::tcp(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let server = start(Box::new(PanickingBackend), config).expect("server");
+    let mut client = TcpStream::connect(server.tcp_addr().expect("addr")).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    let request = chat_request(false, "hi");
+    client.write_all(request.as_bytes()).expect("write request");
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).expect("end of stream");
+    assert!(response.is_empty());
     server.shutdown();
 }
 
