@@ -1,0 +1,344 @@
+//! Keeps the instructions of agents on disk, so that a restart or a full KV cache
+//! does not make the model process them again.
+
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, Write};
+use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use breeze_models::Model;
+
+use crate::convert::{Sha256, hex};
+use crate::muse_tokenizer::MUSE_EOT_ID;
+
+/// Tokens per file.
+const BLOCK: usize = 256;
+
+pub struct DiskCache {
+    directory: PathBuf,
+    /// Most bytes that the files may take.
+    limit: u64,
+    /// Stands for this build and this model. Others compute other values.
+    identity: [u8; 32],
+}
+
+fn slots(origin: usize, block: usize) -> Range<usize> {
+    let first = origin + block * BLOCK;
+    first..first + BLOCK
+}
+
+impl DiskCache {
+    pub fn new(directory: PathBuf, model: &Path, limit: u64) -> io::Result<Self> {
+        let mut files = vec![std::env::current_exe()?];
+        for entry in fs::read_dir(model)? {
+            let entry = entry?;
+            if !entry.file_name().as_bytes().starts_with(b".") {
+                files.push(entry.path());
+            }
+        }
+        files.sort();
+        let mut hasher = Sha256::new();
+        for file in files {
+            let metadata = fs::metadata(&file)?;
+            hasher.update(file.as_os_str().as_bytes());
+            hasher.update(&metadata.len().to_le_bytes());
+            hasher.update(&metadata.mtime().to_le_bytes());
+            hasher.update(&metadata.mtime_nsec().to_le_bytes());
+        }
+        Ok(Self {
+            directory,
+            limit,
+            identity: hasher.finalize(),
+        })
+    }
+
+    /// One file for each whole block of the instructions, which are the first message
+    /// of a prompt. A name stands for all tokens up to the end of its block, so
+    /// prompts share the files before their first difference.
+    fn files(&self, prompt: &[u32]) -> Vec<PathBuf> {
+        let end = prompt.iter().position(|id| *id == MUSE_EOT_ID);
+        let (blocks, _) = prompt[..end.unwrap_or(0)].as_chunks::<BLOCK>();
+        let mut name = self.identity;
+        let paths = blocks.iter().map(|block| {
+            let mut hasher = Sha256::new();
+            hasher.update(&name);
+            for id in block {
+                hasher.update(&id.to_le_bytes());
+            }
+            name = hasher.finalize();
+            self.directory.join(hex(&name))
+        });
+        paths.collect()
+    }
+
+    /// Adds instructions to the `held` tokens of a prompt that the KV cache has from
+    /// slot `origin` on. Returns how many it has then.
+    pub(crate) fn load<M: Model>(
+        &self,
+        model: &mut M,
+        origin: usize,
+        held: usize,
+        prompt: &[u32],
+    ) -> usize {
+        let files = self.files(prompt);
+        for (block, file) in files.iter().enumerate().skip(held / BLOCK) {
+            let slots = slots(origin, block);
+            if !fs::read(file).is_ok_and(|saved| model.import_slots(slots, &saved).is_ok()) {
+                // `save` replaces a damaged file.
+                let _ = fs::remove_file(file);
+                return held.max(block * BLOCK);
+            }
+        }
+        held.max(files.len() * BLOCK)
+    }
+
+    /// Keeps the instructions of a prompt unless the KV cache had them before.
+    pub(crate) fn save<M: Model>(
+        &self,
+        model: &mut M,
+        origin: usize,
+        held: usize,
+        prompt: &[u32],
+    ) -> io::Result<()> {
+        let files = self.files(prompt);
+        if held >= files.len() * BLOCK {
+            return Ok(());
+        }
+        let mut builder = DirBuilder::new();
+        builder
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.directory)?;
+        // A file is useless without those before it, so they count as used later.
+        for (block, file) in files.iter().enumerate().rev() {
+            if !file.exists() {
+                let saved = model.export_slots(slots(origin, block));
+                let part = self.directory.join(std::process::id().to_string());
+                let mut output = File::create(&part)?;
+                output.write_all(&saved.map_err(io::Error::other)?)?;
+                // After a power failure a file must not have its name without its content.
+                output.sync_all()?;
+                fs::rename(part, file)?;
+            }
+            File::open(file)?.set_modified(SystemTime::now())?;
+        }
+        self.trim()
+    }
+
+    /// Deletes the files that nobody has used for the longest time.
+    fn trim(&self) -> io::Result<()> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&self.directory)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            files.push((metadata.modified()?, metadata.len(), entry.path()));
+        }
+        files.sort();
+        let mut total: u64 = files.iter().map(|(_, size, _)| size).sum();
+        for (_, size, path) in files {
+            if total <= self.limit {
+                break;
+            }
+            fs::remove_file(path)?;
+            total -= size;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+    use crate::generate::{GenerateError, INVALID, ScriptedModel, Worker, random_conversations};
+
+    const BYTES: u64 = BLOCK as u64 * 4;
+
+    type Server = Worker<ScriptedModel<fn(&[u32], usize) -> Vec<u32>>>;
+
+    /// Each token depends on everything that the model has read.
+    fn reply(read: &[u32], _: usize) -> Vec<u32> {
+        let step = |hash: u32, id: &u32| (hash ^ id).wrapping_mul(16_777_619);
+        let hash = read.iter().fold(1, step);
+        (0..20).map(|i| step(hash, &i) >> 20).collect()
+    }
+
+    fn folder(test: &str) -> PathBuf {
+        let name = format!("breeze-disk-cache-{test}-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        fs::create_dir_all(folder.join("model")).unwrap();
+        fs::write(folder.join("model/weights"), "weights").unwrap();
+        folder
+    }
+
+    fn disk(folder: &Path, blocks: u64) -> DiskCache {
+        let directory = folder.join("cache");
+        DiskCache::new(directory, &folder.join("model"), blocks * BYTES).unwrap()
+    }
+
+    fn start(folder: &Path, blocks: u64) -> Server {
+        let model = ScriptedModel::new(reply as fn(&[u32], usize) -> Vec<u32>);
+        Worker::new(model).with_disk_cache(Some(disk(folder, blocks)))
+    }
+
+    /// Checks the reply and returns how many tokens the model did not have to read.
+    fn ask(server: &mut Server, prompt: &[u32]) -> usize {
+        let cancel = AtomicBool::new(false);
+        let result = server.run_stream(prompt, 20, &[], &cancel, &mut |_| true);
+        let (generated, timings) = result.unwrap();
+        assert_eq!(generated.tokens, reply(prompt, 0));
+        timings.cached_prompt_tokens
+    }
+
+    /// Instructions that fill four blocks. The first two are the same in each place.
+    fn prompt(agent: u32, place: u32, question: u32) -> Vec<u32> {
+        let parts = [
+            &[agent; 600][..],
+            &[place; 500],
+            &[MUSE_EOT_ID],
+            &[question; 300],
+        ];
+        parts.concat()
+    }
+
+    #[test]
+    fn instructions_survive_a_restart() {
+        let folder = folder("restart");
+        for (place, question, hit) in [(1, 5, 0), (1, 6, 1024), (2, 5, 512), (2, 6, 1024)] {
+            let mut server = start(&folder, 100);
+            assert_eq!(ask(&mut server, &prompt(9, place, question)), hit);
+        }
+        // Nothing else is on disk, and nobody else can read it.
+        let files = fs::read_dir(folder.join("cache")).unwrap();
+        let sizes: Vec<u64> = files
+            .map(|file| file.unwrap().metadata().unwrap().len())
+            .collect();
+        assert_eq!(sizes, [BYTES; 6]);
+        assert_eq!(
+            fs::metadata(folder.join("cache")).unwrap().mode() & 0o777,
+            0o700
+        );
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn instructions_return_after_others_took_their_place() {
+        let folder = folder("return");
+        let mut server = start(&folder, 100);
+        for (place, question, hit) in [(1, 5, 0), (2, 5, 576), (1, 6, 1024), (2, 6, 1024)] {
+            assert_eq!(ask(&mut server, &prompt(9, place, question)), hit);
+        }
+        assert_eq!(ask(&mut server, &[3; 8000]), 0);
+        assert_eq!(ask(&mut server, &prompt(9, 1, 7)), 1024);
+        // The conversation itself goes on in memory. The disk is not needed for that.
+        fs::remove_dir_all(folder.join("cache")).unwrap();
+        let mut chat = prompt(9, 1, 7);
+        chat.extend(reply(&chat, 0));
+        chat.extend([4; 100]);
+        assert_eq!(ask(&mut server, &chat), 1408);
+        assert!(!folder.join("cache").exists());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_least_recently_used_instructions_leave_the_disk() {
+        for (test, blocks, sessions) in [
+            (
+                "order",
+                8,
+                &[(1, 0), (2, 0), (1, 1024), (3, 0), (1, 1024), (2, 0)][..],
+            ),
+            // The start of a prompt stays longest, because the rest needs it.
+            ("part", 6, &[(1, 0), (2, 0), (1, 512), (2, 512)]),
+            ("small", 2, &[(1, 0), (1, 512), (1, 512)]),
+        ] {
+            let folder = folder(test);
+            for (question, (agent, hit)) in (5..).zip(sessions) {
+                let mut server = start(&folder, blocks);
+                assert_eq!(
+                    ask(&mut server, &prompt(*agent, 1, question)),
+                    *hit,
+                    "{test}"
+                );
+                let files = fs::read_dir(folder.join("cache")).unwrap().count();
+                assert!(files as u64 <= blocks);
+            }
+            fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_is_replaced() {
+        let folder = folder("damaged");
+        ask(&mut start(&folder, 100), &prompt(9, 1, 5));
+        let file = &disk(&folder, 100).files(&prompt(9, 1, 5))[1];
+        fs::write(file, "damaged").unwrap();
+        for hit in [256, 1024] {
+            assert_eq!(ask(&mut start(&folder, 100), &prompt(9, 1, 6)), hit);
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn another_model_does_not_use_them() {
+        let folder = folder("model");
+        let weights = folder.join("model/weights");
+        ask(&mut start(&folder, 100), &prompt(9, 1, 5));
+        // The Finder leaves a hidden file.
+        fs::write(folder.join("model/.DS_Store"), "").unwrap();
+        assert_eq!(ask(&mut start(&folder, 100), &prompt(9, 1, 6)), 1024);
+        fs::write(&weights, "others").unwrap();
+        assert_eq!(ask(&mut start(&folder, 100), &prompt(9, 1, 6)), 0);
+        let written = File::open(&weights).unwrap();
+        written.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(ask(&mut start(&folder, 100), &prompt(9, 1, 6)), 0);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn only_instructions_that_the_model_has_read_go_to_disk() {
+        for (test, end, hit) in [("start", 512, 0), ("all", 1101, 1024)] {
+            let folder = folder(test);
+            let cancel = Box::leak(Box::new(AtomicBool::new(false)));
+            let mut server = start(&folder, 100);
+            server.model().leaves = Some((end, cancel));
+            let result = server.run(&prompt(9, 1, 5), 20, &[], cancel);
+            assert_eq!(result.err(), Some(GenerateError::Cancelled));
+            assert_eq!(
+                ask(&mut start(&folder, 100), &prompt(9, 1, 6)),
+                hit,
+                "{test}"
+            );
+            fs::remove_dir_all(folder).unwrap();
+        }
+        let folder = folder("error");
+        let result =
+            start(&folder, 100).run(&prompt(9, 1, INVALID), 20, &[], &AtomicBool::new(false));
+        assert!(matches!(result, Err(GenerateError::Model(_))));
+        assert_eq!(ask(&mut start(&folder, 100), &prompt(9, 1, 6)), 0);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn random_conversations_match_a_model_without_a_cache() {
+        static CANCEL: AtomicBool = AtomicBool::new(false);
+        let folder = folder("random");
+        let [returns, restored] = random_conversations(&CANCEL, &|| Some(disk(&folder, 5)));
+        assert!(returns > 200 && restored > 50, "{returns} {restored}");
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn requests_succeed_when_the_disk_does_not_take_anything() {
+        let folder = folder("full");
+        fs::write(folder.join("cache"), "").unwrap();
+        for _ in 0..2 {
+            assert_eq!(ask(&mut start(&folder, 100), &prompt(9, 1, 5)), 0);
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+}

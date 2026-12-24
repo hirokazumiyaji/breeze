@@ -7,6 +7,7 @@ pub mod api;
 pub mod backend;
 pub mod bench;
 pub mod convert;
+pub mod disk_cache;
 pub mod generate;
 #[cfg(feature = "structured")]
 pub mod grammar;
