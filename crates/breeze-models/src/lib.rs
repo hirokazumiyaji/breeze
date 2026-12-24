@@ -6,6 +6,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use breeze_core::budget::MemoryPlan;
 use qwen4::weights::{ValidatedIndex, ValidatedTensor};
@@ -189,6 +190,17 @@ pub trait Model {
     /// Commit input positions whose predictions will be discarded.
     fn prefill(&mut self, state: &mut Self::State, ids: &[u32]) -> Result<(), ModelError> {
         self.advance(state, ids).map(drop)
+    }
+
+    /// Copy the KV cache of whole tiles of prompt tokens out of the model. Slots
+    /// beyond the end of the ring count on from its start.
+    fn export_slots(&mut self, _slots: Range<usize>) -> Result<Vec<u8>, ModelError> {
+        Err(ModelError::Unsupported)
+    }
+
+    /// Put back what `export_slots` returned for as many slots of the same model.
+    fn import_slots(&mut self, _slots: Range<usize>, _saved: &[u8]) -> Result<(), ModelError> {
+        Err(ModelError::Unsupported)
     }
 
     fn checkpoint(&mut self, state: &Self::State) -> Result<Checkpoint, ModelError>;

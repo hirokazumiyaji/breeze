@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use breeze_cli::generate::{StateCursor, Worker};
 use breeze_cli::muse_backend::load_muse_parts;
 use breeze_cli::muse_gguf::load_draft;
-use breeze_cli::muse_gpu::{load_muse_gpu, load_muse_gpu_with_cache};
+use breeze_cli::muse_gpu::{MuseGpuModel, load_muse_gpu, load_muse_gpu_with_cache};
 use breeze_models::Model;
 
 const F32: u32 = 0;
@@ -207,6 +207,21 @@ fn draft_model_follows_the_context_and_keeps_the_output() {
     fs::remove_dir_all(&directory).unwrap();
 }
 
+/// Reads a text whose first `cached` tokens are in the KV cache. Returns the scores
+/// of the next token and the guesses of the draft model.
+fn read(
+    model: &mut MuseGpuModel,
+    (origin, cached): (usize, usize),
+    text: &[u32],
+) -> (Vec<f32>, Option<Vec<u32>>) {
+    let mut state = model.start().unwrap();
+    assert!(state.resume(origin, cached));
+    let (last, others) = text[cached..].split_last().unwrap();
+    model.prefill(&mut state, others).unwrap();
+    let logits = model.advance(&mut state, &[*last]).unwrap();
+    (Vec::from(logits.values()), model.draft(&state, 3).unwrap())
+}
+
 /// Two texts fill the KV cache, which has 512 slots for a context of 500 tokens.
 #[test]
 fn conversations_side_by_side_match_cold_runs() {
@@ -219,31 +234,44 @@ fn conversations_side_by_side_match_cold_runs() {
         let mut model = load_muse_gpu_with_cache(directory, 500, true)
             .unwrap()
             .model;
-        let mut read = |origin, cached, text: &[u32]| {
-            let mut state = model.start().unwrap();
-            assert!(state.resume(origin, cached));
-            let (last, others) = text[cached..].split_last().unwrap();
-            model.prefill(&mut state, others).unwrap();
-            let logits = model.advance(&mut state, &[*last]).unwrap();
-            (logits, model.draft(&state, 3).unwrap())
-        };
         let cold = texts.each_ref().map(|text| {
-            read(0, 0, &text[..128]);
-            read(0, 128, text)
+            read(&mut model, (0, 0), &text[..128]);
+            read(&mut model, (0, 128), text)
         });
         for origin in (0..512).step_by(64) {
             let places = [(origin, &texts[0]), ((origin + 256) % 512, &texts[1])];
             for (origin, text) in places {
-                read(origin, 0, &text[..128]);
+                read(&mut model, (origin, 0), &text[..128]);
             }
-            for ((origin, text), (logits, guesses)) in places.into_iter().zip(&cold) {
-                let result = read(origin, 128, text);
-                assert_eq!(result.0.values(), logits.values(), "{origin}");
-                assert_eq!(result.1, *guesses, "{origin}");
+            for ((origin, text), expected) in places.into_iter().zip(&cold) {
+                assert_eq!(read(&mut model, (origin, 128), text), *expected, "{origin}");
             }
         }
     }
     fs::remove_dir_all(&native).unwrap();
+}
+
+/// The KV cache is a ring of 512 slots. Some layers only look back 64 tokens.
+#[test]
+fn copied_slots_match_cold_runs() {
+    let directory = tiny_model("copy");
+    write_draft(&directory, 13);
+    let [mut source, mut target] = [(); 2].map(|()| {
+        let loaded = load_muse_gpu_with_cache(&directory, 500, true);
+        loaded.unwrap().model
+    });
+    let text: Vec<u32> = (0..200).map(|i| (i * 7 + i / 5) % 13).collect();
+    read(&mut source, (0, 0), &text[..192]);
+    let saved = source.export_slots(0..192).unwrap();
+    let cold = read(&mut source, (0, 192), &text);
+    for origin in [0, 128, 384] {
+        read(&mut target, (origin, 0), &[1; 192]);
+        assert!(target.import_slots(origin..origin + 128, &saved).is_err());
+        target.import_slots(origin..origin + 192, &saved).unwrap();
+        assert!(target.export_slots(origin..origin + 192).unwrap() == saved);
+        assert_eq!(read(&mut target, (origin, 192), &text), cold, "{origin}");
+    }
+    fs::remove_dir_all(&directory).unwrap();
 }
 
 #[test]
