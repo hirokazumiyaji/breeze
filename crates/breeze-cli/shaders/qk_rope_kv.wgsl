@@ -8,8 +8,12 @@ struct Params {
     rms_eps: f32,
 }
 
-struct Position {
+struct Batch {
     position: u32,
+    tokens: u32,
+    splits: u32,
+    // Slot of the conversation's first token.
+    origin: u32,
 }
 
 @group(0) @binding(0) var<storage, read> qkv: array<f32>;
@@ -17,7 +21,7 @@ struct Position {
 @group(0) @binding(2) var<storage, read_write> keys: array<Cached>;
 @group(0) @binding(3) var<storage, read_write> values: array<Cached>;
 @group(0) @binding(4) var<uniform> params: Params;
-@group(0) @binding(5) var<uniform> position_uniform: Position;
+@group(0) @binding(5) var<uniform> batch: Batch;
 // One weight per query channel, then one per key channel.
 @group(0) @binding(6) var<storage, read> weights: array<f32>;
 
@@ -55,7 +59,7 @@ fn qk_rope_kv(
 ) {
     let dim = params.head_dim;
     let half = dim / 2u;
-    let position = position_uniform.position + wg.y;
+    let position = batch.position + wg.y;
     // Each token has its keys first, then its values, then its queries.
     let kv_heads = params.kv_dim / dim;
     let is_q = wg.x >= kv_heads;
@@ -80,7 +84,8 @@ fn qk_rope_kv(
             q_out[dst + key_slot(i)] = a;
             q_out[dst + key_slot(i + half)] = b;
         } else {
-            let cache = (position % params.slots) * params.kv_dim + wg.x * dim;
+            let slot = (batch.origin + position) % params.slots;
+            let cache = slot * params.kv_dim + wg.x * dim;
             let v = base + params.kv_dim;
             values[cache + value_slot(i)] = Cached(qkv[v + i]);
             values[cache + value_slot(i + half)] = Cached(qkv[v + i + half]);

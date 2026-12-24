@@ -126,9 +126,10 @@ fn greedy_error(error: ModelError) -> GenerateError {
 pub trait StateCursor {
     fn cursor(&self) -> usize;
 
-    /// Go on after this many tokens of the last request. False if the model
-    /// does not keep them.
-    fn resume(&mut self, _position: usize) -> bool {
+    /// Go on after `position` tokens of an earlier request. The KV cache is a ring
+    /// of `context_limit` slots, rounded up to a whole `PROMPT_TILE`, and the
+    /// first token is in slot `origin`. False if the model does not keep them.
+    fn resume(&mut self, _origin: usize, _position: usize) -> bool {
         false
     }
 }
@@ -158,8 +159,8 @@ impl StateCursor for crate::muse_gpu::MuseGpuState {
         self.position()
     }
 
-    fn resume(&mut self, position: usize) -> bool {
-        self.resume_at(position)
+    fn resume(&mut self, origin: usize, position: usize) -> bool {
+        self.resume_at(origin, position)
     }
 }
 
@@ -638,7 +639,7 @@ where
     /// not fill a tile waits for the prompt.
     pub fn read_ahead(&mut self, text: &[u32]) -> Result<(), GenerateError> {
         let mut state = self.model.start()?;
-        if !state.resume(self.reusable(text)) {
+        if !state.resume(0, self.reusable(text)) {
             return Ok(());
         }
         self.forget();
@@ -681,7 +682,7 @@ where
         };
         let result = (|| {
             let mut state = self.model.start()?;
-            let reusable = state.resume(self.reusable(prompt));
+            let reusable = state.resume(0, self.reusable(prompt));
             let cached = state.cursor();
             let input = GreedyInput {
                 prompt,
@@ -834,7 +835,7 @@ impl StateCursor for ScriptedState {
         self.position
     }
 
-    fn resume(&mut self, position: usize) -> bool {
+    fn resume(&mut self, _origin: usize, position: usize) -> bool {
         self.position = position;
         self.cached = position;
         true

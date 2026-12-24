@@ -11,6 +11,10 @@ struct Params {
 
 struct Batch {
     position: u32,
+    tokens: u32,
+    splits: u32,
+    // Slot of the conversation's first token.
+    origin: u32,
 }
 
 @group(0) @binding(0) var<storage, read> q: array<vec4<f32>>;
@@ -40,7 +44,7 @@ fn attention(
     var sum = vec4<f32>(0.0);
     var total = 0.0;
     for (var key = position + 1u - min(position + 1u, params.window); key <= position; key++) {
-        let slot = key % params.slots * params.kv_dim / 4u + cached;
+        let slot = (batch.origin + key) % params.slots * params.kv_dim / 4u + cached;
         // Loading a model checks that scores are small enough to exponentiate.
         let weight = exp(subgroupAdd(dot(query, keys[slot])));
         sum += values[slot] * weight;

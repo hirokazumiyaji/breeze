@@ -4,10 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use breeze_cli::generate::Worker;
+use breeze_cli::generate::{StateCursor, Worker};
 use breeze_cli::muse_backend::load_muse_parts;
 use breeze_cli::muse_gguf::load_draft;
-use breeze_cli::muse_gpu::load_muse_gpu;
+use breeze_cli::muse_gpu::{load_muse_gpu, load_muse_gpu_with_cache};
 use breeze_models::Model;
 
 const F32: u32 = 0;
@@ -205,4 +205,43 @@ fn draft_model_follows_the_context_and_keeps_the_output() {
     }
     assert_eq!(generate(model), expected);
     fs::remove_dir_all(&directory).unwrap();
+}
+
+/// Two texts fill the KV cache, which has 512 slots for a context of 500 tokens.
+#[test]
+fn conversations_side_by_side_match_cold_runs() {
+    let portable = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
+    let native = tiny_model("slots");
+    write_draft(&native, 13);
+    let texts: [Vec<u32>; 2] =
+        [7, 5].map(|step| (0..256).map(|i| (i * step + i / 5) % 13).collect());
+    for directory in [&portable, &native] {
+        let mut model = load_muse_gpu_with_cache(directory, 500, true)
+            .unwrap()
+            .model;
+        let mut read = |origin, cached, text: &[u32]| {
+            let mut state = model.start().unwrap();
+            assert!(state.resume(origin, cached));
+            let (last, others) = text[cached..].split_last().unwrap();
+            model.prefill(&mut state, others).unwrap();
+            let logits = model.advance(&mut state, &[*last]).unwrap();
+            (logits, model.draft(&state, 3).unwrap())
+        };
+        let cold = texts.each_ref().map(|text| {
+            read(0, 0, &text[..128]);
+            read(0, 128, text)
+        });
+        for origin in (0..512).step_by(64) {
+            let places = [(origin, &texts[0]), ((origin + 256) % 512, &texts[1])];
+            for (origin, text) in places {
+                read(origin, 0, &text[..128]);
+            }
+            for ((origin, text), (logits, guesses)) in places.into_iter().zip(&cold) {
+                let result = read(origin, 128, text);
+                assert_eq!(result.0.values(), logits.values(), "{origin}");
+                assert_eq!(result.1, *guesses, "{origin}");
+            }
+        }
+    }
+    fs::remove_dir_all(&native).unwrap();
 }
