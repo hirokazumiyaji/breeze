@@ -5,7 +5,7 @@ use breeze_models::muse_glimmer::config::MuseGlimmerConfig;
 use breeze_models::muse_glimmer::weights::MuseMatrix;
 
 use super::{
-    Attention, GpuRunner, HeadLayout, Pipelines, Projection, VERIFY_BATCH, bind_buffers,
+    Attention, GpuRunner, HeadLayout, KvCache, Pipelines, Projection, VERIFY_BATCH, bind_buffers,
     bind_heads, create_buffer, lane_pipeline, record_op, record_pass, record_rows, storage_usage,
     tiled_attention, uniform_buffer, upload_f32,
 };
@@ -29,6 +29,7 @@ struct DraftLayer {
     attention_norm: wgpu::BindGroup,
     attention_conv: BlockConv,
     qkv: Projection,
+    cache: KvCache,
     qk: wgpu::BindGroup,
     attention: wgpu::BindGroup,
     o_proj: Projection,
@@ -138,7 +139,8 @@ impl DraftGpu {
                 slots,
                 theta: config.layer_rope_theta()[0],
             };
-            let [qk, attention] = bind_heads(device, queue, pipelines, shared, config, &heads);
+            let (cache, [qk, attention]) =
+                bind_heads(device, queue, pipelines, shared, config, &heads);
             Ok::<_, BackendError>(DraftLayer {
                 attention_norm: norm(&shared.hidden0, &weights.attention_norm, &shared.normed),
                 attention_conv: conv(
@@ -152,6 +154,7 @@ impl DraftGpu {
                     &shared.pre_mlp,
                     &qkv,
                 )?,
+                cache,
                 qk,
                 attention,
                 o_proj: project(
@@ -219,6 +222,10 @@ impl DraftGpu {
             kv_rows: 2 * kv_dim as u32,
             hidden_groups: (hidden as u32).div_ceil(4 * 256),
         })
+    }
+
+    pub(super) fn caches(&self) -> impl Iterator<Item = &KvCache> {
+        self.layers.iter().map(|layer| &layer.cache)
     }
 
     /// Keeps the hidden states that enter a target layer.

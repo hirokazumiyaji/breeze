@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::io::Read;
+use std::ops::Range;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
@@ -722,6 +723,7 @@ struct LayerGpu {
     attn_norms: wgpu::BindGroup,
     // Pairs with the next layer's input norm, except in the last layer.
     ffn_norms: wgpu::BindGroup,
+    cache: KvCache,
     qk: wgpu::BindGroup,
     attention: wgpu::BindGroup,
     qkv: Projection,
@@ -1043,11 +1045,12 @@ impl GpuRunner {
                     slots: kv_slots(window, capacity, prefix_cache),
                     theta: config.layer_rope_theta()[index],
                 };
-                let [qk, attention] =
+                let (cache, [qk, attention]) =
                     bind_heads(&device, &queue, &pipelines, &shared, config, &heads);
                 Ok(LayerGpu {
                     attn_norms,
                     ffn_norms,
+                    cache,
                     qk,
                     attention,
                     qkv: qkv_op,
@@ -1102,6 +1105,9 @@ struct HeadLayout<'a> {
     theta: f32,
 }
 
+/// The keys and the values of one layer. Each token fills one slot in both.
+type KvCache = [wgpu::Buffer; 2];
+
 /// Creates the KV cache of one layer. Binds it to the kernels that write and read it.
 fn bind_heads(
     device: &wgpu::Device,
@@ -1110,7 +1116,7 @@ fn bind_heads(
     shared: &Shared,
     config: &MuseGlimmerConfig,
     heads: &HeadLayout<'_>,
-) -> [wgpu::BindGroup; 2] {
+) -> (KvCache, [wgpu::BindGroup; 2]) {
     let head_dim = config.head_dim();
     let q_dim = config.num_attention_heads() * head_dim;
     let kv_dim = heads.kv_heads * head_dim;
@@ -1162,10 +1168,11 @@ fn bind_heads(
         &attention_params,
         &shared.position,
     ];
-    [
+    let binds = [
         bind_buffers(device, &pipelines.qk_layout, &qk),
         bind_buffers(device, &pipelines.attn_layout, &attention),
-    ]
+    ];
+    ([keys, values], binds)
 }
 
 fn kv_slots(window: usize, capacity: usize, prefix_cache: bool) -> usize {
@@ -1368,6 +1375,18 @@ impl GpuRunner {
     }
 
     fn read(&self, buffer: &wgpu::Buffer, size: u64) -> Result<Vec<f32>, BackendError> {
+        self.read_bytes(buffer, size, |bytes| {
+            let floats = bytes.as_chunks::<4>().0.iter();
+            floats.map(|bytes| f32::from_le_bytes(*bytes)).collect()
+        })
+    }
+
+    fn read_bytes<T>(
+        &self,
+        buffer: &wgpu::Buffer,
+        size: u64,
+        convert: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, BackendError> {
         let slice = buffer.slice(..size);
         let (sender, receiver) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -1387,15 +1406,16 @@ impl GpuRunner {
         };
         result.map_err(|error| BackendError::Io(format!("Metal map failed: {error}")))?;
         let data = slice.get_mapped_range();
-        let values = data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|bytes| f32::from_le_bytes(*bytes))
-            .collect();
+        let values = convert(&data);
         drop(data);
         buffer.unmap();
         Ok(values)
+    }
+
+    fn caches(&self) -> impl Iterator<Item = &wgpu::Buffer> {
+        let layers = self.layers.iter().map(|layer| &layer.cache);
+        let draft = self.draft.iter().flat_map(DraftGpu::caches);
+        layers.chain(draft).flatten()
     }
 }
 
@@ -1547,6 +1567,36 @@ impl MuseGpuModel {
         Ok(raw)
     }
 
+    /// How many bytes `copy_slots` needs.
+    fn saved_size(&self, slots: &Range<usize>) -> usize {
+        let ring = self.capacity.next_multiple_of(PROMPT_TILE);
+        let cached: u64 = self.runner.caches().map(wgpu::Buffer::size).sum();
+        cached as usize / ring * slots.len()
+    }
+
+    /// Copies tiles of the KV cache to a buffer of their own, or back.
+    fn copy_slots(&self, slots: Range<usize>, saved: &wgpu::Buffer, back: bool) {
+        let ring = self.capacity.div_ceil(PROMPT_TILE);
+        let mut encoder = self
+            .runner
+            .device
+            .create_command_encoder(&Default::default());
+        let mut offset = 0;
+        for cache in self.runner.caches() {
+            let size = cache.size() / ring as u64;
+            for tile in slots.start / PROMPT_TILE..slots.end / PROMPT_TILE {
+                let place = (tile % ring) as u64 * size;
+                if back {
+                    encoder.copy_buffer_to_buffer(saved, offset, cache, place, size);
+                } else {
+                    encoder.copy_buffer_to_buffer(cache, place, saved, offset, size);
+                }
+                offset += size;
+            }
+        }
+        self.runner.queue.submit(Some(encoder.finish()));
+    }
+
     /// Compile all Metal pipelines and prime the resident command path.
     pub fn warmup(&mut self) -> Result<(), ModelError> {
         let hidden = vec![0; self.config.hidden_size() * 4];
@@ -1630,6 +1680,28 @@ impl Model for MuseGpuModel {
             .map_err(|_| ModelError::InvalidState)?;
         let guesses = draft.selector_weights.select(id, &logits, &gates)?;
         Ok(Some(guesses))
+    }
+
+    fn export_slots(&mut self, slots: Range<usize>) -> Result<Vec<u8>, ModelError> {
+        let GpuRunner { device, queue, .. } = &self.runner;
+        let size = self.saved_size(&slots);
+        let usage = wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ;
+        let saved = create_buffer(device, queue, size, usage, &[]);
+        self.copy_slots(slots, &saved, false);
+        self.runner
+            .read_bytes(&saved, size as u64, |bytes| Vec::from(bytes))
+            .map_err(|_| ModelError::InvalidState)
+    }
+
+    fn import_slots(&mut self, slots: Range<usize>, saved: &[u8]) -> Result<(), ModelError> {
+        if saved.len() != self.saved_size(&slots) {
+            return Err(ModelError::InvalidCheckpoint);
+        }
+        let GpuRunner { device, queue, .. } = &self.runner;
+        let usage = wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
+        let saved = create_buffer(device, queue, saved.len(), usage, saved);
+        self.copy_slots(slots, &saved, true);
+        self.runner.wait().map_err(|_| ModelError::InvalidState)
     }
 
     fn checkpoint(&mut self, _state: &Self::State) -> Result<Checkpoint, ModelError> {
