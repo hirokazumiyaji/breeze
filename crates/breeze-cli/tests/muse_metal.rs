@@ -338,6 +338,31 @@ fn follow_ups_reuse_the_reply_that_they_repeat() {
 }
 
 #[test]
+fn a_follow_up_to_a_cancelled_reply_matches_a_cold_run() {
+    use breeze_cli::generate::GenerateError;
+    use std::sync::atomic::AtomicBool;
+
+    let mut cached = fixture_worker(true);
+    let mut cold = fixture_worker(false);
+    let cancel = AtomicBool::new(false);
+    let ids: Vec<_> = (0..100).map(|i| (i * 3 + i / 4) % 14).collect();
+    for (published, hit) in [(1, 64), (60, 128), (120, 192)] {
+        let mut chat = [&ids[..]].concat();
+        let result = cached.run_stream(&ids, 200, &[], &cancel, &mut |token| {
+            chat.push(token);
+            chat.len() < ids.len() + published
+        });
+        assert_eq!(result.err(), Some(GenerateError::Cancelled));
+        chat.extend([1, 2, 3]);
+        let (out, timing) = cached
+            .run_stream(&chat, 5, &[], &cancel, &mut |_| true)
+            .unwrap();
+        assert_eq!(timing.cached_prompt_tokens, hit);
+        assert_eq!(out.tokens, cold.run(&chat, 5, &[], &cancel).unwrap().tokens);
+    }
+}
+
+#[test]
 fn a_prompt_goes_on_after_the_tiles_that_were_read_ahead() {
     use std::sync::atomic::AtomicBool;
 
@@ -404,10 +429,11 @@ fn cached_prompt_reuses_exact_hits_and_complete_matching_batches() {
         cached.run_stream(&ids, 5, &[], &cancel, &mut |_| false),
         Err(GenerateError::Cancelled)
     ));
-    let (_, timing) = cached
+    let (out, timing) = cached
         .run_stream(&ids, 5, &[], &cancel, &mut |_| true)
         .unwrap();
-    assert_eq!(timing.cached_prompt_tokens, 0);
+    assert_eq!(timing.cached_prompt_tokens, ids.len());
+    assert_eq!(out.tokens, cold.run(&ids, 5, &[], &cancel).unwrap().tokens);
     cached.model();
     let (_, timing) = cached
         .run_stream(&ids, 5, &[], &cancel, &mut |_| true)

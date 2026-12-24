@@ -685,25 +685,36 @@ where
                 first: self.first_prediction,
             };
             self.forget();
-            let (generated, mut timings) = generate_greedy_timed(
+            let mut reply = Vec::new();
+            let mut result = generate_greedy_timed(
                 &mut self.model,
                 &mut state,
                 input,
                 max_tokens,
                 stop_ids,
                 cancel,
-                Some(on_token),
-            )?;
+                Some(&mut |token| {
+                    reply.push(token);
+                    on_token(token)
+                }),
+            );
+            let stop_token = match &mut result {
+                Ok((generated, timings)) => {
+                    timings.cached_prompt_tokens = cached;
+                    generated.stop_token
+                }
+                Err(GenerateError::Cancelled) => None,
+                Err(_) => return result,
+            };
             if reusable {
-                self.previous_prompt.extend_from_slice(prompt);
-                // The model never reads the last token of a reply that reaches its limit.
-                let read = state.cursor() - prompt.len();
-                self.previous_reply
-                    .extend(generated.tokens.iter().take(read));
-                self.first_prediction = generated.tokens.first().copied().or(generated.stop_token);
-                timings.cached_prompt_tokens = cached;
+                // The model has not read all of a prompt or reply that was cut short.
+                let read = state.cursor();
+                self.previous_prompt.extend(prompt.iter().take(read));
+                self.first_prediction = reply.first().copied().or(stop_token);
+                reply.truncate(read.saturating_sub(prompt.len()));
+                self.previous_reply = reply;
             }
-            Ok((generated, timings))
+            result
         })();
         if let Ok(transition) = decide(&session, Command::Cancel) {
             session = transition.into_next();
@@ -864,5 +875,27 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
 
     fn context_limit(&self) -> usize {
         8192
+    }
+}
+
+#[test]
+fn a_cancelled_request_leaves_its_prompt_and_reply_in_the_cache() {
+    let reply: Vec<u32> = (0..200).collect();
+    let cancel = AtomicBool::new(false);
+    let prompt = [7; 100];
+    // The model has not read the last token when the client leaves.
+    for (published, hit) in [(1, 64), (92, 128), (93, 192)] {
+        let mut worker = Worker::new(ScriptedModel::new(|_: &[u32], _| (0..200).collect()));
+        let mut left = published;
+        let result = worker.run_stream(&prompt, 200, &[], &cancel, &mut |_| {
+            left -= 1;
+            left > 0
+        });
+        assert_eq!(result.err(), Some(GenerateError::Cancelled));
+        let chat = [&prompt[..], &reply[..published], &[1, 2, 3]].concat();
+        let (_, timings) = worker
+            .run_stream(&chat, 1, &[], &cancel, &mut |_| true)
+            .unwrap();
+        assert_eq!(timings.cached_prompt_tokens, hit);
     }
 }
