@@ -53,24 +53,21 @@ pub fn cache_key(gguf: &Path, config: &MuseGlimmerConfig) -> u64 {
     hash
 }
 
-/// Cache file path in the user cache directory, or a configured directory.
+/// The user cache directory, or a configured directory.
+pub(crate) fn cache_directory() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os("BREEZE_MUSE_CACHE_DIR") {
+        return Some(PathBuf::from(value));
+    }
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    Some(home.join("Library").join("Caches").join("breeze"))
+}
+
+/// Cache file path in the cache directory.
 pub fn cache_file(key: u64) -> Option<PathBuf> {
     if std::env::var("BREEZE_MUSE_CACHE").ok().as_deref() == Some("0") {
         return None;
     }
-    let directory = if let Some(value) = std::env::var_os("BREEZE_MUSE_CACHE_DIR") {
-        PathBuf::from(value)
-    } else {
-        let home = PathBuf::from(std::env::var_os("HOME")?);
-        #[cfg(target_os = "macos")]
-        {
-            home.join("Library").join("Caches").join("breeze")
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            home.join(".cache").join("breeze")
-        }
-    };
+    let directory = cache_directory()?;
     if fs::create_dir_all(&directory).is_err() {
         return None;
     }

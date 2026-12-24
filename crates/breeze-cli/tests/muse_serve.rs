@@ -3,6 +3,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
+use std::process::Command;
 
 use breeze_cli::muse_backend::load_muse;
 use breeze_cli::serve::{MuseBackend, ServerConfig, start};
@@ -81,5 +82,24 @@ fn cached_muse_reports_reuse_and_repeats_the_reply() {
             assert_eq!(diag.cached_prompt_tokens, diag.prompt_ids.len());
             assert_eq!(first.as_ref(), Some(&diag.output_ids));
         }
+    }
+}
+
+#[test]
+fn the_disk_cache_needs_a_size_and_the_prefix_cache() {
+    for options in [
+        &["--disk-cache"][..],
+        &["--disk-cache", "much"],
+        &["--disk-cache", "4G"],
+        &["--disk-cache", "4G", "--disk-cache", "4G", "--prefix-cache"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_breeze"))
+            .args(["serve", "model"])
+            .args(options)
+            .output()
+            .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{error}");
+        assert!(error.starts_with("--disk-cache"), "{error}");
     }
 }
