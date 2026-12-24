@@ -1175,8 +1175,9 @@ fn kv_slots(window: usize, capacity: usize, prefix_cache: bool) -> usize {
         // The last KV write of a batch must leave the first query's window intact.
         capacity.min(window + PREFILL_BATCH - 1)
     };
-    // attention.metal reads blocks of eight keys, which must not cross the ring's end.
-    slots.next_multiple_of(8)
+    // attention.metal reads blocks of eight keys, which must not cross the ring's
+    // end. `StateCursor::resume` promises whole tiles.
+    slots.next_multiple_of(PROMPT_TILE)
 }
 
 fn record_pass(
@@ -1271,19 +1272,25 @@ impl GpuRunner {
         self.queue.submit(Some(encoder.finish()));
     }
 
+    fn write_batch(&self, hidden: &[u8], state: &MuseGpuState, batch: u32) {
+        let values = uniform_bytes(&[
+            state.position as u32,
+            batch,
+            Attention::splits(batch),
+            state.origin as u32,
+        ]);
+        self.queue.write_buffer(&self.shared.hidden0, 0, hidden);
+        self.queue.write_buffer(&self.shared.position, 0, &values);
+    }
+
     fn advance_hidden(
         &mut self,
         hidden: &[u8],
-        position: usize,
+        state: &MuseGpuState,
         batch: u32,
         outputs: u32,
     ) -> Result<Vec<f32>, BackendError> {
-        self.queue.write_buffer(&self.shared.hidden0, 0, hidden);
-        self.queue.write_buffer(
-            &self.shared.position,
-            0,
-            &uniform_bytes(&[position as u32, batch, Attention::splits(batch)]),
-        );
+        self.write_batch(hidden, state, batch);
         let heads = self.num_heads as u32;
         let kv_heads = self.num_kv_heads as u32;
         let silu_groups = (self.intermediate as u32).div_ceil(256);
@@ -1341,15 +1348,10 @@ impl GpuRunner {
         &self,
         draft: &DraftGpu,
         hidden: &[u8],
-        position: usize,
+        state: &MuseGpuState,
     ) -> Result<(Vec<f32>, Vec<f32>), BackendError> {
         let batch = VERIFY_BATCH as u32;
-        self.queue.write_buffer(&self.shared.hidden0, 0, hidden);
-        self.queue.write_buffer(
-            &self.shared.position,
-            0,
-            &uniform_bytes(&[position as u32, batch, Attention::splits(batch)]),
-        );
+        self.write_batch(hidden, state, batch);
         let silu_groups = (self.intermediate as u32).div_ceil(256);
         self.submit(|pass| {
             draft.record_block(pass, &self.pipelines, (&self.silu_bind, silu_groups));
@@ -1408,13 +1410,15 @@ pub struct MuseGpuModel {
 
 /// Recurrent state for the GPU runner (KV caches live on the GPU).
 pub struct MuseGpuState {
+    origin: usize,
     position: usize,
     prefix_cache: bool,
 }
 
 impl MuseGpuState {
-    pub(crate) fn resume_at(&mut self, position: usize) -> bool {
+    pub(crate) fn resume_at(&mut self, origin: usize, position: usize) -> bool {
         if self.prefix_cache {
+            self.origin = origin;
             self.position = position;
         }
         self.prefix_cache
@@ -1533,7 +1537,7 @@ impl MuseGpuModel {
                 .runner
                 .advance_hidden(
                     &hidden,
-                    state.position,
+                    state,
                     tokens.len() as u32,
                     if last { outputs as u32 } else { 0 },
                 )
@@ -1546,8 +1550,9 @@ impl MuseGpuModel {
     /// Compile all Metal pipelines and prime the resident command path.
     pub fn warmup(&mut self) -> Result<(), ModelError> {
         let hidden = vec![0; self.config.hidden_size() * 4];
+        let state = self.start()?;
         self.runner
-            .advance_hidden(&hidden, 0, 1, 1)
+            .advance_hidden(&hidden, &state, 1, 1)
             .map(|_| ())
             .map_err(|_| ModelError::InvalidState)
     }
@@ -1558,6 +1563,7 @@ impl Model for MuseGpuModel {
 
     fn start(&mut self) -> Result<Self::State, ModelError> {
         Ok(MuseGpuState {
+            origin: 0,
             position: 0,
             prefix_cache: self.prefix_cache,
         })
@@ -1620,7 +1626,7 @@ impl Model for MuseGpuModel {
         }
         let (logits, gates) = self
             .runner
-            .run_draft(draft, &hidden, state.position)
+            .run_draft(draft, &hidden, state)
             .map_err(|_| ModelError::InvalidState)?;
         let guesses = draft.selector_weights.select(id, &logits, &gates)?;
         Ok(Some(guesses))

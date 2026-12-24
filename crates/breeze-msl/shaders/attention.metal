@@ -20,6 +20,8 @@ struct Batch {
     uint position;
     uint tokens;
     uint splits;
+    // Slot of the conversation's first token, a multiple of eight.
+    uint origin;
 };
 
 // Each simdgroup scores eight queries that share their keys: eight tokens of
@@ -105,7 +107,7 @@ kernel void attention(
     float2 total = 0.0f;
     for (uint i = blocks * group.z / batch.splits; i < blocks * (group.z + 1) / batch.splits; i++) {
         const uint first_key = (first_block + i) * 8;
-        const uint slot = first_key % params.slots;
+        const uint slot = (batch.origin + first_key) % params.slots;
         device const Cached4 *from_keys = keys + ((slot + r) * params.kv_dim + channels) / 4 + pair * 8;
         device const Cached4 *from_values = values + ((slot + pair * 2) * params.kv_dim + channels) / 4 + r * 4;
         // Loading everything first overlaps the loads with the products.
