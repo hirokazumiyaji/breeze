@@ -661,8 +661,8 @@ next prediction. For an exact match they reuse the whole prompt and recheck its
 prediction against the new stop list. A failed generation invalidates all reuse.
 A cancelled one [leaves what the model has read](#follow-up-questions), and one
 that does not fit into the context changes nothing. All requests to the same
-server share the worker, so enable this only for a single trusted user. There is
-no disk persistence.
+server share the worker, so enable this only for a single trusted user. Only
+[instructions](#instructions-on-disk) go to disk, and only on request.
 Benchmarks remain independent. Usage counts the entire prompt, including
 the part reported as `cached_prompt_tokens` in `breeze_diagnostics`.
 
@@ -1688,7 +1688,32 @@ file of 1,109 tokens.
 
 **Title.** OpenCode first asks for a title of the session. This took 9.3 s and
 replaced the agent's instructions in the cache. They [now
-stay](#several-conversations) for the next session.
+stay](#several-conversations) for the next session. The request names no effort and
+gets the highest. A second entry for the same model with a lower effort avoids that.
+In this example, the provider is called `local`:
+
+```json
+{
+  "small_model": "local/quick",
+  "provider": {
+    "local": {
+      "models": {
+        "quick": {
+          "id": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL",
+          "name": "quick",
+          "reasoning": true,
+          "options": { "reasoningEffort": "low" },
+          "limit": { "context": 32768, "output": 8192 }
+        }
+      }
+    }
+  }
+}
+```
+
+On 2026-12-24, titles then took 1.0 to 2.6 instead of 7 to 14 s. Three sessions like
+those [below](#several-conversations) took 67.8, 8.2 and 23.2 instead of 73.5, 13.2
+and 28.3 s and gave the same answers.
 
 **Arguments.** The schema of a tool does not constrain the model. One of the 24
 calls left out a required parameter. The agent returned an error, and the model
@@ -1748,11 +1773,68 @@ short requests and chats. With 32,768 positions, the worker had to process 38% t
 73% of the prompt tokens that it processes when it keeps only the last
 conversation. With 65,536 positions, which allocate 2.3 GiB more and ran at the
 same speed, agents needed 22% to 49%. Only OpenCode in two folders at once gained
-nothing: its sessions share most of their prompts and therefore one place.
+nothing: its sessions share most of their prompts and therefore one place. The
+[disk](#instructions-on-disk) helps there.
 
 Thresholds of 1/16 and 1/4 worked as well as an eighth. A fixed distance between
 conversations, a distance in proportion to their lengths, and dropping the oldest
 ones first were not better overall.
+
+### Instructions on disk
+
+The first session after each start of the server used to process all instructions
+again, and so did an agent whose instructions had left the KV cache. With
+`serve --prefix-cache --disk-cache 4G`, the worker keeps the KV cache of
+instructions on disk, too.
+
+**What.** Instructions are the first message of a prompt: the system prompt, the
+tools and the effort. Agents often add the folder, the date and files such as
+`AGENTS.md`. Questions, replies and the files that an agent reads later stay in
+memory.
+
+**Files.** Each file holds 256 tokens for all layers of the model and its draft
+model, which are 18 MiB. Its name is a hash of the build, the model and all tokens
+up to the end of the block. Sessions in two folders therefore share the files
+before the name of the folder, and no other build or model reads them. The files are
+in `~/Library/Caches/breeze/instructions`, which only the user can open.
+
+**When.** The worker writes after a request whose instructions were not in memory,
+and reads when the disk has more of them than the memory. Above the limit, the files
+that were not used for the longest time go first. The end of a prompt goes before its
+start. The worker deletes after it writes, so new instructions exceed the limit for a
+moment, by 0.9 GiB with OpenCode.
+
+**OpenCode.** Four sessions per build asked about a small Python file on 2026-12-24,
+on AC power and next to other programs. The server was started again before each of
+them, with 32,768 positions. Titles used the low effort.
+
+| Session | Prompt processed before → after (tokens) | Before → after (s) | Whole session before → after (s) |
+| --- | ---: | ---: | ---: |
+| First | 12,882 → 12,878 | 55.6 → 56.9 | 66.7 → 70.2 |
+| Second, same folder | 12,891 → 87 | 54.9 → 0.8 | 67.8 → 9.0 |
+| Third, another folder | 12,882 → 3,918 | 63.6 → 16.9 | 77.8 → 23.6 |
+| Fourth, that folder | 12,891 → 87 | 64.4 → 0.8 | 80.0 → 9.9 |
+
+Both builds gave the same answers. Their prompts differ by four tokens because the
+names of the test folders do. The files of both folders took 1.2 GiB. Writing the
+first 12,800 tokens added 0.8 to 0.9 s to the end of the first reply, and reading
+them took 0.3 to 0.4 s.
+
+**Two folders in turns.** Requests of two such sessions, one per folder, ran in turns
+in one server. At each switch, the worker used to process 3,881 to 4,020 tokens again,
+and answers began after 19.1 to 20.7 s. Now it reads the tools from the disk. The
+remaining 233 to 372 tokens took 1.8 to 2.5 s, with the same predictions.
+
+**Limit.** A simulation drew sessions of one or two agents and subagents over 16
+days, with the date and the folder in the system prompt and two restarts a day. With
+32,768 positions, the worker had to process 43% to 80% of the tokens that it processes
+without the disk. A limit of 2 GiB was nearly as good as 4, and 1 GiB was worse with
+several agents. The worker wrote 0.3 to 1.6 GiB per day.
+
+**Other ways.** Whole conversations would take more space and leave more private text
+on the disk. The last window of the sliding layers is a third of the size, but it
+fits only prompts with the same date and folder. Commands to save and restore need
+clients that send them.
 
 ## Historical measurements and limits
 
