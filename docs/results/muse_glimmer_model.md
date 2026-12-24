@@ -1626,9 +1626,21 @@ answer began after 0.5 instead of 43 s and reused 8,320 of 8,363 tokens. OpenCod
 continued a stopped answer after 0.9 instead of 86 s and reused 15,552 of 15,620
 tokens. The answers were the same as before.
 
-The server notices a closed connection only when it sends something. If the
-client leaves earlier, the model first processes the rest of the prompt or
-finishes the call that it is writing.
+The server used to notice a closed connection only when it sent something. A
+client that left during a prompt, during a tool call or without streaming kept
+the next request waiting until the model had finished. Now the server reads from
+the connection, and the model stops at the next token or batch of the prompt. The
+next request was a short question. Two runs per build, in turns, on battery in low
+power mode:
+
+| The client left | First token of the next answer, before (s) | After (s) |
+| --- | ---: | ---: |
+| while a file was written with a tool | 40.5, 47.3 | 1.6, 1.6 |
+| 4 s into a reply without streaming | 63.4, 83.7 | 0.4, 0.5 |
+| 3 s into a prompt of 8,258 tokens | 67.6, 84.9 | 3.1, 2.3 |
+
+Two coding agents were stopped while Muse wrote a file for them. Both closed the
+connection at once, and the server was free again after 0.2 s.
 
 **Chats with `run`.** These leave the reasoning out, too. With `--prefix-cache`,
 the chat now processes an answer right after printing it, while the user reads.
