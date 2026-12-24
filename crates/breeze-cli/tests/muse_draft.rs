@@ -245,3 +245,27 @@ fn conversations_side_by_side_match_cold_runs() {
     }
     fs::remove_dir_all(&native).unwrap();
 }
+
+#[test]
+fn turns_of_several_conversations_match_cold_runs() {
+    let directory = tiny_model("turns");
+    write_draft(&directory, 13);
+    let cancel = AtomicBool::new(false);
+    let [mut cached, mut cold] = [true, false].map(|prefix_cache| {
+        let loaded = load_muse_gpu_with_cache(&directory, 1000, prefix_cache);
+        Worker::new(loaded.unwrap().model)
+    });
+    let mut chats: [Vec<u32>; 3] =
+        [7, 5, 3].map(|step| (0..90).map(|i| (i * step + i / 5) % 13).collect());
+    for turn in 0..9 {
+        let chat = &mut chats[turn % 3];
+        chat.extend([1, 2, turn as u32]);
+        let (out, timings) = cached
+            .run_stream(chat, 40, &[], &cancel, &mut |_| true)
+            .unwrap();
+        assert_eq!(timings.cached_prompt_tokens > 0, turn >= 3);
+        assert_eq!(out.tokens, cold.run(chat, 40, &[], &cancel).unwrap().tokens);
+        chat.extend(out.tokens);
+    }
+    fs::remove_dir_all(&directory).unwrap();
+}
