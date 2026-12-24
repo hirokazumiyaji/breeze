@@ -78,7 +78,8 @@
   Full layers retain the configured context. The cache holds FP16 values. For
   this checkpoint, a 32,768-token context allocates 0.50 GiB for keys and values.
   With `--prefix-cache`, sliding layers retain the full context so that the worker
-  can reuse matching 64-token blocks. Attention still respects the configured
+  can reuse matching 64-token blocks of [several
+  conversations](#several-conversations). Attention still respects the configured
   window. The KV buffers then use 1.63 GiB at 32,768 positions or 0.41 GiB at
   8,192. `BREEZE_MUSE_F16_PREFILL=0` keeps the cache in FP32, which doubles these
   sizes.
@@ -137,7 +138,10 @@
   4,096-token test compares the last token of a full batch against a separate
   decode step. The cache tests cover an exact
   match, edits on either side of a batch boundary, a shortened input,
-  cancellation, external model access and context overflow. Streaming
+  cancellation, external model access and context overflow. Two conversations
+  that fill the ring must match cold runs bit for bit wherever they start, and
+  3,000 random turns of four conversations must match a scripted model without a
+  cache. Streaming
   tests cover multi-token UTF-8 and cache accounting in diagnostics.
 - `muse_draft` writes a tiny model and a draft model to GGUF files. The draft model
   must load with its BF16 matrices converted, follow its context independently of
@@ -649,14 +653,16 @@ baseline exactly. The follow-up processed just 24 new tokens, so dividing
 its entire input length by the time would overstate GPU throughput.
 
 The cache is off by default. The Muse Metal `run` and `serve` workers retain
-the last prompt's IDs and first prediction alongside the KV buffers.
+the IDs of [several conversations](#several-conversations) alongside the KV
+buffers, and the first prediction after the last prompt of each.
 For a changed prompt, they reuse whole matching blocks of 64 tokens, also from
 [the reply](#follow-up-questions), and process a nonempty suffix to obtain the
 next prediction. For an exact match they reuse the whole prompt and recheck its
-prediction against the new stop list. A failed generation invalidates reuse. A
-cancelled one [leaves what the model has read](#follow-up-questions). All
-requests to the same server share the worker, so enable this only for a single
-trusted user. There is no disk persistence.
+prediction against the new stop list. A failed generation invalidates all reuse.
+A cancelled one [leaves what the model has read](#follow-up-questions), and one
+that does not fit into the context changes nothing. All requests to the same
+server share the worker, so enable this only for a single trusted user. There is
+no disk persistence.
 Benchmarks remain independent. Usage counts the entire prompt, including
 the part reported as `cached_prompt_tokens` in `breeze_diagnostics`.
 
@@ -1681,11 +1687,72 @@ worker then processed a reply with reasoning again, which took 10.5 s after a ne
 file of 1,109 tokens.
 
 **Title.** OpenCode first asks for a title of the session. This took 9.3 s and
-replaced the cache, so every new session processes its instructions again.
+replaced the agent's instructions in the cache. They [now
+stay](#several-conversations) for the next session.
 
 **Arguments.** The schema of a tool does not constrain the model. One of the 24
 calls left out a required parameter. The agent returned an error, and the model
 repeated the call correctly.
+
+### Several conversations
+
+OpenCode opens each session with a short request for a title. That request used to
+replace the agent's instructions in the KV cache. Now the worker remembers every
+conversation that is still in the cache.
+
+**Place.** The KV cache is a ring with a slot for each position of the context.
+Each conversation has a first slot of its own, a multiple of 64. Positions,
+rotations and the blocks of eight keys stay the same, so logits equal those of a
+cold run bit for bit. Most of the ring used to be free, so this takes no more
+memory: after a short prompt, the server used 21.9 to 22.0 GiB before and 21.7 to
+22.0 GiB after.
+
+A prompt goes on with the conversation that has most of it and overwrites what it
+does not repeat. It must repeat at least an eighth of the last prompt there.
+Otherwise it counts as new, so that a short request with the same system prompt
+does not replace the tools of an agent. A new prompt is centered in the largest
+gap, because it and the conversation before it are likely to grow. The worker
+forgets a conversation when another one overwrites its start. One that fills the
+context replaces all others.
+
+**OpenCode.** Three sessions per build asked about a small Python file on
+2026-12-24, on AC power and next to other programs. Each build had one server with
+32,768 positions.
+
+| Session | Prompt processed before → after (tokens) | Before → after (s) | Whole session before → after (s) |
+| --- | ---: | ---: | ---: |
+| First | 12,878 → 12,878 | 66.6 → 64.0 | 85.9 → 85.1 |
+| Second, same folder | 12,887 → 23 | 66.3 → 0.3 | 88.3 → 16.4 |
+| Third, another folder | 12,878 → 3,726 | 66.2 → 19.2 | 86.9 → 34.5 |
+
+The chat template puts the tools after the system prompt, which names the folder.
+A session in another folder therefore processes the tools again. The request for
+the title still comes first and took 10 to 14 s in each session.
+
+**Two agents.** Recorded requests of OpenCode and another coding agent ran in
+turns with 32,768 positions and replies of 20 tokens. Their first prompts had
+12,876 and 8,267 tokens, and answers began after 55 and 36 s. Both stayed in the
+cache: in the next session of each agent, this took 0.5 s.
+
+The system prompt of the other agent is short and names the folder, so sessions in
+two folders share only 448 tokens. Without the rule of an eighth, one replaced the
+other, and each switch took 35 s. Now both stay, and a switch took 0.4 to 0.6 s.
+
+The same requests got the same answers from both builds, at the same speed: 1,024
+prompt tokens ran at 215 tokens/s before and 213 after in eight runs of `bench`
+each, taken in turns, with a spread of 202 to 226. A conversation in the middle of
+the ring or across its end took as long as one at its start.
+
+**Other rules.** A simulation drew random sessions of one or two agents, subagents,
+short requests and chats. With 32,768 positions, the worker had to process 38% to
+73% of the prompt tokens that it processes when it keeps only the last
+conversation. With 65,536 positions, which allocate 2.3 GiB more and ran at the
+same speed, agents needed 22% to 49%. Only OpenCode in two folders at once gained
+nothing: its sessions share most of their prompts and therefore one place.
+
+Thresholds of 1/16 and 1/4 worked as well as an eighth. A fixed distance between
+conversations, a distance in proportion to their lengths, and dropping the oldest
+ones first were not better overall.
 
 ## Historical measurements and limits
 
