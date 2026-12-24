@@ -18,12 +18,14 @@ use crate::api::{
     response_stream_headers,
 };
 use crate::backend::LoadedModel;
+use crate::disk_cache::DiskCache;
 use crate::generate::{FinishReason, GenerateError, StateCursor, Worker};
 use crate::muse_backend::{is_muse_model, load_muse};
 use crate::muse_tokenizer::{
     MuseTokenizer, ReasoningEffort, ReplyText, stop_token_ids as muse_stop_token_ids,
 };
 use crate::muse_tools::{escape_header, read_arguments};
+use crate::options::parse_size;
 use crate::sse::{
     render_content_chunk, render_diagnostics_chunk, render_reasoning_chunk, render_tool_chunk,
 };
@@ -929,6 +931,11 @@ where
         }
     }
 
+    pub fn with_disk_cache(mut self, disk: Option<DiskCache>) -> Self {
+        self.worker = self.worker.with_disk_cache(disk);
+        self
+    }
+
     /// Set the effort for requests that do not ask for one.
     pub fn with_reasoning_effort(mut self, reasoning_effort: ReasoningEffort) -> Self {
         self.reasoning_effort = reasoning_effort;
@@ -1081,6 +1088,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut filtered = Vec::new();
     let mut uds: Option<PathBuf> = None;
     let mut bind: Option<SocketAddr> = None;
+    let mut disk_limit = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -1122,6 +1130,18 @@ pub fn run_cli(args: &[String]) -> i32 {
                     }
                 }
             }
+            "--disk-cache" => {
+                if disk_limit.is_some() {
+                    eprintln!("--disk-cache may only be specified once");
+                    return 2;
+                }
+                index += 1;
+                let Some(Ok(limit)) = args.get(index).map(|value| parse_size(value)) else {
+                    eprintln!("--disk-cache requires a size such as 4G");
+                    return 2;
+                };
+                disk_limit = Some(limit.as_u64());
+            }
             other => filtered.push(String::from(other)),
         }
         index += 1;
@@ -1146,7 +1166,12 @@ pub fn run_cli(args: &[String]) -> i32 {
     let parsed = crate::run::parse_run_arguments(&filtered);
     let arguments = match parsed {
         crate::run::RunParse::Help => {
-            println!("Usage: breeze serve MODEL [--listen ADDR] [--uds PATH] [run options]");
+            println!(
+                "Usage: breeze serve MODEL [--listen ADDR] [--uds PATH] [--disk-cache SIZE] [run options]"
+            );
+            println!(
+                "--disk-cache SIZE lets the instructions of agents survive a restart. It requires --prefix-cache."
+            );
             println!(
                 "Unavailable in this build: --idle-evict, --offload-ple, --mtp-depth, --kv q8, tools with Qwen, real-model streaming cancellation"
             );
@@ -1161,6 +1186,10 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
         crate::run::RunParse::Run(arguments) => arguments,
     };
+    if disk_limit.is_some() && !arguments.prefix_cache {
+        eprintln!("--disk-cache requires --prefix-cache");
+        return 2;
+    }
     if let Some(path) = &uds
         && let Err(error) = socket_temp_length(path)
     {
@@ -1216,6 +1245,18 @@ pub fn run_cli(args: &[String]) -> i32 {
         #[cfg(target_os = "macos")]
         {
             if crate::run::muse_metal_enabled() {
+                let disk = disk_limit.map(|limit| {
+                    let directory = crate::muse_cache::cache_directory()
+                        .ok_or_else(|| io::Error::other("HOME is not set"))?;
+                    DiskCache::new(directory.join("instructions"), &arguments.model, limit)
+                });
+                let disk = match disk.transpose() {
+                    Ok(disk) => disk,
+                    Err(error) => {
+                        eprintln!("cannot use the disk cache: {error}");
+                        return 1;
+                    }
+                };
                 match crate::muse_gpu::load_muse_gpu_with_cache(
                     &arguments.model,
                     arguments.context,
@@ -1225,7 +1266,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                         return start_muse_server(
                             Box::new(
                                 MuseBackend::new_loaded(loaded.model, loaded.tokenizer, model_id)
-                                    .with_reasoning_effort(effort),
+                                    .with_reasoning_effort(effort)
+                                    .with_disk_cache(disk),
                             ),
                             bind,
                             uds,
@@ -1320,6 +1362,34 @@ fn muse_reports_its_reasoning_and_reads_that_of_earlier_replies() {
     let prompt = completion.diagnostics.unwrap().prompt_ids;
     let earlier = [200_023, 0, 0, 0, 200_007];
     assert!(prompt.windows(5).any(|ids| ids == earlier));
+}
+
+#[test]
+fn a_restarted_server_takes_instructions_from_the_disk() {
+    let name = format!("breeze-serve-disk-{}", std::process::id());
+    let directory = std::env::temp_dir().join(name);
+    let model_files = directory.join("model");
+    fs::create_dir_all(&model_files).unwrap();
+    let system = "a".repeat(300);
+    for (question, hit) in [("a", 0), ("aa", 256)] {
+        let body = format!(
+            r#"{{"model":"muse","breeze_diagnostics":true,"messages":[
+                {{"role":"system","content":"{system}"}},
+                {{"role":"user","content":"{question}"}}
+            ]}}"#
+        );
+        let request = parse_chat_request(body.as_bytes(), "muse").unwrap();
+        let disk = DiskCache::new(directory.join("instructions"), &model_files, 1 << 20);
+        let model = crate::generate::ScriptedModel::new(|_: &[u32], _| vec![0]);
+        let tokenizer = crate::muse_tokenizer::reply_tokenizer();
+        let mut backend = MuseBackend::new_loaded(model, tokenizer, String::from("muse"))
+            .with_disk_cache(Some(disk.unwrap()));
+        let completion = backend
+            .generate(&request, &AtomicBool::new(false), &mut |_| true)
+            .unwrap();
+        assert_eq!(completion.diagnostics.unwrap().cached_prompt_tokens, hit);
+    }
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
