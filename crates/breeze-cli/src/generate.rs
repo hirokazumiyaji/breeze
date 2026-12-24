@@ -671,6 +671,10 @@ where
         cancel: &AtomicBool,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Generated, GenerationTimings), GenerateError> {
+        // A client that left the queue must not cost the others their cache.
+        if cancel.load(Ordering::SeqCst) {
+            return Err(GenerateError::Cancelled);
+        }
         let mut session = match decide(&Session::new(), Command::Cold) {
             Ok(transition) => transition.into_next(),
             Err(_) => return Err(GenerateError::Model(ModelError::InvalidState)),
@@ -801,6 +805,8 @@ fn lookup_copies_the_latest_text_after_the_longest_match() {
 pub(crate) struct ScriptedModel<F> {
     script: F,
     cache: Vec<u32>,
+    /// The client leaves when the model has read this many tokens.
+    leaves: Option<(usize, &'static AtomicBool)>,
 }
 
 #[cfg(test)]
@@ -809,6 +815,7 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
         Self {
             script,
             cache: Vec::new(),
+            leaves: None,
         }
     }
 }
@@ -862,6 +869,11 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
         self.cache.truncate(state.position);
         self.cache.extend_from_slice(ids);
         state.position += ids.len();
+        if let Some((end, cancel)) = self.leaves
+            && state.position >= end
+        {
+            cancel.store(true, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -898,4 +910,31 @@ fn a_cancelled_request_leaves_its_prompt_and_reply_in_the_cache() {
             .unwrap();
         assert_eq!(timings.cached_prompt_tokens, hit);
     }
+}
+
+#[test]
+fn a_prompt_cut_short_leaves_what_the_model_has_read_in_the_cache() {
+    let cancel = Box::leak(Box::new(AtomicBool::new(false)));
+    let prompt: Vec<u32> = (0..1000).collect();
+    let mut worker = Worker::new(ScriptedModel::new(|_: &[u32], _| vec![1]));
+    worker.model.leaves = Some((300, cancel));
+    let result = worker.run(&prompt, 1, &[], cancel);
+    assert_eq!(result.err(), Some(GenerateError::Cancelled));
+    let (_, timings) = worker
+        .run_stream(&prompt, 1, &[], &AtomicBool::new(false), &mut |_| true)
+        .unwrap();
+    assert_eq!(timings.cached_prompt_tokens, 512);
+}
+
+#[test]
+fn a_request_cancelled_before_its_start_leaves_the_cache_alone() {
+    let mut worker = Worker::new(ScriptedModel::new(|_: &[u32], _| vec![1]));
+    let cancel = AtomicBool::new(false);
+    worker.run(&[7; 100], 1, &[], &cancel).unwrap();
+    let result = worker.run(&[8; 100], 1, &[], &AtomicBool::new(true));
+    assert_eq!(result.err(), Some(GenerateError::Cancelled));
+    let (_, timings) = worker
+        .run_stream(&[7; 100], 1, &[], &cancel, &mut |_| true)
+        .unwrap();
+    assert_eq!(timings.cached_prompt_tokens, 100);
 }
