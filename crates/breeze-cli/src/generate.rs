@@ -1,11 +1,16 @@
 //! Greedy generation and single-worker execution.
 
 use std::fmt;
+#[cfg(test)]
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use crate::disk_cache::DiskCache;
 #[cfg(feature = "structured")]
 use crate::grammar::{Constraint, ConstraintError, TokenMask, forced_span_with_mask};
+#[cfg(test)]
+use crate::muse_tokenizer::MUSE_EOT_ID;
 use crate::muse_tokenizer::{
     MUSE_START_ID, MuseTokenizer, MuseTokenizerError, ReplyDecoder, ReplyText,
 };
@@ -186,6 +191,7 @@ where
         model,
         state,
         GreedyInput {
+            started: Instant::now(),
             prompt,
             cached: 0,
             first: None,
@@ -240,6 +246,7 @@ fn prompt_tail<'a, M: Model>(
 }
 
 struct GreedyInput<'a> {
+    started: Instant,
     prompt: &'a [u32],
     cached: usize,
     first: Option<u32>,
@@ -277,7 +284,7 @@ fn generate_greedy_timed<M: Model>(
 where
     M::State: StateCursor,
 {
-    let start = Instant::now();
+    let start = input.started;
     let suffix = input
         .prompt
         .get(input.cached..)
@@ -635,6 +642,7 @@ impl Conversation {
 pub struct Worker<M: Model> {
     model: M,
     conversations: Vec<Conversation>,
+    disk: Option<DiskCache>,
 }
 
 impl<M: Model> Worker<M>
@@ -645,7 +653,13 @@ where
         Self {
             model,
             conversations: Vec::new(),
+            disk: None,
         }
+    }
+
+    pub fn with_disk_cache(mut self, disk: Option<DiskCache>) -> Self {
+        self.disk = disk;
+        self
     }
 
     /// The tile where a prompt starts in the KV cache, how many of its tokens are
@@ -749,10 +763,17 @@ where
             Err(_) => return Err(GenerateError::Model(ModelError::InvalidState)),
         };
         let result = (|| {
+            let started = Instant::now();
             let mut state = self.model.start()?;
-            let (start, cached, first) = self.open(prompt);
-            let keeps = state.resume(start * PROMPT_TILE, cached);
+            let (start, held, first) = self.open(prompt);
+            let origin = start * PROMPT_TILE;
+            let cached = match &self.disk {
+                Some(disk) => disk.load(&mut self.model, origin, held, prompt),
+                None => held,
+            };
+            let keeps = state.resume(origin, cached);
             let input = GreedyInput {
+                started,
                 prompt,
                 cached,
                 first,
@@ -790,6 +811,12 @@ where
                     prompt: prompt.len().min(read),
                     first: reply.first().copied().or(stop_token),
                 };
+                if let Some(disk) = &self.disk
+                    && let Err(error) =
+                        disk.save(&mut self.model, origin, held, &conversation.tokens)
+                {
+                    eprintln!("cannot keep instructions on disk: {error}");
+                }
                 self.keep(others, conversation);
             }
             result
@@ -869,7 +896,7 @@ fn lookup_copies_the_latest_text_after_the_longest_match() {
 
 /// A token that `ScriptedModel` refuses.
 #[cfg(test)]
-const INVALID: u32 = u32::MAX;
+pub(crate) const INVALID: u32 = u32::MAX;
 
 /// Replies to a prompt with the tokens that the function returns for it and for
 /// the number of its tokens that were cached.
@@ -880,7 +907,7 @@ pub(crate) struct ScriptedModel<F> {
     /// A ring like the KV cache of the GPU.
     slots: Vec<u32>,
     /// The client leaves when the model has read this many tokens.
-    leaves: Option<(usize, &'static AtomicBool)>,
+    pub(crate) leaves: Option<(usize, &'static AtomicBool)>,
 }
 
 #[cfg(test)]
@@ -907,7 +934,7 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
             state.reply = Some((self.script)(&read, state.cached).into_iter());
         }
         let reply = state.reply.as_mut().and_then(Iterator::next);
-        reply.unwrap_or(crate::muse_tokenizer::MUSE_EOT_ID)
+        reply.unwrap_or(MUSE_EOT_ID)
     }
 }
 
@@ -994,6 +1021,24 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
         Ok(())
     }
 
+    fn export_slots(&mut self, slots: Range<usize>) -> Result<Vec<u8>, ModelError> {
+        let ring = self.context.next_multiple_of(PROMPT_TILE);
+        let tokens = slots.map(|slot| self.slots[slot % ring]);
+        Ok(tokens.flat_map(u32::to_le_bytes).collect())
+    }
+
+    fn import_slots(&mut self, slots: Range<usize>, saved: &[u8]) -> Result<(), ModelError> {
+        let ring = self.context.next_multiple_of(PROMPT_TILE);
+        let tokens = saved.as_chunks::<4>().0;
+        if tokens.len() != slots.len() {
+            return Err(ModelError::InvalidCheckpoint);
+        }
+        for (slot, token) in slots.zip(tokens) {
+            self.slots[slot % ring] = u32::from_le_bytes(*token);
+        }
+        Ok(())
+    }
+
     fn checkpoint(&mut self, _: &ScriptedState) -> Result<breeze_models::Checkpoint, ModelError> {
         Err(ModelError::Unsupported)
     }
@@ -1010,7 +1055,7 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
 #[cfg(test)]
 impl<F: FnMut(&[u32], usize) -> Vec<u32>> Worker<ScriptedModel<F>> {
     /// Runs a request and returns how many tokens of its prompt were in the cache.
-    fn cached(&mut self, prompt: &[u32], limit: usize) -> usize {
+    pub(crate) fn cached(&mut self, prompt: &[u32], limit: usize) -> usize {
         let cancel = AtomicBool::new(false);
         let result = self.run_stream(prompt, limit, &[], &cancel, &mut |_| true);
         result.unwrap().1.cached_prompt_tokens
@@ -1129,9 +1174,13 @@ fn a_prompt_goes_on_with_the_conversation_that_has_most_of_it() {
     }
 }
 
-#[test]
-fn random_conversations_match_a_model_without_a_cache() {
-    static CANCEL: AtomicBool = AtomicBool::new(false);
+/// Compares random requests with a model that reads everything. Returns how many went
+/// on with an earlier conversation and how many found their instructions on disk.
+#[cfg(test)]
+pub(crate) fn random_conversations(
+    cancel: &'static AtomicBool,
+    disk: &dyn Fn() -> Option<DiskCache>,
+) -> [u32; 2] {
     const STOP: u32 = 9;
     // Each token depends on everything that the model has read before it.
     let reply = |read: &[u32]| -> Vec<u32> {
@@ -1144,37 +1193,48 @@ fn random_conversations_match_a_model_without_a_cache() {
         };
         std::iter::repeat_with(next).take(100).collect()
     };
-    let mut worker = Worker::new(ScriptedModel::new(|read: &[u32], _| reply(read)));
-    worker.model.context = 1000;
+    let start = || {
+        let model = ScriptedModel::new(|read: &[u32], _| reply(read));
+        let mut worker = Worker::new(model).with_disk_cache(disk());
+        worker.model.context = 3000;
+        worker
+    };
+    let mut worker = start();
     let mut seed = 1_u32;
     let mut random = |end: usize| {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         (seed >> 8) as usize % end
     };
-    let instructions: Vec<u32> = (0..150).map(|i| i * i % 7).collect();
+    let instructions: Vec<u32> = (0..700).map(|i| i * i % 7).collect();
     let mut chats: [Vec<u32>; 4] = Default::default();
-    let (mut last, mut returns) = (0, 0);
+    let (mut last, mut found) = (0, [0; 2]);
     for _ in 0..3000 {
         let index = random(chats.len());
         let chat = &mut chats[index];
-        if random(8) == 0 || chat.len() > 500 {
-            chat.clear();
-            chat.extend_from_slice(&instructions[..random(150)]);
-        }
         chat.truncate(chat.len() - random(chat.len() / 8 + 1));
+        if random(8) == 0 || chat.len() > 1500 {
+            chat.clear();
+            chat.extend_from_slice(&instructions[..random(700)]);
+            chat.push(MUSE_EOT_ID);
+        }
+        let restarted = random(20) == 0;
+        if restarted {
+            worker = start();
+        }
         chat.extend((0..=random(50)).map(|i| i as u32 % 5));
-        CANCEL.store(false, Ordering::SeqCst);
-        worker.model.leaves = Some((random(3000), &CANCEL));
+        cancel.store(false, Ordering::SeqCst);
+        worker.model.leaves = Some((random(9000), cancel));
         let mut published = Vec::new();
-        let result = worker.run_stream(chat, 1 + random(100), &[STOP], &CANCEL, &mut |id| {
+        let result = worker.run_stream(chat, 1 + random(100), &[STOP], cancel, &mut |id| {
             published.push(id);
             true
         });
         match result {
             Ok((generated, timings)) => {
                 published.extend(generated.stop_token);
-                let hit = timings.cached_prompt_tokens > instructions.len();
-                returns += usize::from(hit && index != last);
+                let cached = &chat[..timings.cached_prompt_tokens];
+                found[0] += u32::from(cached.contains(&MUSE_EOT_ID) && index != last);
+                found[1] += u32::from(!cached.is_empty() && restarted);
             }
             Err(error) => assert_eq!(error, GenerateError::Cancelled),
         }
@@ -1182,5 +1242,12 @@ fn random_conversations_match_a_model_without_a_cache() {
         chat.append(&mut published);
         last = index;
     }
-    assert!(returns > 200, "{returns}");
+    found
+}
+
+#[test]
+fn random_conversations_match_a_model_without_a_cache() {
+    static CANCEL: AtomicBool = AtomicBool::new(false);
+    let [returns, restored] = random_conversations(&CANCEL, &|| None);
+    assert!(returns > 200 && restored == 0, "{returns} {restored}");
 }
