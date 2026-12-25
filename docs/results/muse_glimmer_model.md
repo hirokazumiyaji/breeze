@@ -1725,20 +1725,9 @@ OpenCode opens each session with a short request for a title. That request used 
 replace the agent's instructions in the KV cache. Now the worker remembers every
 conversation that is still in the cache.
 
-**Place.** The KV cache is a ring with a slot for each position of the context.
-Each conversation has a first slot of its own, a multiple of 64. Positions,
-rotations and the blocks of eight keys stay the same, so logits equal those of a
-cold run bit for bit. Most of the ring used to be free, so this takes no more
-memory: after a short prompt, the server used 21.9 to 22.0 GiB before and 21.7 to
-22.0 GiB after.
-
-A prompt goes on with the conversation that has most of it and overwrites what it
-does not repeat. It must repeat at least an eighth of the last prompt there.
-Otherwise it counts as new, so that a short request with the same system prompt
-does not replace the tools of an agent. A new prompt is centered in the largest
-gap, because it and the conversation before it are likely to grow. The worker
-forgets a conversation when another one overwrites its start. One that fills the
-context replaces all others.
+**Place.** At first, each conversation had its own place in the cache, and a new
+one could only go on with the conversation that had most of it. The numbers below
+are from that time. Now conversations [share their beginnings](#several-requests-at-once).
 
 **OpenCode.** Three sessions per build asked about a small Python file on
 2026-12-24, on AC power and next to other programs. Each build had one server with
@@ -1760,25 +1749,12 @@ turns with 32,768 positions and replies of 20 tokens. Their first prompts had
 cache: in the next session of each agent, this took 0.5 s.
 
 The system prompt of the other agent is short and names the folder, so sessions in
-two folders share only 448 tokens. Without the rule of an eighth, one replaced the
-other, and each switch took 35 s. Now both stay, and a switch took 0.4 to 0.6 s.
+two folders share only 448 tokens. Both stay in the cache, and a switch between them
+took 0.4 to 0.6 instead of 35 s.
 
 The same requests got the same answers from both builds, at the same speed: 1,024
 prompt tokens ran at 215 tokens/s before and 213 after in eight runs of `bench`
-each, taken in turns, with a spread of 202 to 226. A conversation in the middle of
-the ring or across its end took as long as one at its start.
-
-**Other rules.** A simulation drew random sessions of one or two agents, subagents,
-short requests and chats. With 32,768 positions, the worker had to process 38% to
-73% of the prompt tokens that it processes when it keeps only the last
-conversation. With 65,536 positions, which allocate 2.3 GiB more and ran at the
-same speed, agents needed 22% to 49%. Only OpenCode in two folders at once gained
-nothing: its sessions share most of their prompts and therefore one place. The
-[disk](#instructions-on-disk) helps there.
-
-Thresholds of 1/16 and 1/4 worked as well as an eighth. A fixed distance between
-conversations, a distance in proportion to their lengths, and dropping the oldest
-ones first were not better overall.
+each, taken in turns, with a spread of 202 to 226.
 
 ### Instructions on disk
 
@@ -1835,6 +1811,132 @@ several agents. The worker wrote 0.3 to 1.6 GiB per day.
 on the disk. The last window of the sliding layers is a third of the size, but it
 fits only prompts with the same date and folder. Commands to save and restore need
 clients that send them.
+
+### Several requests at once
+
+`serve` used to answer one request after the other. Agents send several of them:
+OpenCode asks for titles and summaries next to its main request, and subagents work
+side by side. Now up to nine requests [share the
+model](../design/serving.md#requests-that-share-the-model). They take turns on the
+GPU, and texts with the same beginning keep it once in the KV cache.
+
+**Several agents.** OpenCode sessions started together, on AC power and next to other
+programs: with the version before on 2026-12-24, and with this one a day later. Each had
+a folder with the same modules of the Python library. The first one added an option to
+`configparser.py`, the second one a function to `textwrap.py`, and both wrote and ran
+tests. In another run, one agent let two subagents explain a module each and summed up
+their answers. The server had 65,536 positions.
+
+| | One after the other | At the same time |
+| --- | ---: | ---: |
+| First of two agents | not ready after 900 s | 310 s |
+| Second of two agents | not ready after 900 s | 450 s |
+| Prompt tokens of both | 127,785 | 61,060 |
+| Agent with subagents | 664 s | 441 s |
+| Prompt tokens of all three | 98,706 | 25,715 |
+
+The requests of one agent used to push the text of the other one out of the cache,
+so both processed their files again and again. Now both stay. The tests that the agents
+wrote pass. The first task alone took 218 s. Replies differ from run to run: the agent
+with subagents and its helpers wrote 8,417 tokens before and 31,304 after.
+
+**Short requests.** A request for a title with 628 tokens came while another request
+processed a prompt of 42,000 tokens or wrote a long reply. Times are seconds until
+its first token, for a title prompt that is still in the cache and for a new one. The
+two long waits are from one request each, the other times are means of five.
+
+| Meanwhile | One after the other, in the cache | At the same time, in the cache | At the same time, new |
+| --- | ---: | ---: | ---: |
+| Nothing | 0.4 | 0.4 | 3.2 |
+| Long prompt | 204.0 | 2.3 | 4.7 |
+| Long reply | 221.8 | 0.6 | 3.6 |
+
+While it writes, a short request shares the model with the long one. The reply of about
+90 tokens to a new prompt was complete after 4.8 s alone, after 6.3 s next to a long
+prompt and after 6.8 s next to a long reply.
+
+**One agent.** Eight recorded requests of one session with up to 19,680 tokens got the
+same replies from both builds. They took 116.7 and 120.1 s before and 110.0 and
+110.8 s after, in the order before, after, after, before.
+
+**Memory.** A simulation drew random sessions with 32,768 positions. The first two
+columns are the seconds that the model needs for all prompts, before and after. The
+others are the same with instructions on disk.
+
+| Sessions | Before | After | Before, with disk | After, with disk |
+| --- | ---: | ---: | ---: | ---: |
+| An agent with subagents | 3,031 | 1,605 | 1,322 | 1,038 |
+| Two agents at once | 2,794 | 1,710 | 1,198 | 1,061 |
+| Two folders at once | 1,987 | 1,080 | 1,080 | 759 |
+| Two sessions at once | 1,287 | 953 | 1,029 | 698 |
+
+A single agent processes as many tokens as before. Looking up the tiles costs nothing
+measurable. The next 512 tokens after 2,048 to 57,344 others ran at 222 to 173 tokens/s
+before and at 235 to 173 with tiles in random places.
+
+**Too little room.** An earlier version gave the room of an agent to a waiting request
+as soon as a reply was complete. Its tool was ready a moment later, and the agent had to
+process its text again. Three agents took turns like this for 900 s, and none was ready.
+In recorded sessions, nine out of ten tools took less than two seconds and the slowest
+one about three. So now a text [keeps its
+room](../design/serving.md#requests-that-share-the-model) for five seconds, and other
+requests leave it as much free room as they take. Agents that do not fit together run
+one after the other. The same three agents were then ready after 474, 615 and 1,459 s,
+and their tests pass. The third one added a Markdown table to `calendar.py`. With 131,072
+positions and room for all, they were ready after 340, 526 and 906 s. The server took 26
+instead of 22 GB.
+
+The table has the mean seconds until a session was ready in simulations with 65,536
+positions.
+
+| Sessions at the same time | Before | After | With room for all |
+| --- | ---: | ---: | ---: |
+| Two that grow to 57,000 tokens | 1,508 | 599 | 603 |
+| Three that grow to 57,000 tokens | 2,785 | 1,001 | 871 |
+| An agent with four subagents | 796 | 687 | 681 |
+| Two with tools of 5 to 40 s | 1,621 | 1,448 | 786 |
+
+Of 300 random sets of two to five agents, made of recorded steps, 216 were ready earlier
+and 18 later, six of these by more than 10%. All sets together took 34% less time and
+processed 42% fewer tokens. Room for all would save 40 and 53%. An agent without room
+waits for its first token until others are done. The longest wait of a set became longer
+by more than ten seconds in 56 cases, at worst 233 s instead of 67 s, and shorter in 122.
+
+A free room of fixed size for each text that rests was not better. With 4,096 tokens,
+the 300 sets took 9% longer. With 8,192 they took as long, but short requests next to an
+agent that filled about 90% of the cache waited 15 s on average instead of 13 s.
+
+**Order.** After its turn, a request lets others go first, the longer the more tokens it
+still has to read or has written. Simulations compared this with other orders: 100 random
+sets of two to five agents, made of recorded steps, 100 sets of agents with short
+requests of 620 tokens next to them, and a prompt of 13,000 tokens next to eight clients
+that send one short request after the other. There was room for all. The times until the
+sessions were ready are relative to the second row. The longest wait of a set for a
+first token is a mean, too. A reply is late by the time that it took longer than alone.
+Pairs are the mean and the slowest in a hundred.
+
+| Order | Sessions ready | Longest wait | Replies late by | Short requests start after | Long prompt starts after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| By the tokens left, as described | 97% | 238 s | 8, 81 s | 1.3, 5 s | 410 s |
+| Least use of the model first | 100% | 213 s | 11, 207 s | 1.3, 3 s | 618 s |
+| Equal shares | 105% | 194 s | 11, 79 s | 1.2, 3 s | 488 s |
+| First come, first served | 104% | 112 s | 0, 0 s | 32, 150 s | 104 s |
+| Fewest tokens left first | 102% | 195 s | 0, 0 s | 2.8, 13 s | 6,853 s |
+
+The first order lets long prompts wait in favor of the other agents. In the run with
+131,072 positions, the third agent sent a prompt of 44,075 tokens with 13,376 of them in
+the cache. It got its first token after 566 s, because the others went first. In a
+simulation of this run, equal shares made this wait 11% shorter, but the first agent was
+ready after 534 s instead of 285 s. The third one was ready at the same time.
+
+An earlier version used the second order. In a run with subagents, a reply of 166 tokens
+after a prompt of 14,466 took 162 s then, although the model needs about 3 s for it,
+because the time for its prompt counted.
+
+**Waiting clients.** Next to another agent, a prompt of 32,126 tokens got its first
+token after 286 s, although 13,376 of them were in the cache. Many clients give up
+after five minutes without a word, so a streamed reply now begins with a comment after
+five seconds.
 
 ## Historical measurements and limits
 
