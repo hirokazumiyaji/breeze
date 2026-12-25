@@ -834,7 +834,7 @@ struct Seat<'a, M: Model> {
 impl<M: Model> Drop for Seat<'_, M> {
     fn drop(&mut self) {
         if let Ok(mut requests) = self.worker.requests.lock() {
-            requests.finish(self.id, self.intact);
+            requests.finish(self.id, self.intact, Instant::now());
             self.worker.changed.notify_all();
         }
     }
@@ -850,7 +850,8 @@ where
         let Worker { changed, .. } = self.worker;
         let mut requests = lock(&self.worker.requests);
         while !self.cancel.load(Ordering::SeqCst) {
-            if requests.next() == Some(self.id) {
+            let now = Instant::now();
+            if requests.next(now) == Some(self.id) {
                 // Guesses go beyond the text.
                 if requests.extend(self.id, self.shared, end + self.worker.window) {
                     let Text { tokens, tiles } = requests.text(self.id);
@@ -858,8 +859,9 @@ where
                 }
                 changed.notify_all();
             }
-            requests = changed
-                .wait(requests)
+            let pause = requests.pause(now);
+            (requests, _) = changed
+                .wait_timeout(requests, pause)
                 .expect("no request has failed inside");
         }
         Err(ModelError::InvalidState)
@@ -910,13 +912,12 @@ where
     /// The state starts after what the cache has of the text.
     fn start(&mut self) -> Result<M::State, ModelError> {
         let mut state = self.worker.lock_model()?.start()?;
+        let (tiles, held) = self.wait(0)?;
+        self.held = held;
         let Some(disk) = &self.worker.disk else {
-            let (tiles, held) = self.wait(0)?;
             state.resume(&tiles, held);
             return Ok(state);
         };
-        let (tiles, held) = self.wait(DiskCache::longest(self.shared))?;
-        self.held = held;
         let mut model = self.worker.lock_model()?;
         let started = Instant::now();
         let read = disk.load(&mut *model, &tiles, held, self.shared);
@@ -1329,6 +1330,64 @@ fn a_request_without_room_ends_when_its_client_leaves() {
 }
 
 #[test]
+fn the_end_of_a_request_wakes_up_those_that_wait() {
+    let worker = Worker::new(ScriptedModel::new(|_: &[u32], _| vec![1]));
+    std::thread::scope(|scope| {
+        let mut other = None;
+        let result = worker.run_stream(&[7; 100], 6000, &[], &AtomicBool::new(false), &mut |_| {
+            // The replies of both may take more room than there is.
+            let run = || worker.run(&[8; 4000], 4100, &[1], &AtomicBool::new(false));
+            other = Some(scope.spawn(run));
+            while lock(&worker.requests).paused() == 0 {
+                std::thread::yield_now();
+            }
+            false
+        });
+        assert_eq!(result.err(), Some(GenerateError::Cancelled));
+        let end = Instant::now();
+        assert!(other.unwrap().join().unwrap().is_ok());
+        assert!(end.elapsed() < Duration::from_secs(2));
+    });
+}
+
+#[test]
+fn an_agent_finds_its_text_although_another_waits_for_the_room() {
+    let worker = Worker::new(ScriptedModel::new(|_: &[u32], _| vec![1]));
+    let agent = occupy(&worker, 5000, 100);
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| worker.cached(&[8; 5000], 1));
+        while lock(&worker.requests).paused() == 0 {
+            std::thread::yield_now();
+        }
+        lock(&worker.requests).finish(agent, true, Instant::now());
+        worker.changed.notify_all();
+        assert_eq!(worker.cached(&[7; 5100], 1), 4992);
+        // The other one goes on when the agent does not come back.
+        assert_eq!(other.join().unwrap(), 0);
+    });
+}
+
+#[test]
+fn a_request_goes_on_as_soon_as_a_text_has_rested() {
+    let worker = Worker::new(ScriptedModel::new(|_: &[u32], _| vec![1]));
+    let agent = occupy(&worker, 5000, 100);
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| worker.cached(&[8; 5000], 1));
+        while lock(&worker.requests).paused() == 0 {
+            std::thread::yield_now();
+        }
+        let start = Instant::now();
+        let mut requests = lock(&worker.requests);
+        let earlier = start + Duration::from_millis(100) - requests.rest;
+        requests.finish(agent, true, earlier);
+        drop(requests);
+        worker.changed.notify_all();
+        assert_eq!(other.join().unwrap(), 0);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    });
+}
+
+#[test]
 fn a_request_skips_what_another_has_read_in_the_meantime() {
     let worker = Worker::new(ScriptedModel::new(|_: &[u32], _| vec![1]));
     let cancel = AtomicBool::new(false);
@@ -1466,6 +1525,7 @@ pub(crate) fn random_conversations(
         let mut model = ScriptedModel::new(|read: &[u32], _| reply(read)).with_context(3000);
         model.shares = shares;
         let worker = Worker::new(model).with_disk_cache(disk());
+        lock(&worker.requests).rest = Duration::from_millis(1);
         std::thread::scope(|scope| {
             let requests = clients.iter_mut().map(|(seed, chats)| {
                 let (worker, run) = (&worker, &run);
