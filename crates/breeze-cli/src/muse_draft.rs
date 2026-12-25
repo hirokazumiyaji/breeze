@@ -1,7 +1,7 @@
 //! Weights of a DFlash2 draft model for Muse Glimmer 1.5, and the choice of its guesses.
 
 use breeze_models::muse_glimmer::weights::MuseMatrix;
-use breeze_models::{Logits, ModelError};
+use breeze_models::{Candidate, Logits, ModelError};
 
 pub const DRAFT_KV_HEADS: usize = 8;
 pub const SELECTOR_RANK: usize = 256;
@@ -46,31 +46,37 @@ pub struct SelectorWeights {
 }
 
 impl SelectorWeights {
-    /// Picks the guesses after `id` one by one, scoring each candidate together
-    /// with the guess before it. The logits and the products of `hidden` start
-    /// with the row of `id`, which is known already.
-    pub fn select(&self, id: u32, logits: &[f32], gates: &[f32]) -> Result<Vec<u32>, ModelError> {
+    /// Lets `pick` choose the guesses after `id` one by one, scoring each candidate
+    /// together with the guess before it. The logits and the products of `hidden`
+    /// start with the row of `id`, which is known already.
+    pub fn select(
+        &self,
+        id: u32,
+        logits: &[f32],
+        gates: &[f32],
+        pick: &mut dyn FnMut(&[Candidate]) -> u32,
+    ) -> Result<(), ModelError> {
         let gates = gates.as_chunks::<SELECTOR_RANK>().0;
         let rows = logits.chunks_exact(logits.len() / gates.len());
         let mut last = id;
-        let mut guesses = Vec::with_capacity(gates.len());
-        guesses.push(id);
         for (scores, gate) in rows.zip(gates).skip(1) {
             let mut context = self.predecessors.row(last as usize, SELECTOR_RANK)?;
             for (value, gate) in context.iter_mut().zip(gate) {
                 *value *= gate;
             }
-            let mut best = f32::NEG_INFINITY;
-            for (score, token) in Logits::top(scores, CANDIDATES)? {
-                let successor = self.successors.row(token as usize, SELECTOR_RANK)?;
-                let follows: f32 = context.iter().zip(successor).map(|(a, b)| a * b).sum();
-                if score + follows > best {
-                    (best, last) = (score + follows, token);
-                }
+            let mut candidates = Logits::top(scores, CANDIDATES)?;
+            for (score, token) in &mut candidates {
+                let successor = self.successors.row(*token as usize, SELECTOR_RANK)?;
+                *score += context
+                    .iter()
+                    .zip(successor)
+                    .map(|(a, b)| a * b)
+                    .sum::<f32>();
             }
-            guesses.push(last);
+            candidates.sort_by(|(a, _), (b, _)| b.total_cmp(a));
+            last = pick(&candidates);
         }
-        Ok(guesses)
+        Ok(())
     }
 }
 
@@ -103,10 +109,17 @@ fn selector_weighs_candidates_by_the_guess_before_them() {
     for row in logits.as_chunks_mut::<100>().0 {
         (row[3], row[70]) = (4.0, 1.0);
     }
-    let guesses = |gate| {
+    let guesses = |gate, rank: usize| {
+        let mut guesses = Vec::new();
         let gates = [gate; 4 * SELECTOR_RANK];
-        selector.select(3, &logits, &gates).unwrap()
+        let mut pick = |candidates: &[Candidate]| {
+            guesses.push(candidates[rank].1);
+            candidates[rank].1
+        };
+        selector.select(3, &logits, &gates, &mut pick).unwrap();
+        guesses
     };
-    assert_eq!(guesses(0.0), [3, 3, 3, 3]);
-    assert_eq!(guesses(1.0), [3, 70, 3, 70]);
+    assert_eq!(guesses(0.0, 0), [3, 3, 3]);
+    assert_eq!(guesses(1.0, 0), [70, 3, 70]);
+    assert_eq!(guesses(1.0, 1), [3, 3, 3]);
 }

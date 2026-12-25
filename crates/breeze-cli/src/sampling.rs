@@ -18,11 +18,23 @@ impl Sampling {
         top_p: 1.0,
     };
 
-    pub fn pick(&self, candidates: &[Candidate]) -> u32 {
-        draw(&self.shares(candidates), random())
+    /// Guesses the next token from the candidates of a draft model.
+    pub fn guess(&self, candidates: &[Candidate]) -> Guess {
+        let shares = self.shares(candidates);
+        (draw(&shares, random()), shares)
     }
 
-    /// The candidates that may be taken and how often, relative to the best one.
+    /// Chooses the next token. A guess for it is often right, but does not change how
+    /// often each token is chosen.
+    pub fn pick(&self, candidates: &[Candidate], guess: Option<&Guess>) -> u32 {
+        let shares = self.shares(candidates);
+        match guess {
+            Some(guess) => check(&shares, guess, [random(), random()]),
+            None => draw(&shares, random()),
+        }
+    }
+
+    /// The candidates that may be taken and how often.
     fn shares(&self, candidates: &[Candidate]) -> Vec<Candidate> {
         let (best, first) = candidates[0];
         if self.temperature == 0.0 {
@@ -36,9 +48,16 @@ impl Sampling {
             enough <= 0.0
         });
         shares.truncate(last.map_or(shares.len(), |last| last + 1));
+        let total = total(&shares);
+        for (share, _) in &mut shares {
+            *share /= total;
+        }
         shares
     }
 }
+
+/// A token and the shares that it was drawn from.
+pub type Guess = (u32, Vec<Candidate>);
 
 fn total(shares: &[Candidate]) -> f32 {
     shares.iter().map(|(share, _)| share).sum()
@@ -58,6 +77,22 @@ fn draw(shares: &[Candidate], random: f32) -> u32 {
     });
     // Rounding may leave a little.
     drawn.unwrap_or(&shares[0]).1
+}
+
+fn share_of(shares: &[Candidate], token: u32) -> f32 {
+    let share = shares.iter().find(|(_, other)| *other == token);
+    share.map_or(0.0, |(share, _)| *share)
+}
+
+/// Takes the guess as often as `shares` allows, or else a token that is guessed too
+/// rarely.
+fn check(shares: &[Candidate], (guess, offered): &Guess, random: [f32; 2]) -> u32 {
+    if random[0] * share_of(offered, *guess) < share_of(shares, *guess) {
+        return *guess;
+    }
+    let missing = |&(share, token): &_| (f32::max(share - share_of(offered, token), 0.0), token);
+    let missing: Vec<Candidate> = shares.iter().map(missing).collect();
+    draw(&missing, random[1])
 }
 
 #[test]
@@ -84,4 +119,33 @@ fn tokens_are_drawn_as_often_as_their_scores_say() {
         }
     }
     assert_eq!(draw(&[(1.0, 7), (1.0, 2)], 0.0), 7);
+}
+
+#[test]
+fn guesses_do_not_change_how_often_tokens_are_taken() {
+    let shares = [(0.5, 7), (0.3, 2), (0.2, 5)];
+    for (offered, expected) in [
+        (vec![(1.0, 2)], 0.3),
+        (vec![(1.0, 9)], 0.0),
+        (vec![(0.6, 5), (0.3, 9), (0.1, 7)], 0.3),
+        (vec![(0.5, 7), (0.3, 2), (0.2, 5)], 1.0),
+    ] {
+        let mut guess = (0, offered);
+        let mut right = 0;
+        let mut taken = [0; 10];
+        for i in 0..100_000 {
+            // These fractions fill a cube evenly.
+            let random = [0.819_172_5, 0.671_043_6, 0.549_700_5]
+                .map(|step| (i as f64 * step).fract() as f32);
+            guess.0 = draw(&guess.1, random[0]);
+            let token = check(&shares, &guess, [random[1], random[2]]);
+            taken[token as usize] += 1;
+            right += usize::from(token == guess.0);
+        }
+        let taken = shares.map(|(share, token)| (taken[token as usize], share));
+        for (count, share) in [(right, expected)].into_iter().chain(taken) {
+            let found = count as f32 / 100_000.0;
+            assert!((found - share).abs() < 0.005, "{found} instead of {share}");
+        }
+    }
 }

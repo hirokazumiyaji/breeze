@@ -7,8 +7,8 @@ use std::sync::atomic::AtomicBool;
 use breeze_cli::generate::{StateCursor, Worker};
 use breeze_cli::muse_backend::load_muse_parts;
 use breeze_cli::muse_gguf::load_draft;
-use breeze_cli::muse_gpu::{MuseGpuModel, load_muse_gpu, load_muse_gpu_with_cache};
-use breeze_models::Model;
+use breeze_cli::muse_gpu::{MuseGpuModel, MuseGpuState, load_muse_gpu, load_muse_gpu_with_cache};
+use breeze_models::{Candidate, Model};
 
 const F32: u32 = 0;
 const Q4_K: u32 = 12;
@@ -195,10 +195,10 @@ fn draft_model_follows_the_context_and_keeps_the_output() {
         for batch in prompt.chunks(size) {
             model.prefill(&mut state, batch).unwrap();
         }
-        model.draft(&state, 3).unwrap().unwrap()
+        draft(&mut model, &state)
     };
     let guesses = guess(&prompt, 100);
-    assert_eq!((guesses.len(), guesses[0]), (8, 3));
+    assert_eq!(guesses.len(), 7);
     assert_ne!(guess(&[1; 100], 100), guesses);
     for size in [8, 1] {
         assert_eq!(guess(&prompt, size), guesses);
@@ -207,19 +207,30 @@ fn draft_model_follows_the_context_and_keeps_the_output() {
     fs::remove_dir_all(&directory).unwrap();
 }
 
+/// The best guesses of the draft model for the tokens after token 3.
+fn draft(model: &mut MuseGpuModel, state: &MuseGpuState) -> Vec<u32> {
+    let mut guesses = Vec::new();
+    let mut pick = |candidates: &[Candidate]| {
+        guesses.push(candidates[0].1);
+        candidates[0].1
+    };
+    model.draft(state, 3, &mut pick).unwrap();
+    guesses
+}
+
 /// Reads a text whose first `cached` tokens are in the KV cache. Returns the scores
 /// of the next token and the guesses of the draft model.
 fn read(
     model: &mut MuseGpuModel,
     (tiles, cached): (&[u32], usize),
     text: &[u32],
-) -> (Vec<f32>, Option<Vec<u32>>) {
+) -> (Vec<f32>, Vec<u32>) {
     let mut state = model.start().unwrap();
     state.resume(tiles, cached);
     let (last, others) = text[cached..].split_last().unwrap();
     model.prefill(&mut state, others).unwrap();
     let logits = model.advance(&mut state, &[*last]).unwrap();
-    (Vec::from(logits.values()), model.draft(&state, 3).unwrap())
+    (Vec::from(logits.values()), draft(model, &state))
 }
 
 /// Two texts have the same first two tiles. Together they fill the KV cache.
