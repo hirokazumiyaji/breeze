@@ -21,13 +21,11 @@ use crate::requests::{Requests, Text};
 #[cfg(feature = "structured")]
 use crate::speculate::{consume_forced_token, verify_constrained_candidate};
 use breeze_core::session::{Command, Session, decide};
-use breeze_models::Logits;
-use breeze_models::Model;
-use breeze_models::ModelError;
 use breeze_models::muse_glimmer::forward::MuseState;
 use breeze_models::qwen4::forward::Qwen4State;
 #[cfg(feature = "structured")]
 use breeze_models::qwen4::mtp::SpeculativeState;
+use breeze_models::{Candidate, Logits, Model, ModelError};
 
 pub(crate) const PREFILL_BATCH: usize = 512;
 pub(crate) const PROMPT_TILE: usize = 64;
@@ -118,9 +116,10 @@ impl From<ConstraintError> for GenerateError {
 
 /// Choose the largest finite logit among the permitted prefix IDs.
 pub fn greedy_token_masked(logits: &Logits, valid_count: usize) -> Result<u32, GenerateError> {
-    logits
-        .greedy_monotonic(valid_count, std::convert::identity)
-        .map_err(greedy_error)
+    let valid = &logits.values()[..logits.len().min(valid_count)];
+    let best = Logits::top(valid, 1).map_err(greedy_error)?;
+    let &(_, token) = best.first().ok_or(GenerateError::InvalidInput)?;
+    Ok(token)
 }
 
 fn greedy_error(error: ModelError) -> GenerateError {
@@ -301,10 +300,11 @@ where
         return Err(GenerateError::InvalidInput);
     }
     let tail = prompt_tail(model, state, suffix, cancel)?;
-    let mut next = model.advance_greedy(state, tail).map_err(greedy_error)?;
+    let mut pick = |candidates: &[Candidate]| candidates[0].1;
+    let mut next = pick(&model.candidates(state, tail).map_err(greedy_error)?);
     let mut pending = Vec::new().into_iter();
     let window = if on_token.is_some() {
-        model.greedy_window()
+        model.verify_window()
     } else {
         0
     };
@@ -343,12 +343,12 @@ where
                 None
             };
             pending = model
-                .verify_greedy(state, &guesses.unwrap_or(copied))
+                .verify(state, &guesses.unwrap_or(copied), &mut pick)
                 .map_err(greedy_error)?
                 .into_iter();
             pending.next().ok_or(ModelError::InvalidState)?
         } else {
-            model.advance_greedy(state, &[next]).map_err(greedy_error)?
+            pick(&model.candidates(state, &[next]).map_err(greedy_error)?)
         };
     };
     // Only callers keeping the state need the terminal token committed.
@@ -643,7 +643,7 @@ where
             changed: Condvar::new(),
             alone: (!shares).then(Mutex::default),
             context,
-            window: model.greedy_window(),
+            window: model.verify_window(),
             disk: None,
             model: Mutex::new(model),
         }
@@ -931,16 +931,27 @@ where
         Err(ModelError::Unsupported)
     }
 
-    fn advance_greedy(&mut self, state: &mut M::State, ids: &[u32]) -> Result<u32, ModelError> {
-        self.turn(state, ids, M::advance_greedy)
+    fn candidates(
+        &mut self,
+        state: &mut M::State,
+        ids: &[u32],
+    ) -> Result<Vec<Candidate>, ModelError> {
+        self.turn(state, ids, M::candidates)
     }
 
-    fn greedy_window(&self) -> usize {
+    fn verify_window(&self) -> usize {
         self.worker.window
     }
 
-    fn verify_greedy(&mut self, state: &mut M::State, ids: &[u32]) -> Result<Vec<u32>, ModelError> {
-        self.turn(state, ids, M::verify_greedy)
+    fn verify(
+        &mut self,
+        state: &mut M::State,
+        ids: &[u32],
+        pick: &mut dyn FnMut(&[Candidate]) -> u32,
+    ) -> Result<Vec<u32>, ModelError> {
+        self.turn(state, ids, |model, state, ids| {
+            model.verify(state, ids, pick)
+        })
     }
 
     fn draft(&mut self, state: &M::State, id: u32) -> Result<Option<Vec<u32>>, ModelError> {
@@ -1093,41 +1104,42 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
         Err(ModelError::Unsupported)
     }
 
-    fn advance_greedy(
+    fn candidates(
         &mut self,
         state: &mut ScriptedState,
         ids: &[u32],
-    ) -> Result<u32, ModelError> {
+    ) -> Result<Vec<Candidate>, ModelError> {
         self.prefill(state, ids)?;
-        Ok(self.next(state))
+        Ok(vec![(0.0, self.next(state))])
     }
 
-    fn greedy_window(&self) -> usize {
+    fn verify_window(&self) -> usize {
         8
     }
 
-    fn verify_greedy(
+    fn verify(
         &mut self,
         state: &mut ScriptedState,
         ids: &[u32],
+        pick: &mut dyn FnMut(&[Candidate]) -> u32,
     ) -> Result<Vec<u32>, ModelError> {
         let start = state.position;
         self.prefill(state, ids)?;
-        let mut verified = Vec::new();
+        let mut chosen = Vec::new();
         for i in 1..=ids.len() {
             state.position = start + i;
-            verified.push(self.next(state));
-            if verified.last() != ids.get(i) {
+            chosen.push(pick(&[(0.0, self.next(state))]));
+            if chosen.last() != ids.get(i) {
                 break;
             }
         }
         state.text.truncate(state.position);
-        Ok(verified)
+        Ok(chosen)
     }
 
     /// A draft model writes to the slots after the text.
     fn draft(&mut self, state: &ScriptedState, _: u32) -> Result<Option<Vec<u32>>, ModelError> {
-        assert!(state.position + self.greedy_window() <= state.tiles.len() * PROMPT_TILE);
+        assert!(state.position + self.verify_window() <= state.tiles.len() * PROMPT_TILE);
         Ok(None)
     }
 

@@ -571,7 +571,7 @@ fn run_iteration<M: Model>(
         let rest = &prompt[prefill_tokens..];
         let chunk = &rest[..next_batch(rest.len())];
         if chunk.len() == rest.len() {
-            first = Some(model.advance_greedy(&mut state, chunk)?);
+            first = Some(model.candidates(&mut state, chunk)?[0].1);
         } else {
             model.prefill(&mut state, chunk)?;
         }
@@ -603,7 +603,7 @@ fn run_iteration<M: Model>(
             token_times.push(timestamp);
             committed += 1;
             if committed < arguments.gen_len {
-                next = model.advance_greedy(&mut state, &[next])?;
+                next = model.candidates(&mut state, &[next])?[0].1;
             }
         }
     }

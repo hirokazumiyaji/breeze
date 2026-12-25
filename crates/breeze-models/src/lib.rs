@@ -48,7 +48,7 @@ impl core::fmt::Display for ModelError {
 
 impl core::error::Error for ModelError {}
 
-const SCAN_BLOCK: usize = 256;
+const SCAN_BLOCK: usize = 32;
 
 // Visits every value so that the compiler can vectorize the comparison.
 fn needs_scan(block: &[f32], highest: f32) -> bool {
@@ -56,6 +56,12 @@ fn needs_scan(block: &[f32], highest: f32) -> bool {
         found | !((value > f32::NEG_INFINITY) & (value <= highest))
     })
 }
+
+/// The score of a token and the token.
+pub type Candidate = (f32, u32);
+
+/// How many candidates for the next token there are at most.
+pub const CANDIDATES: usize = 64;
 
 /// Next-position logits for one token position.
 pub struct Logits {
@@ -71,46 +77,30 @@ impl Logits {
         &self.values
     }
 
-    /// A nondecreasing transform may create ties, so compare transformed records in ID order.
-    pub fn greedy_monotonic(
-        &self,
-        valid_count: usize,
-        transform: impl Fn(f32) -> f32,
-    ) -> Result<u32, ModelError> {
-        Self::greedy_scores(&self.values, valid_count, transform)
-    }
-
-    pub fn greedy_scores(
-        values: &[f32],
-        valid_count: usize,
-        transform: impl Fn(f32) -> f32,
-    ) -> Result<u32, ModelError> {
-        let mut best = f32::NEG_INFINITY;
-        let mut highest = f32::NEG_INFINITY;
-        let mut token = None;
-        let count = values.len().min(valid_count);
-        for (block, chunk) in values[..count].chunks(SCAN_BLOCK).enumerate() {
-            if !needs_scan(chunk, highest) {
+    /// The highest scores with their tokens, best first. Equal scores keep the order of
+    /// their IDs.
+    pub fn top(scores: &[f32], count: usize) -> Result<Vec<Candidate>, ModelError> {
+        let mut top = Vec::with_capacity(count + 1);
+        let mut lowest = f32::NEG_INFINITY;
+        for (block, chunk) in scores.chunks(SCAN_BLOCK).enumerate() {
+            if !needs_scan(chunk, lowest) {
                 continue;
             }
-            for (index, &raw) in chunk.iter().enumerate() {
-                if !raw.is_finite() {
+            for (index, &score) in chunk.iter().enumerate() {
+                if !score.is_finite() {
                     return Err(ModelError::NonFinite);
                 }
-                if raw > highest {
-                    highest = raw;
-                    let value = transform(raw);
-                    if !value.is_finite() {
-                        return Err(ModelError::NonFinite);
-                    }
-                    if value > best {
-                        best = value;
-                        token = Some((block * SCAN_BLOCK + index) as u32);
+                if score > lowest {
+                    let place = top.partition_point(|&(other, _)| other >= score);
+                    top.insert(place, (score, (block * SCAN_BLOCK + index) as u32));
+                    top.truncate(count);
+                    if top.len() == count {
+                        lowest = top[count - 1].0;
                     }
                 }
             }
         }
-        token.ok_or(ModelError::InvalidInput)
+        Ok(top)
     }
 
     pub fn len(&self) -> usize {
@@ -162,20 +152,29 @@ pub trait Model {
 
     fn advance(&mut self, state: &mut Self::State, ids: &[u32]) -> Result<Logits, ModelError>;
 
-    fn advance_greedy(&mut self, state: &mut Self::State, ids: &[u32]) -> Result<u32, ModelError> {
+    /// The best candidates for the token after `ids`, best first.
+    fn candidates(
+        &mut self,
+        state: &mut Self::State,
+        ids: &[u32],
+    ) -> Result<Vec<Candidate>, ModelError> {
         let logits = self.advance(state, ids)?;
-        logits.greedy_monotonic(self.valid_token_count(), core::convert::identity)
+        let count = logits.len().min(self.valid_token_count());
+        Logits::top(&logits.values()[..count], CANDIDATES)
     }
 
-    fn greedy_window(&self) -> usize {
+    /// How many tokens `verify` takes at most.
+    fn verify_window(&self) -> usize {
         0
     }
 
-    /// Commit the known token and only the draft prefix that agrees with greedy decoding.
-    fn verify_greedy(
+    /// Commit the known token and the guesses after it for as long as `pick` chooses the
+    /// same ones from the candidates. Returns what it has chosen.
+    fn verify(
         &mut self,
         _state: &mut Self::State,
         _ids: &[u32],
+        _pick: &mut dyn FnMut(&[Candidate]) -> u32,
     ) -> Result<Vec<u32>, ModelError> {
         Err(ModelError::Unsupported)
     }

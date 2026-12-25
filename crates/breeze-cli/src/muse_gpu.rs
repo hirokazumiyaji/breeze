@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use breeze_models::muse_glimmer::config::{LayerType, MuseGlimmerConfig};
 use breeze_models::muse_glimmer::weights::{MuseLayerWeights, MuseMatrix, MuseWeights};
-use breeze_models::{Checkpoint, Logits, Model, ModelError};
+use breeze_models::{CANDIDATES, Candidate, Checkpoint, Logits, Model, ModelError};
 
 use crate::backend::BackendError;
 use crate::generate::{PREFILL_BATCH, PROMPT_TILE, next_batch};
@@ -1515,6 +1515,14 @@ impl MuseGpuModel {
         cap * tanh_f32(raw * self.config.output_multiplier() / cap)
     }
 
+    fn best(&self, row: &[f32]) -> Result<Vec<Candidate>, ModelError> {
+        let mut best = Logits::top(row, CANDIDATES)?;
+        for (score, _) in &mut best {
+            *score = self.softcap(*score);
+        }
+        Ok(best)
+    }
+
     fn forward(
         &mut self,
         state: &mut MuseGpuState,
@@ -1632,34 +1640,38 @@ impl Model for MuseGpuModel {
         Ok(Logits::new(raw))
     }
 
-    fn advance_greedy(&mut self, state: &mut Self::State, ids: &[u32]) -> Result<u32, ModelError> {
-        let raw = self.forward(state, ids, 1)?;
-        Logits::new(raw).greedy_monotonic(self.valid_token_count(), |value| self.softcap(value))
-    }
-
-    fn greedy_window(&self) -> usize {
-        VERIFY_BATCH
-    }
-
-    fn verify_greedy(
+    fn candidates(
         &mut self,
         state: &mut Self::State,
         ids: &[u32],
+    ) -> Result<Vec<Candidate>, ModelError> {
+        let raw = self.forward(state, ids, 1)?;
+        self.best(&raw)
+    }
+
+    fn verify_window(&self) -> usize {
+        VERIFY_BATCH
+    }
+
+    fn verify(
+        &mut self,
+        state: &mut Self::State,
+        ids: &[u32],
+        pick: &mut dyn FnMut(&[Candidate]) -> u32,
     ) -> Result<Vec<u32>, ModelError> {
         let start = state.position;
         let raw = self.forward(state, ids, ids.len())?;
-        let vocab = self.valid_token_count();
-        let mut verified = Vec::with_capacity(ids.len());
-        for (i, row) in raw.chunks_exact(vocab).enumerate() {
-            let next = Logits::greedy_scores(row, vocab, |value| self.softcap(value))?;
-            verified.push(next);
+        let mut chosen = Vec::with_capacity(ids.len());
+        for (i, row) in raw.chunks_exact(self.config.vocab_size()).enumerate() {
+            let next = pick(&self.best(row)?);
+            chosen.push(next);
             if ids.get(i + 1) != Some(&next) {
                 break;
             }
         }
         // Rejected writes are beyond the cursor. The sliding ring reserves one batch of headroom.
-        state.position = start + verified.len();
-        Ok(verified)
+        state.position = start + chosen.len();
+        Ok(chosen)
     }
 
     fn draft(&mut self, state: &Self::State, id: u32) -> Result<Option<Vec<u32>>, ModelError> {
