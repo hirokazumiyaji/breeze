@@ -14,6 +14,7 @@ use crate::muse_tokenizer::MUSE_EOT_ID;
 use crate::muse_tokenizer::{
     MUSE_START_ID, MuseTokenizer, MuseTokenizerError, ReplyDecoder, ReplyText,
 };
+use crate::requests::{Requests, Text};
 #[cfg(feature = "structured")]
 use crate::speculate::{consume_forced_token, verify_constrained_candidate};
 use breeze_core::session::{Command, Session, decide};
@@ -184,6 +185,14 @@ where
     M: Model<State = S>,
     S: StateCursor,
 {
+    let required = state
+        .cursor()
+        .checked_add(prompt.len())
+        .and_then(|value| value.checked_add(max_tokens))
+        .ok_or(GenerateError::ContextOverflow)?;
+    if required > model.context_limit() {
+        return Err(GenerateError::ContextOverflow);
+    }
     let (generated, _) = generate_greedy_timed(
         model,
         state,
@@ -191,7 +200,6 @@ where
             started: Instant::now(),
             prompt,
             cached: 0,
-            first: None,
         },
         max_tokens,
         stop_ids,
@@ -208,13 +216,14 @@ fn elapsed_ns(start: Instant, end: Instant) -> u64 {
 }
 
 fn build_timings(
+    cached_prompt_tokens: usize,
     start: Instant,
     prefill_end: Instant,
     first_token: Option<Instant>,
     end: Instant,
 ) -> GenerationTimings {
     GenerationTimings {
-        cached_prompt_tokens: 0,
+        cached_prompt_tokens,
         prefill_ns: elapsed_ns(start, prefill_end),
         ttft_ns: first_token.map(|at| elapsed_ns(start, at)),
         decode_ns: first_token.map(|at| elapsed_ns(at, end)).unwrap_or(0),
@@ -246,7 +255,6 @@ struct GreedyInput<'a> {
     started: Instant,
     prompt: &'a [u32],
     cached: usize,
-    first: Option<u32>,
 }
 
 /// Finds the latest copy of the longest possible end of `text`. Returns how many
@@ -289,20 +297,8 @@ where
     if input.prompt.is_empty() || max_tokens == 0 {
         return Err(GenerateError::InvalidInput);
     }
-    let required = state
-        .cursor()
-        .checked_add(suffix.len())
-        .and_then(|value| value.checked_add(max_tokens))
-        .ok_or(GenerateError::ContextOverflow)?;
-    if required > model.context_limit() {
-        return Err(GenerateError::ContextOverflow);
-    }
-    let mut next = if suffix.is_empty() {
-        input.first.ok_or(GenerateError::InvalidInput)?
-    } else {
-        let tail = prompt_tail(model, state, suffix, cancel)?;
-        model.advance_greedy(state, tail).map_err(greedy_error)?
-    };
+    let tail = prompt_tail(model, state, suffix, cancel)?;
+    let mut next = model.advance_greedy(state, tail).map_err(greedy_error)?;
     let mut pending = Vec::new().into_iter();
     let window = if on_token.is_some() {
         model.greedy_window()
@@ -357,7 +353,13 @@ where
     if cancel.load(Ordering::SeqCst) {
         return Err(GenerateError::Cancelled);
     }
-    let timings = build_timings(start, prefill_end, first_token, Instant::now());
+    let timings = build_timings(
+        input.cached,
+        start,
+        prefill_end,
+        first_token,
+        Instant::now(),
+    );
     let tokens = text.split_off(input.prompt.len());
     Ok((
         Generated {
@@ -607,38 +609,10 @@ pub fn generate_constrained_verified<M: Model>(
     }
 }
 
-/// One of the texts that share the KV cache.
-struct Conversation {
-    /// The tile of the cache that holds its first tokens.
-    start: usize,
-    tokens: Vec<u32>,
-    /// How many of them belong to the last prompt.
-    prompt: usize,
-    /// The prediction after that prompt.
-    first: Option<u32>,
-}
-
-impl Conversation {
-    /// How many tokens at the start of the prompt it can take from the KV cache. A
-    /// changed prompt starts at a tile, see `next_batch`. It overwrites the rest of
-    /// the conversation, so a short common start does not count.
-    fn reusable(&self, prompt: &[u32]) -> usize {
-        let pairs = self.tokens.iter().zip(prompt);
-        let shared = pairs.take_while(|(a, b)| a == b).count();
-        if shared == prompt.len() && shared == self.prompt && self.first.is_some() {
-            return shared;
-        }
-        if shared < self.prompt / 8 {
-            return 0;
-        }
-        shared.min(prompt.len().saturating_sub(1)) / PROMPT_TILE * PROMPT_TILE
-    }
-}
-
 /// Single model-owning worker processing greedy requests sequentially.
 pub struct Worker<M: Model> {
     model: M,
-    conversations: Vec<Conversation>,
+    requests: Requests,
     disk: Option<DiskCache>,
 }
 
@@ -648,9 +622,9 @@ where
 {
     pub fn new(model: M) -> Self {
         Self {
-            model,
-            conversations: Vec::new(),
+            requests: Requests::new(model.context_limit().div_ceil(PROMPT_TILE)),
             disk: None,
+            model,
         }
     }
 
@@ -659,56 +633,15 @@ where
         self
     }
 
-    /// The tile where a prompt starts in the KV cache, how many of its tokens are
-    /// there, and the prediction after it if all are. Takes the conversation that
-    /// it goes on with out of the list.
-    fn open(&mut self, prompt: &[u32]) -> (usize, usize, Option<u32>) {
-        let hits = self.conversations.iter().map(|it| it.reusable(prompt));
-        match hits.enumerate().max_by_key(|(_, cached)| *cached) {
-            Some((index, cached @ 1..)) => {
-                let Conversation { start, first, .. } = self.conversations.remove(index);
-                (start, cached, first)
-            }
-            _ => (self.place(prompt), 0, None),
+    /// Adds a request. The cache may have the first `shared` tokens of its text.
+    fn seat<'a>(&'a mut self, shared: &'a [u32], (prompt, reply): (usize, usize)) -> Seat<'a, M> {
+        Seat {
+            id: self.requests.start(prompt, reply),
+            worker: self,
+            shared,
+            held: 0,
+            intact: false,
         }
-    }
-
-    /// The size of the KV cache, see `StateCursor::resume`.
-    fn tiles(&self) -> usize {
-        self.model.context_limit().div_ceil(PROMPT_TILE)
-    }
-
-    /// All tiles in the order of a text that starts with this one.
-    fn tiles_from(&self, start: usize) -> Vec<u32> {
-        let tiles = self.tiles();
-        let order = (start..start + tiles).map(|tile| (tile % tiles) as u32);
-        order.collect()
-    }
-
-    /// Centers a new prompt in the largest gap, because it and the conversation
-    /// before it are likely to grow.
-    fn place(&self, prompt: &[u32]) -> usize {
-        let tiles = self.tiles();
-        let gaps = self.conversations.iter().map(|it| {
-            let end = it.start + it.tokens.len().div_ceil(PROMPT_TILE);
-            let starts = self.conversations.iter().map(|next| next.start);
-            // The end may already be in the next round of the ring.
-            let distances = starts.map(|start| (start + 2 * tiles - end) % tiles);
-            (distances.fold(tiles, usize::min), end)
-        });
-        let (gap, end) = gaps.max().unwrap_or_default();
-        let free = gap.saturating_sub(prompt.len().div_ceil(PROMPT_TILE));
-        (end + free / 2) % tiles
-    }
-
-    /// Adds the last conversation to the others and forgets those that it has
-    /// overwritten. Rejected guesses reach up to a window beyond its tokens.
-    fn keep(&mut self, mut others: Vec<Conversation>, last: Conversation) {
-        let tiles = self.tiles();
-        let used = (last.tokens.len() + self.model.greedy_window()).div_ceil(PROMPT_TILE);
-        others.retain(|other| (other.start + tiles - last.start) % tiles >= used);
-        others.push(last);
-        self.conversations = others;
     }
 
     /// Process the start of the next prompt before the rest is known. What does
@@ -717,23 +650,15 @@ where
         if self.model.cache_tiles() == 0 {
             return Ok(());
         }
-        let mut state = self.model.start()?;
-        let (start, cached, _) = self.open(text);
-        state.resume(&self.tiles_from(start), cached);
-        let others = std::mem::take(&mut self.conversations);
-        let end = text.len() / PROMPT_TILE * PROMPT_TILE;
-        while state.cursor() < end {
-            let read = state.cursor();
-            let batch = &text[read..read + next_batch(end - read)];
-            self.model.prefill(&mut state, batch)?;
+        let end = text.len().min(self.model.context_limit());
+        let text = &text[..end / PROMPT_TILE * PROMPT_TILE];
+        let mut seat = self.seat(text, (text.len(), 0));
+        let mut state = seat.start()?;
+        while state.cursor() < text.len() {
+            let rest = &text[state.cursor()..];
+            seat.prefill(&mut state, &rest[..next_batch(rest.len())])?;
         }
-        let conversation = Conversation {
-            start,
-            tokens: Vec::from(&text[..end]),
-            prompt: end,
-            first: None,
-        };
-        self.keep(others, conversation);
+        seat.intact = true;
         Ok(())
     }
 
@@ -756,76 +681,42 @@ where
         cancel: &AtomicBool,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Generated, GenerationTimings), GenerateError> {
+        let started = Instant::now();
+        if prompt.len().saturating_add(max_tokens) > self.model.context_limit() {
+            return Err(GenerateError::ContextOverflow);
+        }
         // A request that does not start must not cost the others their cache.
         if cancel.load(Ordering::SeqCst) {
             return Err(GenerateError::Cancelled);
-        }
-        if prompt.len().saturating_add(max_tokens) > self.model.context_limit() {
-            return Err(GenerateError::ContextOverflow);
         }
         let mut session = match decide(&Session::new(), Command::Cold) {
             Ok(transition) => transition.into_next(),
             Err(_) => return Err(GenerateError::Model(ModelError::InvalidState)),
         };
+        // The model has to read the last token to predict the next one.
+        let shared = prompt.split_last().map_or(&[][..], |(_, shared)| shared);
+        let keeps = self.model.cache_tiles() > 0;
+        let mut seat = self.seat(shared, (prompt.len(), max_tokens));
         let result = (|| {
-            let started = Instant::now();
-            let mut state = self.model.start()?;
-            let (start, held, first) = self.open(prompt);
-            let tiles = self.tiles_from(start);
-            let cached = match &self.disk {
-                Some(disk) => disk.load(&mut self.model, &tiles, held, prompt),
-                None => held,
-            };
-            state.resume(&tiles, cached);
+            let mut state = seat.start()?;
             let input = GreedyInput {
                 started,
                 prompt,
-                cached,
-                first,
+                cached: state.cursor(),
             };
-            // An error leaves the cache in an unknown state.
-            let others = std::mem::take(&mut self.conversations);
-            let mut reply = Vec::new();
-            let mut result = generate_greedy_timed(
-                &mut self.model,
-                &mut state,
-                input,
-                max_tokens,
-                stop_ids,
-                cancel,
-                Some(&mut |token| {
-                    reply.push(token);
-                    on_token(token)
-                }),
-            );
-            let stop_token = match &mut result {
-                Ok((generated, timings)) => {
-                    timings.cached_prompt_tokens = cached;
-                    generated.stop_token
-                }
-                Err(GenerateError::Cancelled) => None,
-                Err(_) => return result,
-            };
-            if self.model.cache_tiles() > 0 {
-                // The model has not read all of a prompt or reply that was cut short.
-                let read = state.cursor();
-                let text = prompt.iter().chain(&reply).take(read);
-                let conversation = Conversation {
-                    start,
-                    tokens: text.copied().collect(),
-                    prompt: prompt.len().min(read),
-                    first: reply.first().copied().or(stop_token),
-                };
-                if let Some(disk) = &self.disk
-                    && let Err(error) =
-                        disk.save(&mut self.model, &tiles, held, &conversation.tokens)
-                {
-                    eprintln!("cannot keep instructions on disk: {error}");
-                }
-                self.keep(others, conversation);
-            }
-            result
+            let on_token = Some(on_token);
+            generate_greedy_timed(
+                &mut seat, &mut state, input, max_tokens, stop_ids, cancel, on_token,
+            )
         })();
+        // An error leaves the cache in an unknown state.
+        seat.intact = keeps && matches!(result, Ok(_) | Err(GenerateError::Cancelled));
+        if seat.intact
+            && let Err(error) = seat.save()
+        {
+            eprintln!("cannot keep instructions on disk: {error}");
+        }
+        drop(seat);
         if let Ok(transition) = decide(&session, Command::Cancel) {
             session = transition.into_next();
             let _ = decide(&session, Command::Release);
@@ -880,13 +771,148 @@ where
     /// the context is reported as too long.
     #[cfg(feature = "serve")]
     pub(crate) fn longest_reply(&self, prompt: &[u32]) -> usize {
-        let free = self.model.context_limit().saturating_sub(prompt.len());
-        free.max(1)
+        self.model
+            .context_limit()
+            .saturating_sub(prompt.len())
+            .max(1)
     }
 
+    /// The model for other uses. They may change the KV cache.
     pub fn model(&mut self) -> &mut M {
-        self.conversations.clear();
+        self.requests.forget();
         &mut self.model
+    }
+}
+
+/// The model as one request sees it.
+struct Seat<'a, M: Model> {
+    worker: &'a mut Worker<M>,
+    id: u64,
+    /// The start of its text, as far as the cache may have it.
+    shared: &'a [u32],
+    /// How many tokens the KV cache had when the request started.
+    held: usize,
+    /// Later requests can use the text.
+    intact: bool,
+}
+
+impl<M: Model> Drop for Seat<'_, M> {
+    fn drop(&mut self) {
+        self.worker.requests.finish(self.id, self.intact);
+    }
+}
+
+impl<M: Model> Seat<'_, M>
+where
+    M::State: StateCursor,
+{
+    /// Makes room for a text of `end` tokens. Returns its tiles and how many of its
+    /// tokens the cache has.
+    fn extend(&mut self, end: usize) -> Result<(Vec<u32>, usize), ModelError> {
+        let Worker {
+            model, requests, ..
+        } = &mut *self.worker;
+        requests.limit(self.id);
+        // Guesses go beyond the text.
+        if !requests.extend(self.id, self.shared, end + model.greedy_window()) {
+            return Err(ModelError::InvalidState);
+        }
+        let Text { tokens, tiles } = requests.text(self.id);
+        Ok((Vec::from(&tiles[..]), tokens.len()))
+    }
+
+    /// Lets the model go on with these tokens of the text.
+    fn turn<T>(
+        &mut self,
+        state: &mut M::State,
+        ids: &[u32],
+        call: impl FnOnce(&mut M, &mut M::State, &[u32]) -> Result<T, ModelError>,
+    ) -> Result<T, ModelError> {
+        let (tiles, read) = self.extend(state.cursor() + ids.len())?;
+        state.resume(&tiles, read);
+        let started = Instant::now();
+        let result = call(&mut self.worker.model, state, ids)?;
+        self.record(&ids[..state.cursor() - read], started);
+        Ok(result)
+    }
+
+    /// Adds what the cache has got since the start of the turn.
+    fn record(&mut self, tokens: &[u32], started: Instant) {
+        let requests = &mut self.worker.requests;
+        requests.advance(self.id, tokens, started.elapsed());
+    }
+
+    /// Keeps the instructions that the model has read on disk.
+    fn save(&mut self) -> std::io::Result<()> {
+        let Worker {
+            model,
+            requests,
+            disk: Some(disk),
+        } = &mut *self.worker
+        else {
+            return Ok(());
+        };
+        let Text { tokens, tiles } = requests.text(self.id);
+        disk.save(model, tiles, self.held, tokens)
+    }
+}
+
+impl<M: Model> Model for Seat<'_, M>
+where
+    M::State: StateCursor,
+{
+    type State = M::State;
+
+    /// The state starts after what the cache has of the text.
+    fn start(&mut self) -> Result<M::State, ModelError> {
+        let mut state = self.worker.model.start()?;
+        let (tiles, held) = self.extend(DiskCache::longest(self.shared))?;
+        self.held = held;
+        let started = Instant::now();
+        let Worker { model, disk, .. } = &mut *self.worker;
+        let read = match disk {
+            Some(disk) => disk.load(model, &tiles, held, self.shared),
+            None => held,
+        };
+        state.resume(&tiles, read);
+        self.record(&self.shared[held..read], started);
+        Ok(state)
+    }
+
+    fn advance(&mut self, _: &mut M::State, _: &[u32]) -> Result<Logits, ModelError> {
+        Err(ModelError::Unsupported)
+    }
+
+    fn advance_greedy(&mut self, state: &mut M::State, ids: &[u32]) -> Result<u32, ModelError> {
+        self.turn(state, ids, M::advance_greedy)
+    }
+
+    fn greedy_window(&self) -> usize {
+        self.worker.model.greedy_window()
+    }
+
+    fn verify_greedy(&mut self, state: &mut M::State, ids: &[u32]) -> Result<Vec<u32>, ModelError> {
+        self.turn(state, ids, M::verify_greedy)
+    }
+
+    fn draft(&mut self, state: &M::State, id: u32) -> Result<Option<Vec<u32>>, ModelError> {
+        self.worker.model.draft(state, id)
+    }
+
+    fn prefill(&mut self, state: &mut M::State, ids: &[u32]) -> Result<(), ModelError> {
+        self.turn(state, ids, M::prefill)
+    }
+
+    fn checkpoint(&mut self, _: &M::State) -> Result<breeze_models::Checkpoint, ModelError> {
+        Err(ModelError::Unsupported)
+    }
+
+    fn restore(&mut self, _: &breeze_models::Checkpoint) -> Result<M::State, ModelError> {
+        Err(ModelError::Unsupported)
+    }
+
+    fn context_limit(&self) -> usize {
+        self.worker.model.context_limit()
     }
 }
 
@@ -946,10 +972,10 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
 
     fn next(&mut self, state: &mut ScriptedState) -> u32 {
         if state.reply.is_none() {
-            let read: Vec<_> = (0..state.position)
+            let text: Vec<_> = (0..state.position)
                 .map(|position| *self.slot(state, position))
                 .collect();
-            state.reply = Some((self.script)(&read, state.cached).into_iter());
+            state.reply = Some((self.script)(&text, text.len() - state.read).into_iter());
         }
         let reply = state.reply.as_mut().and_then(Iterator::next);
         reply.unwrap_or(MUSE_EOT_ID)
@@ -967,7 +993,8 @@ fn slots_of(tiles: &[u32]) -> impl Iterator<Item = usize> {
 pub(crate) struct ScriptedState {
     tiles: Vec<u32>,
     position: usize,
-    cached: usize,
+    /// How many tokens the model has read for this text.
+    read: usize,
     reply: Option<std::vec::IntoIter<u32>>,
 }
 
@@ -980,7 +1007,6 @@ impl StateCursor for ScriptedState {
     fn resume(&mut self, tiles: &[u32], position: usize) {
         self.tiles = Vec::from(tiles);
         self.position = position;
-        self.cached = position;
     }
 }
 
@@ -1036,6 +1062,7 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
             *self.slot(state, state.position) = *id;
             state.position += 1;
         }
+        state.read += ids.len();
         if let Some((end, cancel)) = LEAVES.get()
             && state.position >= end
         {
@@ -1130,7 +1157,7 @@ fn a_request_that_cannot_start_leaves_the_cache_alone() {
     ] {
         let result = worker.run(&[8; 100], limit, &[], &AtomicBool::new(left));
         assert_eq!(result.err(), Some(error));
-        assert_eq!(worker.cached(&[7; 100], 1), 100);
+        assert_eq!(worker.cached(&[7; 100], 1), 64);
     }
 }
 
@@ -1144,12 +1171,20 @@ fn nothing_is_reused_after_an_error() {
 }
 
 #[test]
+fn reading_ahead_ends_where_the_context_does() {
+    let model = ScriptedModel::new(|_: &[u32], _| vec![1]).with_context(200);
+    let mut worker = Worker::new(model);
+    worker.read_ahead(&[7; 500]).unwrap();
+    assert_eq!(worker.cached(&[7; 199], 1), 192);
+}
+
+#[test]
 fn a_short_request_leaves_the_instructions_of_an_agent_in_the_cache() {
     let instructions: Vec<u32> = (0..1000).collect();
     // The second short request begins like the instructions.
     for (short, sessions) in [
         (&[7; 600][..], [[0, 0], [576, 960], [576, 960]]),
-        (&instructions[..400], [[0, 384], [0, 960], [384, 960]]),
+        (&instructions[..400], [[0, 384], [384, 960], [384, 960]]),
     ] {
         let mut worker = Worker::new(ScriptedModel::new(|_: &[u32], _| vec![1; 300]));
         for (session, hits) in (1..).zip(sessions) {
@@ -1159,43 +1194,6 @@ fn a_short_request_leaves_the_instructions_of_an_agent_in_the_cache() {
             let next = [&prompts[1][..], &[8; 2500]].concat();
             assert_eq!(worker.cached(&next, 300), 1024);
         }
-    }
-}
-
-#[test]
-fn a_question_reuses_the_last_prompt_without_its_long_reply() {
-    let mut worker = Worker::new(ScriptedModel::new(|_: &[u32], _| vec![1; 3000]));
-    for (question, hit) in [(2, 0), (3, 192)] {
-        let prompt = [&[7; 200][..], &[question; 10]].concat();
-        assert_eq!(worker.cached(&prompt, 3000), hit);
-    }
-}
-
-#[test]
-fn conversations_have_room_to_grow_until_they_meet() {
-    // The first prompts have five tiles each and leave two gaps of three tiles.
-    let model = ScriptedModel::new(|_: &[u32], _| vec![1]).with_context(16 * PROMPT_TILE);
-    let mut worker = Worker::new(model);
-    for (token, length, hit) in [
-        (1, 300, 0),
-        (2, 300, 0),
-        (1, 500, 256),
-        (2, 500, 256),
-        (1, 500, 500),
-        (2, 510, 448),
-        (1, 500, 0),
-    ] {
-        assert_eq!(worker.cached(&vec![token; length], 1), hit);
-    }
-}
-
-#[test]
-fn a_prompt_goes_on_with_the_conversation_that_has_most_of_it() {
-    let mut worker = Worker::new(ScriptedModel::new(|_: &[u32], _| vec![7; 100]));
-    // The second prompt is too short to go on with the first conversation, but its
-    // reply repeats more of it.
-    for (length, limit, hit) in [(500, 1, 0), (50, 100, 0), (500, 1, 500), (500, 1, 500)] {
-        assert_eq!(worker.cached(&vec![7; length], limit), hit);
     }
 }
 

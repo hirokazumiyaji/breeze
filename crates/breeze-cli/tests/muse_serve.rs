@@ -79,7 +79,7 @@ fn cached_muse_reports_reuse_and_repeats_the_reply() {
             assert_eq!(diag.cached_prompt_tokens, 0);
             first = Some(diag.output_ids);
         } else {
-            assert_eq!(diag.cached_prompt_tokens, diag.prompt_ids.len());
+            assert!(diag.prompt_ids.len() - diag.cached_prompt_tokens <= 64);
             assert_eq!(first.as_ref(), Some(&diag.output_ids));
         }
     }
