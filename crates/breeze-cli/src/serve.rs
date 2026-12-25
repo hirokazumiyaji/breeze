@@ -7,7 +7,6 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt}
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -65,21 +64,24 @@ pub struct Completion {
     pub diagnostics: Option<CompletionDiagnostics>,
 }
 
-pub trait ChatBackend: Send {
+/// Answers the requests of several threads.
+pub trait ChatBackend: Send + Sync {
     fn model_id(&self) -> String;
     fn generate(
-        &mut self,
+        &self,
         request: &ChatRequest,
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(OutputEvent) -> bool,
     ) -> Result<Completion, ApiError>;
 }
 
-/// Single-worker serving host with bounded queue admission.
+/// Serving host that takes a limited number of requests at the same time.
 pub struct ServeWorker {
-    backend: Mutex<Box<dyn ChatBackend>>,
+    backend: Box<dyn ChatBackend>,
     model_id: String,
     active: AtomicUsize,
+    /// Set by a panic, which leaves the backend in an unknown state.
+    broken: AtomicBool,
     next_id: AtomicU64,
     max_queue: usize,
     shutdown: AtomicBool,
@@ -89,9 +91,10 @@ impl ServeWorker {
     pub fn with_queue(backend: Box<dyn ChatBackend>, max_queue: usize) -> Self {
         let model_id = backend.model_id();
         Self {
-            backend: Mutex::new(backend),
+            backend,
             model_id,
             active: AtomicUsize::new(0),
+            broken: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             max_queue,
             shutdown: AtomicBool::new(false),
@@ -107,7 +110,7 @@ impl ServeWorker {
     }
 
     pub fn healthy(&self) -> bool {
-        !self.backend.is_poisoned()
+        !self.broken.load(Ordering::SeqCst)
     }
 
     pub fn next_id(&self) -> String {
@@ -158,6 +161,9 @@ pub struct Permit<'a> {
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
+        if thread::panicking() {
+            self.worker.broken.store(true, Ordering::SeqCst);
+        }
         self.worker.active.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -169,12 +175,11 @@ impl Permit<'_> {
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(OutputEvent) -> bool,
     ) -> Result<Completion, ApiError> {
-        let mut backend = self
-            .worker
-            .backend
-            .lock()
-            .map_err(|_| ApiError::new(500, "internal_error", "worker lock poisoned"))?;
-        backend.generate(request, cancel, emit)
+        if !self.worker.healthy() {
+            let message = "an earlier request crashed, restart the server";
+            return Err(ApiError::new(500, "internal_error", message));
+        }
+        self.worker.backend.generate(request, cancel, emit)
     }
 }
 
@@ -822,7 +827,7 @@ impl ChatBackend for WorkerBackend {
     }
 
     fn generate(
-        &mut self,
+        &self,
         request: &ChatRequest,
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(OutputEvent) -> bool,
@@ -954,7 +959,7 @@ where
     }
 
     fn generate(
-        &mut self,
+        &self,
         request: &ChatRequest,
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(OutputEvent) -> bool,
@@ -1344,7 +1349,7 @@ fn muse_reports_its_reasoning_and_reads_that_of_earlier_replies() {
         {"role":"user","content":"a"}
     ]}"#;
     let request = parse_chat_request(body, "muse").unwrap();
-    let mut backend = MuseBackend::new_loaded(
+    let backend = MuseBackend::new_loaded(
         crate::generate::ScriptedModel::new(|_: &[u32], _| crate::muse_tokenizer::REPLY.into()),
         crate::muse_tokenizer::reply_tokenizer(),
         String::from("muse"),
@@ -1384,7 +1389,7 @@ fn a_restarted_server_takes_instructions_from_the_disk() {
         let disk = DiskCache::new(directory.join("instructions"), &model_files, 1 << 20);
         let model = crate::generate::ScriptedModel::new(|_: &[u32], _| vec![0]);
         let tokenizer = crate::muse_tokenizer::reply_tokenizer();
-        let mut backend = MuseBackend::new_loaded(model, tokenizer, String::from("muse"))
+        let backend = MuseBackend::new_loaded(model, tokenizer, String::from("muse"))
             .with_disk_cache(Some(disk.unwrap()));
         let completion = backend
             .generate(&request, &AtomicBool::new(false), &mut |_| true)
@@ -1396,13 +1401,13 @@ fn a_restarted_server_takes_instructions_from_the_disk() {
 
 #[test]
 fn requests_choose_how_long_muse_reasons() {
-    let mut backend = MuseBackend::new_loaded(
+    let backend = MuseBackend::new_loaded(
         crate::generate::ScriptedModel::new(|_: &[u32], _| crate::muse_tokenizer::REPLY.into()),
         crate::muse_tokenizer::reply_tokenizer(),
         String::from("muse"),
     )
     .with_reasoning_effort(ReasoningEffort::Low);
-    let mut is_strong = |field: &str| {
+    let is_strong = |field: &str| {
         let body =
             format!(r#"{{"model":"muse"{field},"messages":[{{"role":"user","content":"a"}}]}}"#);
         let request = parse_chat_request(body.as_bytes(), "muse").unwrap();
@@ -1419,7 +1424,7 @@ fn requests_choose_how_long_muse_reasons() {
 
 #[test]
 fn replies_without_a_limit_may_fill_the_context() {
-    let mut backend = MuseBackend::new_loaded(
+    let backend = MuseBackend::new_loaded(
         crate::generate::ScriptedModel::new(|_: &[u32], _| {
             let mut reply = vec![8, 200_023];
             reply.resize(9000, 0);
@@ -1428,7 +1433,7 @@ fn replies_without_a_limit_may_fill_the_context() {
         crate::muse_tokenizer::reply_tokenizer(),
         String::from("muse"),
     );
-    let mut reply = |content: &str| {
+    let reply = |content: &str| {
         let body =
             format!(r#"{{"model":"muse","messages":[{{"role":"user","content":"{content}"}}]}}"#);
         let request = parse_chat_request(body.as_bytes(), "muse").unwrap();
@@ -1456,7 +1461,7 @@ fn tool_reply(
         ]}}"#
     );
     let request = parse_chat_request(body.as_bytes(), "muse").unwrap();
-    let mut backend = MuseBackend::new_loaded(
+    let backend = MuseBackend::new_loaded(
         crate::generate::ScriptedModel::new(|_: &[u32], _| Vec::from(reply)),
         crate::muse_tokenizer::reply_tokenizer(),
         String::from("muse"),

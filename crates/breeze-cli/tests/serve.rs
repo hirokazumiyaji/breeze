@@ -48,7 +48,7 @@ impl ChatBackend for MockBackend {
     }
 
     fn generate(
-        &mut self,
+        &self,
         request: &ChatRequest,
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(OutputEvent) -> bool,
@@ -646,14 +646,14 @@ fn error_status_mapping_and_post_header_failure() {
             .contains("\"id\":\"test-model\"")
     );
 
-    assert_eq!(
-        status(&split_response(&read_response_tcp(address, &chat_request(false, "fail500"))).0),
-        500
-    );
-    assert_eq!(
-        status(&split_response(&read_response_tcp(address, &chat_request(false, "fail503"))).0),
-        503
-    );
+    for (stream, question, code) in [
+        (false, "fail500", 500),
+        (false, "fail503", 503),
+        (true, "fail503", 503),
+    ] {
+        let response = read_response_tcp(address, &chat_request(stream, question));
+        assert_eq!(status(&split_response(&response).0), code);
+    }
     let response = read_response_tcp(address, &chat_request(true, "streamfail"));
     let (headers, body) = split_response(&response);
     assert_eq!(status(&headers), 200);
@@ -799,6 +799,52 @@ fn a_client_may_send_more_than_its_request() {
     server.shutdown();
 }
 
+/// Answers a request only while another one is there.
+struct PairingBackend(Mutex<usize>, Condvar);
+
+impl ChatBackend for PairingBackend {
+    fn model_id(&self) -> String {
+        String::from("test-model")
+    }
+
+    fn generate(
+        &self,
+        request: &ChatRequest,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(OutputEvent) -> bool,
+    ) -> Result<Completion, ApiError> {
+        let mut requests = self.0.lock().expect("requests");
+        *requests += 1;
+        self.1.notify_all();
+        let limit = Duration::from_secs(5);
+        let (requests, waited) = self
+            .1
+            .wait_timeout_while(requests, limit, |requests| *requests < 2)
+            .expect("requests");
+        drop(requests);
+        if waited.timed_out() {
+            return Err(ApiError::new(500, "internal_error", "still alone"));
+        }
+        MockBackend::new("ok").generate(request, cancel, emit)
+    }
+}
+
+#[test]
+fn requests_run_at_the_same_time() {
+    let config = ServerConfig::tcp(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let backend = PairingBackend(Mutex::new(0), Condvar::new());
+    let server = start(Box::new(backend), config).expect("server");
+    let address = server.tcp_addr().expect("addr");
+    let clients = [true, false].map(|stream| {
+        thread::spawn(move || read_response_tcp(address, &chat_request(stream, "hi")))
+    });
+    for client in clients {
+        let response = client.join().expect("client");
+        assert_eq!(status(&split_response(&response).0), 200);
+    }
+    server.shutdown();
+}
+
 struct PanickingBackend;
 
 impl ChatBackend for PanickingBackend {
@@ -807,7 +853,7 @@ impl ChatBackend for PanickingBackend {
     }
 
     fn generate(
-        &mut self,
+        &self,
         _: &ChatRequest,
         _: &AtomicBool,
         _: &mut dyn FnMut(OutputEvent) -> bool,
@@ -829,6 +875,12 @@ fn a_panic_of_the_backend_closes_the_connection() {
     let mut response = Vec::new();
     client.read_to_end(&mut response).expect("end of stream");
     assert!(response.is_empty());
+    // Nobody knows in which state the model is.
+    let health = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    for (request, code) in [(health, 503), (&request, 500)] {
+        let response = read_response_tcp(server.tcp_addr().expect("addr"), request);
+        assert_eq!(status(&split_response(&response).0), code);
+    }
     server.shutdown();
 }
 

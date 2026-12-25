@@ -301,3 +301,31 @@ fn turns_of_several_conversations_match_cold_runs() {
     }
     fs::remove_dir_all(&directory).unwrap();
 }
+
+/// Four agents share their instructions. The KV cache is too small for all chats.
+#[test]
+fn requests_at_the_same_time_match_cold_runs() {
+    let directory = tiny_model("together");
+    write_draft(&directory, 13);
+    let cancel = AtomicBool::new(false);
+    let [shared, cold] = [true, false].map(|prefix_cache| {
+        let loaded = load_muse_gpu_with_cache(&directory, 1500, prefix_cache);
+        Worker::new(loaded.unwrap().model)
+    });
+    std::thread::scope(|scope| {
+        for agent in 1..5 {
+            let (shared, cold, cancel) = (&shared, &cold, &cancel);
+            scope.spawn(move || {
+                let mut chat: Vec<u32> = (0..300).map(|i| (i * 7 + i / 5) % 13).collect();
+                for turn in 0..3 {
+                    chat.extend((0..50).map(|i| (i * agent + turn) % 13));
+                    let out = shared.run(&chat, 40, &[], cancel).unwrap();
+                    let expected = cold.run(&chat, 40, &[], cancel).unwrap();
+                    assert_eq!(out.tokens, expected.tokens);
+                    chat.extend(out.tokens);
+                }
+            });
+        }
+    });
+    fs::remove_dir_all(&directory).unwrap();
+}

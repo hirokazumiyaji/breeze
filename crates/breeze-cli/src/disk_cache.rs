@@ -193,7 +193,7 @@ mod tests {
     }
 
     /// Checks the reply and returns how many tokens the model did not have to read.
-    fn ask(server: &mut Server, prompt: &[u32]) -> usize {
+    fn ask(server: &Server, prompt: &[u32]) -> usize {
         let cancel = AtomicBool::new(false);
         let result = server.run_stream(prompt, 20, &[], &cancel, &mut |_| true);
         let (generated, timings) = result.unwrap();
@@ -216,8 +216,8 @@ mod tests {
     fn instructions_survive_a_restart() {
         let folder = folder("restart");
         for (place, question, hit) in [(1, 5, 0), (1, 6, 1024), (2, 5, 512), (2, 6, 1024)] {
-            let mut server = start(&folder, 100);
-            assert_eq!(ask(&mut server, &prompt(9, place, question)), hit);
+            let server = start(&folder, 100);
+            assert_eq!(ask(&server, &prompt(9, place, question)), hit);
         }
         // Nothing else is on disk, and nobody else can read it.
         let files = fs::read_dir(folder.join("cache")).unwrap();
@@ -235,18 +235,18 @@ mod tests {
     #[test]
     fn instructions_return_after_others_took_their_place() {
         let folder = folder("return");
-        let mut server = start(&folder, 100);
+        let server = start(&folder, 100);
         for (place, question, hit) in [(1, 5, 0), (2, 5, 576), (1, 6, 1088), (2, 6, 1088)] {
-            assert_eq!(ask(&mut server, &prompt(9, place, question)), hit);
+            assert_eq!(ask(&server, &prompt(9, place, question)), hit);
         }
-        assert_eq!(ask(&mut server, &[3; 8000]), 0);
-        assert_eq!(ask(&mut server, &prompt(9, 1, 7)), 1024);
+        assert_eq!(ask(&server, &[3; 8000]), 0);
+        assert_eq!(ask(&server, &prompt(9, 1, 7)), 1024);
         // The conversation itself goes on in memory. The disk is not needed for that.
         fs::remove_dir_all(folder.join("cache")).unwrap();
         let mut chat = prompt(9, 1, 7);
         chat.extend(reply(&chat, 0));
         chat.extend([4; 100]);
-        assert_eq!(ask(&mut server, &chat), 1408);
+        assert_eq!(ask(&server, &chat), 1408);
         assert!(!folder.join("cache").exists());
         fs::remove_dir_all(folder).unwrap();
     }
@@ -265,12 +265,8 @@ mod tests {
         ] {
             let folder = folder(test);
             for (question, (agent, hit)) in (5..).zip(sessions) {
-                let mut server = start(&folder, blocks);
-                assert_eq!(
-                    ask(&mut server, &prompt(*agent, 1, question)),
-                    *hit,
-                    "{test}"
-                );
+                let server = start(&folder, blocks);
+                assert_eq!(ask(&server, &prompt(*agent, 1, question)), *hit, "{test}");
                 let files = fs::read_dir(folder.join("cache")).unwrap().count();
                 assert!(files as u64 <= blocks);
             }
@@ -281,11 +277,11 @@ mod tests {
     #[test]
     fn a_damaged_file_is_replaced() {
         let folder = folder("damaged");
-        ask(&mut start(&folder, 100), &prompt(9, 1, 5));
+        ask(&start(&folder, 100), &prompt(9, 1, 5));
         let file = &disk(&folder, 100).files(&prompt(9, 1, 5))[1];
         fs::write(file, "damaged").unwrap();
         for hit in [256, 1024] {
-            assert_eq!(ask(&mut start(&folder, 100), &prompt(9, 1, 6)), hit);
+            assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 6)), hit);
         }
         fs::remove_dir_all(folder).unwrap();
     }
@@ -294,15 +290,15 @@ mod tests {
     fn another_model_does_not_use_them() {
         let folder = folder("model");
         let weights = folder.join("model/weights");
-        ask(&mut start(&folder, 100), &prompt(9, 1, 5));
+        ask(&start(&folder, 100), &prompt(9, 1, 5));
         // The Finder leaves a hidden file.
         fs::write(folder.join("model/.DS_Store"), "").unwrap();
-        assert_eq!(ask(&mut start(&folder, 100), &prompt(9, 1, 6)), 1024);
+        assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 6)), 1024);
         fs::write(&weights, "others").unwrap();
-        assert_eq!(ask(&mut start(&folder, 100), &prompt(9, 1, 6)), 0);
+        assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 6)), 0);
         let written = File::open(&weights).unwrap();
         written.set_modified(SystemTime::UNIX_EPOCH).unwrap();
-        assert_eq!(ask(&mut start(&folder, 100), &prompt(9, 1, 6)), 0);
+        assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 6)), 0);
         fs::remove_dir_all(folder).unwrap();
     }
 
@@ -315,18 +311,14 @@ mod tests {
             LEAVES.set(Some((end, cancel)));
             let result = server.run(&prompt(9, 1, 5), 20, &[], cancel);
             assert_eq!(result.err(), Some(GenerateError::Cancelled));
-            assert_eq!(
-                ask(&mut start(&folder, 100), &prompt(9, 1, 6)),
-                hit,
-                "{test}"
-            );
+            assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 6)), hit, "{test}");
             fs::remove_dir_all(folder).unwrap();
         }
         let folder = folder("error");
         let result =
             start(&folder, 100).run(&prompt(9, 1, INVALID), 20, &[], &AtomicBool::new(false));
         assert!(matches!(result, Err(GenerateError::Model(_))));
-        assert_eq!(ask(&mut start(&folder, 100), &prompt(9, 1, 6)), 0);
+        assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 6)), 0);
         fs::remove_dir_all(folder).unwrap();
     }
 
@@ -343,7 +335,7 @@ mod tests {
         let folder = folder("full");
         fs::write(folder.join("cache"), "").unwrap();
         for _ in 0..2 {
-            assert_eq!(ask(&mut start(&folder, 100), &prompt(9, 1, 5)), 0);
+            assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 5)), 0);
         }
         fs::remove_dir_all(folder).unwrap();
     }
