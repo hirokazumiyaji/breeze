@@ -1,7 +1,9 @@
 use std::io::Cursor;
 use std::path::Path;
 
+use breeze_cli::muse_gguf::recommended_sampling;
 use breeze_cli::run::run_command;
+use breeze_cli::sampling::Sampling;
 
 #[test]
 fn breeze_run_loads_tiny_muse_model_and_generates() {
@@ -148,4 +150,39 @@ fn prompt_cache_requires_an_explicit_flag() {
     assert!(matches!(parse_run_arguments(&args), RunParse::Run(run) if run.prefix_cache));
     args.push(String::from("--prefix-cache"));
     assert!(matches!(parse_run_arguments(&args), RunParse::Error(_)));
+}
+
+#[test]
+fn a_model_file_recommends_how_to_choose_tokens() {
+    let directory = std::env::temp_dir().join(format!("breeze-sampling-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let recommended = || {
+        let Sampling { temperature, top_p } = recommended_sampling(&directory).unwrap();
+        (temperature, top_p)
+    };
+    let write = |settings: &[(&str, f32)]| {
+        let mut file = Vec::from(b"GGUF\x03\0\0\0");
+        file.extend(
+            [0, settings.len() as u64]
+                .iter()
+                .flat_map(|n| n.to_le_bytes()),
+        );
+        for (key, value) in settings {
+            file.extend((key.len() as u64).to_le_bytes());
+            file.extend(key.as_bytes());
+            file.extend(6_u32.to_le_bytes());
+            file.extend(value.to_le_bytes());
+        }
+        file.resize(file.len().next_multiple_of(32), 0);
+        std::fs::write(directory.join("model.gguf"), file).unwrap();
+    };
+    assert_eq!(recommended(), (0.0, 1.0));
+    write(&[]);
+    assert_eq!(recommended(), (0.0, 1.0));
+    write(&[
+        ("general.sampling.temp", 0.7),
+        ("general.sampling.top_p", 0.9),
+    ]);
+    assert_eq!(recommended(), (0.7, 0.9));
+    std::fs::remove_dir_all(&directory).unwrap();
 }

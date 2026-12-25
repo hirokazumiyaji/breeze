@@ -4,9 +4,12 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 
+use breeze_cli::api::{ChatRequest, parse_chat_request};
 use breeze_cli::muse_backend::load_muse;
-use breeze_cli::serve::{MuseBackend, ServerConfig, start};
+use breeze_cli::sampling::Sampling;
+use breeze_cli::serve::{ChatBackend, MuseBackend, ServerConfig, start};
 
 #[test]
 fn breeze_serve_streams_and_diagnoses_tiny_muse_model() {
@@ -39,35 +42,50 @@ fn breeze_serve_streams_and_diagnoses_tiny_muse_model() {
     server.shutdown();
 }
 
+fn ask(content: String, fields: &str) -> ChatRequest {
+    let body = format!(
+        r#"{{"model":"tiny","max_tokens":12{fields},"messages":[{{"role":"user","content":"{content}"}}]}}"#
+    );
+    parse_chat_request(body.as_bytes(), "tiny").unwrap()
+}
+
+#[test]
+fn a_request_may_choose_how_varied_its_reply_is() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
+    let backend = |temperature| {
+        let loaded = load_muse(&fixture).unwrap();
+        let sampling = Sampling {
+            temperature,
+            top_p: 1.0,
+        };
+        MuseBackend::new(loaded, String::from("tiny")).with_sampling(sampling)
+    };
+    let varies = |backend: &MuseBackend<_>, fields: &str| {
+        let reply = || {
+            let request = ask(String::from("hello"), fields);
+            let done = backend.generate(&request, &AtomicBool::new(false), &mut |_| true);
+            done.unwrap().diagnostics.unwrap().output_ids
+        };
+        let first = reply();
+        (0..5).any(|_| reply() != first)
+    };
+    let [fixed, varied] = [0.0, 1.0].map(backend);
+    assert!(!varies(&fixed, ""));
+    assert!(varies(&fixed, r#","temperature":1"#));
+    assert!(varies(&varied, ""));
+    assert!(!varies(&varied, r#","temperature":0"#));
+    assert!(!varies(&varied, r#","top_p":0"#));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn cached_muse_reports_reuse_and_repeats_the_reply() {
-    use breeze_cli::api::{ChatRequest, RequestMessage};
     use breeze_cli::muse_gpu::load_muse_gpu_with_cache;
-    use breeze_cli::serve::ChatBackend;
-    use std::sync::atomic::AtomicBool;
 
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
     let loaded = load_muse_gpu_with_cache(&fixture, 1024, true).unwrap();
     let backend = MuseBackend::new_loaded(loaded.model, loaded.tokenizer, String::from("tiny"));
-    let request = ChatRequest {
-        model: String::from("tiny"),
-        messages: vec![RequestMessage {
-            role: String::from("user"),
-            content: "hello".repeat(40),
-            reasoning_content: None,
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        }],
-        max_tokens: Some(12),
-        stream: true,
-        token_limit_field: "max_tokens",
-        reasoning_effort: None,
-        tools: Vec::new(),
-        tool_choice: None,
-        parallel_tool_calls: true,
-        diagnostics: true,
-    };
+    let request = ask("hello".repeat(40), "");
     let mut first = None;
     for i in 0..2 {
         let completion = backend

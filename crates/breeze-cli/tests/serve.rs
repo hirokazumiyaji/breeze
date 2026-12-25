@@ -728,6 +728,8 @@ fn full_queue_returns_429_and_cancel_releases_worker() {
         max_tokens: Some(8),
         stream: true,
         token_limit_field: "max_tokens",
+        temperature: None,
+        top_p: None,
         reasoning_effort: None,
         tools: Vec::new(),
         tool_choice: None,
@@ -976,8 +978,16 @@ fn validation_edges_and_overlong_socket_path() {
     }
     for (body, param) in [
         (
-            "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"temperature\":1}",
+            "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"temperature\":2.1}",
             "temperature",
+        ),
+        (
+            "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"temperature\":\"1\"}",
+            "temperature",
+        ),
+        (
+            "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"top_p\":-0.1}",
+            "top_p",
         ),
         (
             "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"n\":2}",
