@@ -1344,6 +1344,34 @@ fn a_request_skips_what_another_has_read_in_the_meantime() {
 }
 
 #[test]
+fn requests_that_start_together_read_their_instructions_once() {
+    let worker = Worker::new(ScriptedModel::new(|_: &[u32], _| vec![1; 20]));
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for agent in 0..4 {
+            let (worker, start) = (&worker, &start);
+            scope.spawn(move || {
+                let prompt = [&[7; 1500][..], &[agent; 100]].concat();
+                start.wait();
+                worker.cached(&prompt, 20);
+            });
+        }
+    });
+    // One that starts during the turn of another one may read the same batch.
+    let read = worker.model().read;
+    assert!(read < 1500 + 4 * 200 + 3 * PREFILL_BATCH, "{read}");
+}
+
+#[test]
+fn a_long_reply_ends_early_if_another_needs_the_room() {
+    let model = ScriptedModel::new(|_: &[u32], _| vec![1; 9000]).with_context(17_408);
+    let worker = Worker::new(model);
+    occupy(&worker, 9000, 6000);
+    let reply = worker.run(&[8; 64], 9000, &[], &AtomicBool::new(false));
+    assert_eq!(reply.unwrap().tokens.len(), 8192);
+}
+
+#[test]
 fn a_panic_ends_the_other_requests_with_an_error() {
     let worker = Worker::new(ScriptedModel::new(|read: &[u32], _| {
         assert_eq!(read[0], 7);

@@ -73,6 +73,7 @@ Use deterministic generated inputs in the test harness. Add `proptest` as a dev 
 | Finite values, constant groups, partial rows, 2/3/4/6-bit codes | Packing codes round-trips exactly. Dequantization agrees with an independent stored-scale oracle including rounding and saturation. |
 | Token sequences with EOS, different chunk splits and divergent prefixes | Chunked and cold execution agree. Cached replay restores every state component. Pinned pages survive eviction and stale generations are rejected. |
 | Draft lengths, grammar masks, stop markers, disconnects, reordered completion IDs | No rejected token escapes. Committed IDs equal serial constrained decoding. Cancellation releases exactly once after completion. |
+| Random requests of several clients, disconnects and a KV cache that is too small for all | Every reply equals that of a model that reads everything. No request changes the text of another one, and all of them end. |
 | Meter gaps, duplicate blocks, unequal jobs and missing comparison rows | An invalid comparison never yields a passing verdict. Unit conversion and energy integration match analytic traces. |
 
 Any new state transition changes the model, replay mapping and tests in the same change. A model counterexample or a shrunk Rust failure becomes a permanent named regression. Numerical comparisons and hardware runs remain independent gates.

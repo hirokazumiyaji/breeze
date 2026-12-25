@@ -49,7 +49,7 @@ fn cached_muse_reports_reuse_and_repeats_the_reply() {
 
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
     let loaded = load_muse_gpu_with_cache(&fixture, 1024, true).unwrap();
-    let mut backend = MuseBackend::new_loaded(loaded.model, loaded.tokenizer, String::from("tiny"));
+    let backend = MuseBackend::new_loaded(loaded.model, loaded.tokenizer, String::from("tiny"));
     let request = ChatRequest {
         model: String::from("tiny"),
         messages: vec![RequestMessage {

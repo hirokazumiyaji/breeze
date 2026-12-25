@@ -414,7 +414,7 @@ fn reasoning_effort_and_tools_are_refused_for_qwen() {
     {
         use breeze_cli::serve::{ChatBackend, WorkerBackend};
         let loaded = load_source(source.path(), 64, false).expect("load fixture model");
-        let mut backend = WorkerBackend::new(Worker::new(loaded), String::from("qwen"));
+        let backend = WorkerBackend::new(Worker::new(loaded), String::from("qwen"));
         for (param, value) in [
             ("reasoning_effort", r#""low""#),
             (
