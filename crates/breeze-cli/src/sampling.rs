@@ -24,9 +24,9 @@ impl Sampling {
         (draw(&shares, random()), shares)
     }
 
-    /// Chooses the next token. A guess for it is often right, but does not change how
-    /// often each token is chosen.
-    pub fn pick(&self, candidates: &[Candidate], guess: Option<&Guess>) -> u32 {
+    /// Picks a token. A guess for it is often right, but does not change how often each
+    /// token is picked.
+    fn pick(&self, candidates: &[Candidate], guess: Option<&Guess>) -> u32 {
         let shares = self.shares(candidates);
         match guess {
             Some(guess) => check(&shares, guess, [random(), random()]),
@@ -58,6 +58,61 @@ impl Sampling {
 
 /// A token and the shares that it was drawn from.
 pub type Guess = (u32, Vec<Candidate>);
+
+/// The tokens of a reply so far.
+#[derive(Default)]
+pub struct Reply {
+    tokens: Vec<u32>,
+    /// How unlikely the model found each token, as the negative logarithm of its share.
+    doubts: Vec<f32>,
+}
+
+impl Reply {
+    /// Chooses the next token.
+    pub fn choose(
+        &mut self,
+        sampling: &Sampling,
+        candidates: &[Candidate],
+        guess: Option<&Guess>,
+    ) -> u32 {
+        let plain = Sampling {
+            temperature: 1.0,
+            top_p: 1.0,
+        };
+        let shares = plain.shares(candidates);
+        let mut candidates = Vec::from(candidates);
+        // The model gets surer of a passage each time that it repeats it, so it may never
+        // end by itself. A repetition that is wanted is likely from its beginning.
+        if let Some((next, repeated)) = repetition(&self.tokens) {
+            let doubt: f32 = self.doubts.iter().rev().take(repeated).sum();
+            for (score, token) in &mut candidates {
+                if *token == next {
+                    *score -= doubt * repeated as f32 / PATIENCE;
+                }
+            }
+            candidates.sort_by(|(a, _), (b, _)| b.total_cmp(a));
+        }
+        let token = sampling.pick(&candidates, guess);
+        self.doubts.push(-share_of(&shares, token).ln());
+        self.tokens.push(token);
+        token
+    }
+}
+
+/// With this many repeated tokens, all doubt about them counts.
+const PATIENCE: f32 = 256.0;
+
+/// Finds a passage that the text has just repeated for the third time in a row or is
+/// repeating since then. Returns the token that goes on with it, and how many tokens
+/// are the same as one passage before.
+fn repetition(text: &[u32]) -> Option<(u32, usize)> {
+    let end = text.len();
+    let length = (1..=end / 3).find(|n| text[end - 2 * n..] == text[end - 3 * n..end - n])?;
+    let before = &text[..end - length];
+    let pairs = text.iter().rev().zip(before.iter().rev());
+    let repeated = pairs.take_while(|(a, b)| a == b).count();
+    Some((text[end - length], repeated))
+}
 
 fn total(shares: &[Candidate]) -> f32 {
     shares.iter().map(|(share, _)| share).sum()
@@ -147,5 +202,31 @@ fn guesses_do_not_change_how_often_tokens_are_taken() {
             let found = count as f32 / 100_000.0;
             assert!((found - share).abs() < 0.005, "{found} instead of {share}");
         }
+    }
+}
+
+#[test]
+fn only_the_third_time_in_a_row_is_a_repetition() {
+    for (text, expected) in [
+        (&[][..], None),
+        (&[4, 4], None),
+        (&[4, 4, 4], Some((4, 2))),
+        (&[9, 4, 4, 4, 4], Some((4, 3))),
+        (&[1, 2, 3, 1, 2, 3, 1, 2], None),
+        (&[1, 2, 3, 1, 2, 3, 1, 2, 3], Some((1, 6))),
+        (&[8, 3, 1, 2, 3, 1, 2, 3, 1, 2], Some((3, 6))),
+        (&[1, 2, 3, 1, 2, 3, 1, 2, 3, 5], None),
+    ] {
+        assert_eq!(repetition(text), expected, "{text:?}");
+    }
+}
+
+#[test]
+fn a_repetition_goes_on_if_the_model_was_sure_of_it() {
+    for (lead, expected) in [(20.0, 5000), (2.0, 65), (1.0, 30)] {
+        let mut reply = Reply::default();
+        let mut choose = || reply.choose(&Sampling::GREEDY, &[(lead, 1), (0.0, 2)], None);
+        let ones = (0..5000).take_while(|_| choose() == 1).count();
+        assert_eq!(ones, expected);
     }
 }
