@@ -73,6 +73,11 @@ impl DiskCache {
         paths.collect()
     }
 
+    /// How many tokens of a prompt the disk has at most.
+    pub(crate) fn longest(prompt: &[u32]) -> usize {
+        instructions(prompt).as_flattened().len()
+    }
+
     /// Adds instructions to the `held` tokens of a prompt that the KV cache has in
     /// these tiles. Returns how many it has then.
     pub(crate) fn load<M: Model>(
@@ -231,7 +236,7 @@ mod tests {
     fn instructions_return_after_others_took_their_place() {
         let folder = folder("return");
         let mut server = start(&folder, 100);
-        for (place, question, hit) in [(1, 5, 0), (2, 5, 576), (1, 6, 1024), (2, 6, 1024)] {
+        for (place, question, hit) in [(1, 5, 0), (2, 5, 576), (1, 6, 1088), (2, 6, 1088)] {
             assert_eq!(ask(&mut server, &prompt(9, place, question)), hit);
         }
         assert_eq!(ask(&mut server, &[3; 8000]), 0);

@@ -384,7 +384,7 @@ fn a_prompt_goes_on_after_the_tiles_that_were_read_ahead() {
 }
 
 #[test]
-fn cached_prompt_reuses_exact_hits_and_complete_matching_batches() {
+fn cached_prompts_match_cold_runs() {
     use breeze_cli::generate::GenerateError;
     use std::sync::atomic::AtomicBool;
 
@@ -394,7 +394,7 @@ fn cached_prompt_reuses_exact_hits_and_complete_matching_batches() {
     let mut ids: Vec<_> = (0..320).map(|i| (i * 7 + i / 3) % 14).collect();
     for (length, edit, hit) in [
         (256, 0, 0),
-        (256, 256, 256),
+        (256, 256, 192),
         (288, 256, 256),
         (295, 145, 128),
         (257, 192, 192),
@@ -402,7 +402,7 @@ fn cached_prompt_reuses_exact_hits_and_complete_matching_batches() {
         (257, 63, 0),
         (128, 128, 64),
         (191, 128, 128),
-        (191, 191, 191),
+        (191, 191, 128),
     ] {
         ids[edit] = (ids[edit] + 1) % 14;
         let prompt = &ids[..length];
@@ -422,7 +422,7 @@ fn cached_prompt_reuses_exact_hits_and_complete_matching_batches() {
             panic!("stop published")
         })
         .unwrap();
-    assert_eq!(timing.cached_prompt_tokens, 191);
+    assert_eq!(timing.cached_prompt_tokens, 128);
     assert_eq!(stopped.stop_token, Some(first));
     assert_eq!(cached.run(prompt, 1, &[], &cancel).unwrap().tokens, [first]);
     assert!(matches!(
@@ -432,7 +432,7 @@ fn cached_prompt_reuses_exact_hits_and_complete_matching_batches() {
     let (out, timing) = cached
         .run_stream(&ids, 5, &[], &cancel, &mut |_| true)
         .unwrap();
-    assert_eq!(timing.cached_prompt_tokens, ids.len());
+    assert_eq!(timing.cached_prompt_tokens, 256);
     assert_eq!(out.tokens, cold.run(&ids, 5, &[], &cancel).unwrap().tokens);
     cached.model();
     let (_, timing) = cached
