@@ -241,6 +241,15 @@ impl Requests {
 }
 
 #[cfg(test)]
+impl Requests {
+    /// How many requests wait for room.
+    pub(crate) fn paused(&self) -> usize {
+        let running = self.running.values();
+        running.filter(|request| request.paused).count()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

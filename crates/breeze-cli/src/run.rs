@@ -287,7 +287,7 @@ fn encode_user(prompt: &str) -> Result<Vec<u32>, RunError> {
 }
 
 fn run_once<M: Model<State = Qwen4State>>(
-    worker: &mut Worker<M>,
+    worker: &Worker<M>,
     prompt_ids: &[u32],
     max_tokens: usize,
     cancel: &AtomicBool,
@@ -342,7 +342,7 @@ where
     M: Model,
     M::State: StateCursor,
 {
-    let mut worker = Worker::new(model);
+    let worker = Worker::new(model);
     let cancel = AtomicBool::new(false);
     let stops: Vec<u32> = muse_stop_token_ids()
         .iter()
@@ -350,7 +350,7 @@ where
         .collect();
     let default = ReasoningEffort::default();
     let effort = arguments.reasoning_effort.as_ref().unwrap_or(&default);
-    let mut respond = |worker: &mut Worker<M>, messages: &[Message]| -> Result<String, RunError> {
+    let mut respond = |messages: &[Message]| -> Result<String, RunError> {
         let prompt = encode_muse_chat(tokenizer, messages, true, effort)?;
         let mut response = String::new();
         let mut reasoning = false;
@@ -397,7 +397,7 @@ where
         Ok(response)
     };
     if let Some(prompt) = &arguments.prompt {
-        respond(&mut worker, &[Message::user(prompt.as_str())])?;
+        respond(&[Message::user(prompt.as_str())])?;
         return Ok(());
     }
     let mut messages: Vec<Message> = Vec::new();
@@ -415,7 +415,7 @@ where
             return Err(RunError::InvalidInput("user input must not be empty"));
         }
         messages.push(Message::user(user_text));
-        let response = respond(&mut worker, &messages)?;
+        let response = respond(&messages)?;
         messages.push(Message::assistant(response));
         // The next turn starts with this text, and the user is still reading.
         worker.read_ahead(&encode_muse_chat(tokenizer, &messages, false, effort)?)?;
@@ -496,11 +496,11 @@ fn execute(
             &arguments.budget,
         )?,
     };
-    let mut worker = Worker::new(loaded);
+    let worker = Worker::new(loaded);
     let cancel = AtomicBool::new(false);
     if let Some(prompt) = &arguments.prompt {
         let prompt_ids = encode_user(prompt)?;
-        let text = run_once(&mut worker, &prompt_ids, arguments.max_tokens, &cancel)?;
+        let text = run_once(&worker, &prompt_ids, arguments.max_tokens, &cancel)?;
         if !text.is_empty() {
             writeln!(stdout, "{text}").map_err(|error| RunError::Io(error.to_string()))?;
         }
@@ -530,7 +530,7 @@ fn execute(
         for token in tokens {
             prompt_ids.push(token.value());
         }
-        let response = run_once(&mut worker, &prompt_ids, arguments.max_tokens, &cancel)?;
+        let response = run_once(&worker, &prompt_ids, arguments.max_tokens, &cancel)?;
         writeln!(stdout, "{response}").map_err(|error| RunError::Io(error.to_string()))?;
         stdout
             .flush()

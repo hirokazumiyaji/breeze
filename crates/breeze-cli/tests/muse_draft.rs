@@ -177,7 +177,7 @@ fn draft_model_follows_the_context_and_keeps_the_output() {
     let cancel = AtomicBool::new(false);
     let prompt: Vec<u32> = (0..100).map(|i| (i * 7 + i / 5) % 13).collect();
     let generate = |model| {
-        let mut worker = Worker::new(model);
+        let worker = Worker::new(model);
         let (output, _) = worker
             .run_stream(&prompt, 60, &[], &cancel, &mut |_| true)
             .unwrap();
@@ -283,7 +283,7 @@ fn turns_of_several_conversations_match_cold_runs() {
     let directory = tiny_model("turns");
     write_draft(&directory, 13);
     let cancel = AtomicBool::new(false);
-    let [mut cached, mut cold] = [true, false].map(|prefix_cache| {
+    let [cached, cold] = [true, false].map(|prefix_cache| {
         let loaded = load_muse_gpu_with_cache(&directory, 1000, prefix_cache);
         Worker::new(loaded.unwrap().model)
     });

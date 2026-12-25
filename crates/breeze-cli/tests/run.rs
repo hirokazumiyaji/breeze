@@ -647,7 +647,7 @@ fn greedy_worker_limits_early_stop_two_turns_and_cancellation() {
     assert_eq!(expected[0], greedy[4]);
 
     let loaded = load_source(temp.path(), 64, false).expect("worker model");
-    let mut worker = Worker::new(loaded.model);
+    let worker = Worker::new(loaded.model);
     let cancel = AtomicBool::new(false);
     let generated = worker
         .run(&prompt, 8, &[], &cancel)
@@ -710,7 +710,7 @@ fn greedy_worker_limits_early_stop_two_turns_and_cancellation() {
     assert_eq!(second.tokens.len(), 3);
 
     let tight = load_source(temp.path(), 8, false).expect("tight context model");
-    let mut tight_worker = Worker::new(tight.model);
+    let tight_worker = Worker::new(tight.model);
     let exact = tight_worker
         .run(&prompt, 3, &[], &cancel)
         .expect("exact context limit");
@@ -720,14 +720,14 @@ fn greedy_worker_limits_early_stop_two_turns_and_cancellation() {
         GenerateError::ContextOverflow,
     );
     let too_long = load_source(temp.path(), 5, false).expect("short context model");
-    let mut long_worker = Worker::new(too_long.model);
+    let long_worker = Worker::new(too_long.model);
     let long_prompt: Vec<u32> = ids[..6].to_vec();
     assert_generate_error(
         long_worker.run(&long_prompt, 1, &[], &cancel),
         GenerateError::ContextOverflow,
     );
     let empty_prompt = load_source(temp.path(), 16, false).expect("empty prompt model");
-    let mut empty_worker = Worker::new(empty_prompt.model);
+    let empty_worker = Worker::new(empty_prompt.model);
     assert_generate_error(
         empty_worker.run(&[], 1, &[], &cancel),
         GenerateError::InvalidInput,
@@ -1174,7 +1174,7 @@ fn greedy_mask_interactive_history_invalid_state_and_mid_cancel() {
     let prompt: Vec<u32> = ids[..5].to_vec();
     let second = load_source(fixture.path(), 16, false).expect("cancel model");
     let cancel = AtomicBool::new(false);
-    let mut worker = Worker::new(CancelAfter {
+    let worker = Worker::new(CancelAfter {
         inner: second.model,
         cancel: &cancel,
         remaining: 1,

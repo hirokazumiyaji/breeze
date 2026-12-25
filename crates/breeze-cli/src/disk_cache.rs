@@ -311,7 +311,7 @@ mod tests {
         for (test, end, hit) in [("start", 512, 0), ("all", 1101, 1024)] {
             let folder = folder(test);
             let cancel = Box::leak(Box::new(AtomicBool::new(false)));
-            let mut server = start(&folder, 100);
+            let server = start(&folder, 100);
             LEAVES.set(Some((end, cancel)));
             let result = server.run(&prompt(9, 1, 5), 20, &[], cancel);
             assert_eq!(result.err(), Some(GenerateError::Cancelled));
@@ -331,9 +331,9 @@ mod tests {
     }
 
     #[test]
-    fn random_conversations_match_a_model_without_a_cache() {
+    fn random_requests_of_several_clients_match_a_model_without_a_cache() {
         let folder = folder("random");
-        let [returns, restored] = random_conversations(&|| Some(disk(&folder, 5)));
+        let [returns, restored] = random_conversations(3, true, &|| Some(disk(&folder, 5)));
         assert!(returns > 200 && restored > 50, "{returns} {restored}");
         fs::remove_dir_all(folder).unwrap();
     }

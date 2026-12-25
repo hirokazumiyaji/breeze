@@ -28,7 +28,6 @@ pub mod muse_metal_forward;
 pub mod muse_tokenizer;
 pub mod muse_tools;
 pub mod options;
-#[cfg_attr(not(test), expect(dead_code, reason = "turns need several requests"))]
 mod requests;
 pub mod run;
 #[cfg(feature = "serve")]
