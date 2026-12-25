@@ -118,6 +118,7 @@ impl DraftGpu {
                     output,
                     params,
                     &shared.position,
+                    &shared.tiles,
                 ];
                 bind_buffers(device, &pipelines.attn_layout, &buffers)
             };

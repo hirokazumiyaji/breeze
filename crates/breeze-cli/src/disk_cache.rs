@@ -3,7 +3,6 @@
 
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Write};
-use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -12,10 +11,12 @@ use std::time::SystemTime;
 use breeze_models::Model;
 
 use crate::convert::{Sha256, hex};
+use crate::generate::PROMPT_TILE;
 use crate::muse_tokenizer::MUSE_EOT_ID;
 
 /// Tokens per file.
 const BLOCK: usize = 256;
+const TILES: usize = BLOCK / PROMPT_TILE;
 
 pub struct DiskCache {
     directory: PathBuf,
@@ -25,9 +26,10 @@ pub struct DiskCache {
     identity: [u8; 32],
 }
 
-fn slots(origin: usize, block: usize) -> Range<usize> {
-    let first = origin + block * BLOCK;
-    first..first + BLOCK
+/// The whole blocks of the first message of a prompt.
+fn instructions(prompt: &[u32]) -> &[[u32; BLOCK]] {
+    let end = prompt.iter().position(|id| *id == MUSE_EOT_ID);
+    prompt[..end.unwrap_or(0)].as_chunks().0
 }
 
 impl DiskCache {
@@ -55,14 +57,11 @@ impl DiskCache {
         })
     }
 
-    /// One file for each whole block of the instructions, which are the first message
-    /// of a prompt. A name stands for all tokens up to the end of its block, so
-    /// prompts share the files before their first difference.
+    /// One file for each block of the instructions. A name stands for all tokens up to
+    /// the end of its block, so prompts share the files before their first difference.
     fn files(&self, prompt: &[u32]) -> Vec<PathBuf> {
-        let end = prompt.iter().position(|id| *id == MUSE_EOT_ID);
-        let (blocks, _) = prompt[..end.unwrap_or(0)].as_chunks::<BLOCK>();
         let mut name = self.identity;
-        let paths = blocks.iter().map(|block| {
+        let paths = instructions(prompt).iter().map(|block| {
             let mut hasher = Sha256::new();
             hasher.update(&name);
             for id in block {
@@ -74,19 +73,19 @@ impl DiskCache {
         paths.collect()
     }
 
-    /// Adds instructions to the `held` tokens of a prompt that the KV cache has from
-    /// slot `origin` on. Returns how many it has then.
+    /// Adds instructions to the `held` tokens of a prompt that the KV cache has in
+    /// these tiles. Returns how many it has then.
     pub(crate) fn load<M: Model>(
         &self,
         model: &mut M,
-        origin: usize,
+        tiles: &[u32],
         held: usize,
         prompt: &[u32],
     ) -> usize {
         let files = self.files(prompt);
-        for (block, file) in files.iter().enumerate().skip(held / BLOCK) {
-            let slots = slots(origin, block);
-            if !fs::read(file).is_ok_and(|saved| model.import_slots(slots, &saved).is_ok()) {
+        let blocks = files.iter().zip(tiles.chunks(TILES)).enumerate();
+        for (block, (file, tiles)) in blocks.skip(held / BLOCK) {
+            if !fs::read(file).is_ok_and(|saved| model.import_tiles(tiles, &saved).is_ok()) {
                 // `save` replaces a damaged file.
                 let _ = fs::remove_file(file);
                 return held.max(block * BLOCK);
@@ -99,7 +98,7 @@ impl DiskCache {
     pub(crate) fn save<M: Model>(
         &self,
         model: &mut M,
-        origin: usize,
+        tiles: &[u32],
         held: usize,
         prompt: &[u32],
     ) -> io::Result<()> {
@@ -113,9 +112,10 @@ impl DiskCache {
             .mode(0o700)
             .create(&self.directory)?;
         // A file is useless without those before it, so they count as used later.
-        for (block, file) in files.iter().enumerate().rev() {
+        let blocks: Vec<_> = files.iter().zip(tiles.chunks(TILES)).collect();
+        for (file, tiles) in blocks.into_iter().rev() {
             if !file.exists() {
-                let saved = model.export_slots(slots(origin, block));
+                let saved = model.export_tiles(tiles);
                 let part = self.directory.join(std::process::id().to_string());
                 let mut output = File::create(&part)?;
                 output.write_all(&saved.map_err(io::Error::other)?)?;
@@ -154,7 +154,9 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::*;
-    use crate::generate::{GenerateError, INVALID, ScriptedModel, Worker, random_conversations};
+    use crate::generate::{
+        GenerateError, INVALID, LEAVES, ScriptedModel, Worker, random_conversations,
+    };
 
     const BYTES: u64 = BLOCK as u64 * 4;
 
@@ -305,7 +307,7 @@ mod tests {
             let folder = folder(test);
             let cancel = Box::leak(Box::new(AtomicBool::new(false)));
             let mut server = start(&folder, 100);
-            server.model().leaves = Some((end, cancel));
+            LEAVES.set(Some((end, cancel)));
             let result = server.run(&prompt(9, 1, 5), 20, &[], cancel);
             assert_eq!(result.err(), Some(GenerateError::Cancelled));
             assert_eq!(
@@ -325,9 +327,8 @@ mod tests {
 
     #[test]
     fn random_conversations_match_a_model_without_a_cache() {
-        static CANCEL: AtomicBool = AtomicBool::new(false);
         let folder = folder("random");
-        let [returns, restored] = random_conversations(&CANCEL, &|| Some(disk(&folder, 5)));
+        let [returns, restored] = random_conversations(&|| Some(disk(&folder, 5)));
         assert!(returns > 200 && restored > 50, "{returns} {restored}");
         fs::remove_dir_all(folder).unwrap();
     }

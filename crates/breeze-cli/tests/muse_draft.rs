@@ -211,49 +211,53 @@ fn draft_model_follows_the_context_and_keeps_the_output() {
 /// of the next token and the guesses of the draft model.
 fn read(
     model: &mut MuseGpuModel,
-    (origin, cached): (usize, usize),
+    (tiles, cached): (&[u32], usize),
     text: &[u32],
 ) -> (Vec<f32>, Option<Vec<u32>>) {
     let mut state = model.start().unwrap();
-    assert!(state.resume(origin, cached));
+    state.resume(tiles, cached);
     let (last, others) = text[cached..].split_last().unwrap();
     model.prefill(&mut state, others).unwrap();
     let logits = model.advance(&mut state, &[*last]).unwrap();
     (Vec::from(logits.values()), model.draft(&state, 3).unwrap())
 }
 
-/// Two texts fill the KV cache, which has 512 slots for a context of 500 tokens.
+/// Two texts have the same first two tiles. Together they fill the KV cache.
 #[test]
-fn conversations_side_by_side_match_cold_runs() {
+fn conversations_in_scattered_tiles_match_cold_runs() {
     let portable = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
     let native = tiny_model("slots");
     write_draft(&native, 13);
-    let texts: [Vec<u32>; 2] =
-        [7, 5].map(|step| (0..256).map(|i| (i * step + i / 5) % 13).collect());
+    let texts: [Vec<u32>; 2] = [7, 5].map(|step| {
+        let token = |i: u32| (i * if i < 128 { 3 } else { step } + i / 5) % 13;
+        (0..256).map(token).collect()
+    });
     for directory in [&portable, &native] {
         let mut model = load_muse_gpu_with_cache(directory, 500, true)
             .unwrap()
             .model;
+        let ordered = [0, 1, 2, 3, 4];
         let cold = texts.each_ref().map(|text| {
-            read(&mut model, (0, 0), &text[..128]);
-            read(&mut model, (0, 128), text)
+            read(&mut model, (&ordered, 0), &text[..192]);
+            read(&mut model, (&ordered, 192), text)
         });
-        for origin in (0..512).step_by(64) {
-            let places = [(origin, &texts[0]), ((origin + 256) % 512, &texts[1])];
-            for (origin, text) in places {
-                read(&mut model, (origin, 0), &text[..128]);
-            }
-            for ((origin, text), expected) in places.into_iter().zip(&cold) {
-                assert_eq!(read(&mut model, (origin, 128), text), *expected, "{origin}");
+        for tiles in [
+            [[0, 1, 2, 3, 4], [0, 1, 5, 6, 7]],
+            [[7, 3, 0, 5, 2], [7, 3, 6, 1, 4]],
+        ] {
+            read(&mut model, (&tiles[0], 0), &texts[0][..192]);
+            read(&mut model, (&tiles[1], 128), &texts[1][..192]);
+            for ((tiles, text), expected) in tiles.iter().zip(&texts).zip(&cold) {
+                assert_eq!(read(&mut model, (tiles, 192), text), *expected, "{tiles:?}");
             }
         }
     }
     fs::remove_dir_all(&native).unwrap();
 }
 
-/// The KV cache is a ring of 512 slots. Some layers only look back 64 tokens.
+/// The KV cache has eight tiles. Some layers only look back 64 tokens.
 #[test]
-fn copied_slots_match_cold_runs() {
+fn copied_tiles_match_cold_runs() {
     let directory = tiny_model("copy");
     write_draft(&directory, 13);
     let [mut source, mut target] = [(); 2].map(|()| {
@@ -261,15 +265,15 @@ fn copied_slots_match_cold_runs() {
         loaded.unwrap().model
     });
     let text: Vec<u32> = (0..200).map(|i| (i * 7 + i / 5) % 13).collect();
-    read(&mut source, (0, 0), &text[..192]);
-    let saved = source.export_slots(0..192).unwrap();
-    let cold = read(&mut source, (0, 192), &text);
-    for origin in [0, 128, 384] {
-        read(&mut target, (origin, 0), &[1; 192]);
-        assert!(target.import_slots(origin..origin + 128, &saved).is_err());
-        target.import_slots(origin..origin + 192, &saved).unwrap();
-        assert!(target.export_slots(origin..origin + 192).unwrap() == saved);
-        assert_eq!(read(&mut target, (origin, 192), &text), cold, "{origin}");
+    read(&mut source, (&[0, 1, 2, 3], 0), &text[..192]);
+    let saved = source.export_tiles(&[0, 1, 2]).unwrap();
+    let cold = read(&mut source, (&[0, 1, 2, 3], 192), &text);
+    for tiles in [[0, 1, 2, 3], [7, 2, 5, 0]] {
+        read(&mut target, (&tiles, 0), &[1; 192]);
+        assert!(target.import_tiles(&tiles[..2], &saved).is_err());
+        target.import_tiles(&tiles[..3], &saved).unwrap();
+        assert!(target.export_tiles(&tiles[..3]).unwrap() == saved);
+        assert_eq!(read(&mut target, (&tiles, 192), &text), cold, "{tiles:?}");
     }
     fs::remove_dir_all(&directory).unwrap();
 }
