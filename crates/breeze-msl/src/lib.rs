@@ -44,7 +44,7 @@ pub struct AttentionLayout {
 ///
 /// The pipelines must use the attention bind group layout. Heads must have 128
 /// channels, and each KV head must serve a multiple of 8 query heads unless every
-/// batch has several tokens. The KV cache must have a multiple of 8 slots, and
+/// batch has several tokens. The KV cache must consist of tiles of 64 slots, and
 /// buffers must hold a multiple of 8 tokens. The output buffer also needs room for
 /// 1,040 floats per eight queries and split. There must be at least one split.
 pub fn attention(

@@ -12,8 +12,6 @@ struct Batch {
     position: u32,
     tokens: u32,
     splits: u32,
-    // Slot of the conversation's first token.
-    origin: u32,
 }
 
 @group(0) @binding(0) var<storage, read> qkv: array<f32>;
@@ -24,6 +22,10 @@ struct Batch {
 @group(0) @binding(5) var<uniform> batch: Batch;
 // One weight per query channel, then one per key channel.
 @group(0) @binding(6) var<storage, read> weights: array<f32>;
+// Where the KV cache has each tile of the text.
+@group(0) @binding(7) var<storage, read> tiles: array<u32>;
+
+const TILE: u32 = 64u;
 
 fn rope_pair(
     index: u32,
@@ -84,7 +86,7 @@ fn qk_rope_kv(
             q_out[dst + key_slot(i)] = a;
             q_out[dst + key_slot(i + half)] = b;
         } else {
-            let slot = (batch.origin + position) % params.slots;
+            let slot = (tiles[position / TILE] * TILE + position % TILE) % params.slots;
             let cache = slot * params.kv_dim + wg.x * dim;
             let v = base + params.kv_dim;
             values[cache + value_slot(i)] = Cached(qkv[v + i]);

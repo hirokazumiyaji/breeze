@@ -6,7 +6,6 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::ops::Range;
 
 use breeze_core::budget::MemoryPlan;
 use qwen4::weights::{ValidatedIndex, ValidatedTensor};
@@ -192,14 +191,19 @@ pub trait Model {
         self.advance(state, ids).map(drop)
     }
 
-    /// Copy the KV cache of whole tiles of prompt tokens out of the model. Slots
-    /// beyond the end of the ring count on from its start.
-    fn export_slots(&mut self, _slots: Range<usize>) -> Result<Vec<u8>, ModelError> {
+    /// How many tiles the KV cache has that all states share. Zero if each state
+    /// has a cache of its own.
+    fn cache_tiles(&self) -> usize {
+        0
+    }
+
+    /// Copy tiles of the KV cache out of the model.
+    fn export_tiles(&mut self, _tiles: &[u32]) -> Result<Vec<u8>, ModelError> {
         Err(ModelError::Unsupported)
     }
 
-    /// Put back what `export_slots` returned for as many slots of the same model.
-    fn import_slots(&mut self, _slots: Range<usize>, _saved: &[u8]) -> Result<(), ModelError> {
+    /// Put back what `export_tiles` returned for as many tiles of the same model.
+    fn import_tiles(&mut self, _tiles: &[u32], _saved: &[u8]) -> Result<(), ModelError> {
         Err(ModelError::Unsupported)
     }
 

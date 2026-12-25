@@ -2,7 +2,6 @@
 
 use std::future::Future;
 use std::io::Read;
-use std::ops::Range;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
@@ -603,6 +602,7 @@ fn create_pipelines(
             uniform_entry(4),
             uniform_entry(5),
             storage_entry(6, true),
+            storage_entry(7, true),
         ],
     );
     let f16_cache = f16 && tiled;
@@ -625,6 +625,7 @@ fn create_pipelines(
             storage_entry(4, false),
             uniform_entry(5),
             uniform_entry(6),
+            storage_entry(7, true),
         ],
     );
     let attention = if tiled {
@@ -713,6 +714,8 @@ struct Shared {
     down: wgpu::Buffer,
     logits: wgpu::Buffer,
     position: wgpu::Buffer,
+    /// Where the KV cache has each tile of the text.
+    tiles: wgpu::Buffer,
     input_norm_params: wgpu::Buffer,
     post_norm_params: wgpu::Buffer,
     final_norm_params: wgpu::Buffer,
@@ -871,6 +874,13 @@ impl GpuRunner {
                 16,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 &uniform_bytes(&[0]),
+            ),
+            tiles: create_buffer(
+                &device,
+                &queue,
+                capacity.div_ceil(PROMPT_TILE) * 4,
+                storage_usage(),
+                &[],
             ),
             input_norm_params: create_buffer(
                 &device,
@@ -1158,6 +1168,7 @@ fn bind_heads(
         &qk_params,
         &shared.position,
         heads.qk_weights,
+        &shared.tiles,
     ];
     let attention = [
         &shared.q_out,
@@ -1167,6 +1178,7 @@ fn bind_heads(
         &shared.attention,
         &attention_params,
         &shared.position,
+        &shared.tiles,
     ];
     let binds = [
         bind_buffers(device, &pipelines.qk_layout, &qk),
@@ -1182,8 +1194,6 @@ fn kv_slots(window: usize, capacity: usize, prefix_cache: bool) -> usize {
         // The last KV write of a batch must leave the first query's window intact.
         capacity.min(window + PREFILL_BATCH - 1)
     };
-    // attention.metal reads blocks of eight keys, which must not cross the ring's
-    // end. `StateCursor::resume` promises whole tiles.
     slots.next_multiple_of(PROMPT_TILE)
 }
 
@@ -1280,14 +1290,11 @@ impl GpuRunner {
     }
 
     fn write_batch(&self, hidden: &[u8], state: &MuseGpuState, batch: u32) {
-        let values = uniform_bytes(&[
-            state.position as u32,
-            batch,
-            Attention::splits(batch),
-            state.origin as u32,
-        ]);
+        let values = uniform_bytes(&[state.position as u32, batch, Attention::splits(batch)]);
+        let tiles = uniform_bytes(&state.tiles);
         self.queue.write_buffer(&self.shared.hidden0, 0, hidden);
         self.queue.write_buffer(&self.shared.position, 0, &values);
+        self.queue.write_buffer(&self.shared.tiles, 0, &tiles);
     }
 
     fn advance_hidden(
@@ -1430,18 +1437,14 @@ pub struct MuseGpuModel {
 
 /// Recurrent state for the GPU runner (KV caches live on the GPU).
 pub struct MuseGpuState {
-    origin: usize,
+    tiles: Vec<u32>,
     position: usize,
-    prefix_cache: bool,
 }
 
 impl MuseGpuState {
-    pub(crate) fn resume_at(&mut self, origin: usize, position: usize) -> bool {
-        if self.prefix_cache {
-            self.origin = origin;
-            self.position = position;
-        }
-        self.prefix_cache
+    pub(crate) fn resume_at(&mut self, tiles: &[u32], position: usize) {
+        self.tiles[..tiles.len()].copy_from_slice(tiles);
+        self.position = position;
     }
 
     pub fn position(&self) -> usize {
@@ -1567,25 +1570,23 @@ impl MuseGpuModel {
         Ok(raw)
     }
 
-    /// How many bytes `copy_slots` needs.
-    fn saved_size(&self, slots: &Range<usize>) -> usize {
-        let ring = self.capacity.next_multiple_of(PROMPT_TILE);
+    /// How many bytes `copy_tiles` needs.
+    fn saved_size(&self, tiles: &[u32]) -> usize {
         let cached: u64 = self.runner.caches().map(wgpu::Buffer::size).sum();
-        cached as usize / ring * slots.len()
+        cached as usize / self.capacity.div_ceil(PROMPT_TILE) * tiles.len()
     }
 
     /// Copies tiles of the KV cache to a buffer of their own, or back.
-    fn copy_slots(&self, slots: Range<usize>, saved: &wgpu::Buffer, back: bool) {
-        let ring = self.capacity.div_ceil(PROMPT_TILE);
+    fn copy_tiles(&self, tiles: &[u32], saved: &wgpu::Buffer, back: bool) {
         let mut encoder = self
             .runner
             .device
             .create_command_encoder(&Default::default());
         let mut offset = 0;
         for cache in self.runner.caches() {
-            let size = cache.size() / ring as u64;
-            for tile in slots.start / PROMPT_TILE..slots.end / PROMPT_TILE {
-                let place = (tile % ring) as u64 * size;
+            let size = cache.size() / self.capacity.div_ceil(PROMPT_TILE) as u64;
+            for tile in tiles {
+                let place = u64::from(*tile) * size;
                 if back {
                     encoder.copy_buffer_to_buffer(saved, offset, cache, place, size);
                 } else {
@@ -1613,9 +1614,8 @@ impl Model for MuseGpuModel {
 
     fn start(&mut self) -> Result<Self::State, ModelError> {
         Ok(MuseGpuState {
-            origin: 0,
+            tiles: (0..self.capacity.div_ceil(PROMPT_TILE) as u32).collect(),
             position: 0,
-            prefix_cache: self.prefix_cache,
         })
     }
 
@@ -1682,25 +1682,33 @@ impl Model for MuseGpuModel {
         Ok(Some(guesses))
     }
 
-    fn export_slots(&mut self, slots: Range<usize>) -> Result<Vec<u8>, ModelError> {
+    fn cache_tiles(&self) -> usize {
+        if self.prefix_cache {
+            self.capacity.div_ceil(PROMPT_TILE)
+        } else {
+            0
+        }
+    }
+
+    fn export_tiles(&mut self, tiles: &[u32]) -> Result<Vec<u8>, ModelError> {
         let GpuRunner { device, queue, .. } = &self.runner;
-        let size = self.saved_size(&slots);
+        let size = self.saved_size(tiles);
         let usage = wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ;
         let saved = create_buffer(device, queue, size, usage, &[]);
-        self.copy_slots(slots, &saved, false);
+        self.copy_tiles(tiles, &saved, false);
         self.runner
             .read_bytes(&saved, size as u64, |bytes| Vec::from(bytes))
             .map_err(|_| ModelError::InvalidState)
     }
 
-    fn import_slots(&mut self, slots: Range<usize>, saved: &[u8]) -> Result<(), ModelError> {
-        if saved.len() != self.saved_size(&slots) {
+    fn import_tiles(&mut self, tiles: &[u32], saved: &[u8]) -> Result<(), ModelError> {
+        if saved.len() != self.saved_size(tiles) {
             return Err(ModelError::InvalidCheckpoint);
         }
         let GpuRunner { device, queue, .. } = &self.runner;
         let usage = wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let saved = create_buffer(device, queue, saved.len(), usage, saved);
-        self.copy_slots(slots, &saved, true);
+        self.copy_tiles(tiles, &saved, true);
         self.runner.wait().map_err(|_| ModelError::InvalidState)
     }
 

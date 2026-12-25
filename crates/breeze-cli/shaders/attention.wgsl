@@ -13,8 +13,6 @@ struct Batch {
     position: u32,
     tokens: u32,
     splits: u32,
-    // Slot of the conversation's first token.
-    origin: u32,
 }
 
 @group(0) @binding(0) var<storage, read> q: array<vec4<f32>>;
@@ -24,6 +22,10 @@ struct Batch {
 @group(0) @binding(4) var<storage, read_write> output: array<vec4<f32>>;
 @group(0) @binding(5) var<uniform> params: Params;
 @group(0) @binding(6) var<uniform> batch: Batch;
+// Where the KV cache has each tile of the text.
+@group(0) @binding(7) var<storage, read> tiles: array<u32>;
+
+const TILE: u32 = 64u;
 
 // Covers heads of up to 128 channels, one query per workgroup. Muse Glimmer
 // 1.5 has the head shape that the much faster attention.metal needs.
@@ -44,7 +46,8 @@ fn attention(
     var sum = vec4<f32>(0.0);
     var total = 0.0;
     for (var key = position + 1u - min(position + 1u, params.window); key <= position; key++) {
-        let slot = (batch.origin + key) % params.slots * params.kv_dim / 4u + cached;
+        let place = (tiles[key / TILE] * TILE + key % TILE) % params.slots;
+        let slot = place * params.kv_dim / 4u + cached;
         // Loading a model checks that scores are small enough to exponentiate.
         let weight = exp(subgroupAdd(dot(query, keys[slot])));
         sum += values[slot] * weight;

@@ -3,8 +3,6 @@
 #[cfg(test)]
 use std::cell::Cell;
 use std::fmt;
-#[cfg(test)]
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -133,12 +131,9 @@ fn greedy_error(error: ModelError) -> GenerateError {
 pub trait StateCursor {
     fn cursor(&self) -> usize;
 
-    /// Go on after `position` tokens of an earlier request. The KV cache is a ring
-    /// of `context_limit` slots, rounded up to a whole `PROMPT_TILE`, and the
-    /// first token is in slot `origin`. False if the model does not keep them.
-    fn resume(&mut self, _origin: usize, _position: usize) -> bool {
-        false
-    }
+    /// Go on after `position` tokens that the KV cache has. Each of these tiles holds
+    /// the next `PROMPT_TILE` tokens of the text, see `Model::cache_tiles`.
+    fn resume(&mut self, _tiles: &[u32], _position: usize) {}
 }
 
 impl StateCursor for Qwen4State {
@@ -166,8 +161,8 @@ impl StateCursor for crate::muse_gpu::MuseGpuState {
         self.position()
     }
 
-    fn resume(&mut self, origin: usize, position: usize) -> bool {
-        self.resume_at(origin, position)
+    fn resume(&mut self, tiles: &[u32], position: usize) {
+        self.resume_at(tiles, position);
     }
 }
 
@@ -683,6 +678,13 @@ where
         self.model.context_limit().div_ceil(PROMPT_TILE)
     }
 
+    /// All tiles in the order of a text that starts with this one.
+    fn tiles_from(&self, start: usize) -> Vec<u32> {
+        let tiles = self.tiles();
+        let order = (start..start + tiles).map(|tile| (tile % tiles) as u32);
+        order.collect()
+    }
+
     /// Centers a new prompt in the largest gap, because it and the conversation
     /// before it are likely to grow.
     fn place(&self, prompt: &[u32]) -> usize {
@@ -712,11 +714,12 @@ where
     /// Process the start of the next prompt before the rest is known. What does
     /// not fill a tile waits for the prompt.
     pub fn read_ahead(&mut self, text: &[u32]) -> Result<(), GenerateError> {
-        let mut state = self.model.start()?;
-        let (start, cached, _) = self.open(text);
-        if !state.resume(start * PROMPT_TILE, cached) {
+        if self.model.cache_tiles() == 0 {
             return Ok(());
         }
+        let mut state = self.model.start()?;
+        let (start, cached, _) = self.open(text);
+        state.resume(&self.tiles_from(start), cached);
         let others = std::mem::take(&mut self.conversations);
         let end = text.len() / PROMPT_TILE * PROMPT_TILE;
         while state.cursor() < end {
@@ -768,12 +771,12 @@ where
             let started = Instant::now();
             let mut state = self.model.start()?;
             let (start, held, first) = self.open(prompt);
-            let origin = start * PROMPT_TILE;
+            let tiles = self.tiles_from(start);
             let cached = match &self.disk {
-                Some(disk) => disk.load(&mut self.model, origin, held, prompt),
+                Some(disk) => disk.load(&mut self.model, &tiles, held, prompt),
                 None => held,
             };
-            let keeps = state.resume(origin, cached);
+            state.resume(&tiles, cached);
             let input = GreedyInput {
                 started,
                 prompt,
@@ -803,7 +806,7 @@ where
                 Err(GenerateError::Cancelled) => None,
                 Err(_) => return result,
             };
-            if keeps {
+            if self.model.cache_tiles() > 0 {
                 // The model has not read all of a prompt or reply that was cut short.
                 let read = state.cursor();
                 let text = prompt.iter().chain(&reply).take(read);
@@ -815,7 +818,7 @@ where
                 };
                 if let Some(disk) = &self.disk
                     && let Err(error) =
-                        disk.save(&mut self.model, origin, held, &conversation.tokens)
+                        disk.save(&mut self.model, &tiles, held, &conversation.tokens)
                 {
                     eprintln!("cannot keep instructions on disk: {error}");
                 }
@@ -912,7 +915,7 @@ thread_local! {
 pub(crate) struct ScriptedModel<F> {
     script: F,
     context: usize,
-    /// A ring like the KV cache of the GPU.
+    /// Tiles like those of the KV cache on the GPU.
     slots: Vec<u32>,
 }
 
@@ -937,8 +940,8 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
     }
 
     fn slot(&mut self, state: &ScriptedState, position: usize) -> &mut u32 {
-        let slots = self.context.next_multiple_of(PROMPT_TILE);
-        &mut self.slots[(state.origin + position) % slots]
+        let tile = state.tiles[position / PROMPT_TILE] as usize;
+        &mut self.slots[tile * PROMPT_TILE + position % PROMPT_TILE]
     }
 
     fn next(&mut self, state: &mut ScriptedState) -> u32 {
@@ -954,9 +957,15 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
 }
 
 #[cfg(test)]
+fn slots_of(tiles: &[u32]) -> impl Iterator<Item = usize> {
+    let first = tiles.iter().map(|tile| *tile as usize * PROMPT_TILE);
+    first.flat_map(|first| first..first + PROMPT_TILE)
+}
+
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct ScriptedState {
-    origin: usize,
+    tiles: Vec<u32>,
     position: usize,
     cached: usize,
     reply: Option<std::vec::IntoIter<u32>>,
@@ -968,11 +977,10 @@ impl StateCursor for ScriptedState {
         self.position
     }
 
-    fn resume(&mut self, origin: usize, position: usize) -> bool {
-        self.origin = origin;
+    fn resume(&mut self, tiles: &[u32], position: usize) {
+        self.tiles = Vec::from(tiles);
         self.position = position;
         self.cached = position;
-        true
     }
 }
 
@@ -1036,20 +1044,22 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
         Ok(())
     }
 
-    fn export_slots(&mut self, slots: Range<usize>) -> Result<Vec<u8>, ModelError> {
-        let ring = self.context.next_multiple_of(PROMPT_TILE);
-        let tokens = slots.map(|slot| self.slots[slot % ring]);
+    fn cache_tiles(&self) -> usize {
+        self.context.div_ceil(PROMPT_TILE)
+    }
+
+    fn export_tiles(&mut self, tiles: &[u32]) -> Result<Vec<u8>, ModelError> {
+        let tokens = slots_of(tiles).map(|slot| self.slots[slot]);
         Ok(tokens.flat_map(u32::to_le_bytes).collect())
     }
 
-    fn import_slots(&mut self, slots: Range<usize>, saved: &[u8]) -> Result<(), ModelError> {
-        let ring = self.context.next_multiple_of(PROMPT_TILE);
+    fn import_tiles(&mut self, tiles: &[u32], saved: &[u8]) -> Result<(), ModelError> {
         let tokens = saved.as_chunks::<4>().0;
-        if tokens.len() != slots.len() {
+        if tokens.len() != tiles.len() * PROMPT_TILE {
             return Err(ModelError::InvalidCheckpoint);
         }
-        for (slot, token) in slots.zip(tokens) {
-            self.slots[slot % ring] = u32::from_le_bytes(*token);
+        for (slot, token) in slots_of(tiles).zip(tokens) {
+            self.slots[slot] = u32::from_le_bytes(*token);
         }
         Ok(())
     }
