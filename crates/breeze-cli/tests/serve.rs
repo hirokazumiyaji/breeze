@@ -876,9 +876,10 @@ fn shutdown_drains_active_and_rejects_new_admission() {
 #[test]
 fn stale_socket_is_reused_and_live_socket_is_refused() {
     let path = socket_path("stale");
-    {
-        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind stale");
-        drop(listener);
+    drop(std::os::unix::net::UnixListener::bind(&path).expect("bind stale"));
+    // A process that another test starts can hold the listener for a moment.
+    while UnixStream::connect(&path).is_ok() {
+        thread::sleep(Duration::from_millis(1));
     }
     let target = path.with_extension("target");
     fs::write(&target, b"x").expect("target file");

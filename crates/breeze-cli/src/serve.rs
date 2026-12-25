@@ -327,7 +327,7 @@ fn wait_for_close(mut client: impl Read) {
 
 fn handle_connection<S: Sync>(
     client: &S,
-    stop_reading: impl Fn() -> io::Result<()>,
+    shutdown: impl Fn() -> io::Result<()>,
     worker: &ServeWorker,
     tcp: bool,
 ) where
@@ -352,7 +352,9 @@ fn handle_connection<S: Sync>(
         let _ = catch_unwind(AssertUnwindSafe(|| {
             answer(&request, stream, worker, tcp, &cancel);
         }));
-        let _ = stop_reading();
+        // On macOS, a read that has just begun may miss this and never return. So shut down
+        // both directions. Then the client sees the end and leaves, which ends the read.
+        let _ = shutdown();
     });
 }
 
@@ -570,14 +572,14 @@ fn handle_tcp(stream: TcpStream, worker: &'static ServeWorker) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    handle_connection(&stream, || stream.shutdown(Shutdown::Read), worker, true);
+    handle_connection(&stream, || stream.shutdown(Shutdown::Both), worker, true);
 }
 
 fn handle_uds(stream: UnixStream, worker: &'static ServeWorker) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    handle_connection(&stream, || stream.shutdown(Shutdown::Read), worker, false);
+    handle_connection(&stream, || stream.shutdown(Shutdown::Both), worker, false);
 }
 
 pub fn model_id_for_path(path: &Path) -> String {
@@ -1519,6 +1521,31 @@ fn a_reply_starts_inside_the_call_that_the_client_chose() {
             .prompt_ids
             .ends_with(&[10, 200_023])
     );
+}
+
+#[test]
+fn quick_replies_always_end() {
+    let backend = MuseBackend::new_loaded(
+        crate::generate::ScriptedModel::new(|_: &[u32], _| Vec::new()),
+        crate::muse_tokenizer::reply_tokenizer(),
+        String::from("muse"),
+    );
+    let worker: &'static ServeWorker =
+        Box::leak(Box::new(ServeWorker::with_queue(Box::new(backend), 0)));
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(move || {
+                for _ in 0..500 {
+                    let (server, mut client) = UnixStream::pair().unwrap();
+                    let limit = Some(Duration::from_secs(5));
+                    client.set_read_timeout(limit).unwrap();
+                    client.write_all(b"GET /health HTTP/1.1\r\n\r\n").unwrap();
+                    thread::spawn(move || handle_uds(server, worker));
+                    client.read_to_end(&mut Vec::new()).unwrap();
+                }
+            });
+        }
+    });
 }
 
 #[test]
