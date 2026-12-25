@@ -154,7 +154,9 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::*;
-    use crate::generate::{GenerateError, INVALID, ScriptedModel, Worker, random_conversations};
+    use crate::generate::{
+        GenerateError, INVALID, LEAVES, ScriptedModel, Worker, random_conversations,
+    };
 
     const BYTES: u64 = BLOCK as u64 * 4;
 
@@ -305,7 +307,7 @@ mod tests {
             let folder = folder(test);
             let cancel = Box::leak(Box::new(AtomicBool::new(false)));
             let mut server = start(&folder, 100);
-            server.model().leaves = Some((end, cancel));
+            LEAVES.set(Some((end, cancel)));
             let result = server.run(&prompt(9, 1, 5), 20, &[], cancel);
             assert_eq!(result.err(), Some(GenerateError::Cancelled));
             assert_eq!(
@@ -325,9 +327,8 @@ mod tests {
 
     #[test]
     fn random_conversations_match_a_model_without_a_cache() {
-        static CANCEL: AtomicBool = AtomicBool::new(false);
         let folder = folder("random");
-        let [returns, restored] = random_conversations(&CANCEL, &|| Some(disk(&folder, 5)));
+        let [returns, restored] = random_conversations(&|| Some(disk(&folder, 5)));
         assert!(returns > 200 && restored > 50, "{returns} {restored}");
         fs::remove_dir_all(folder).unwrap();
     }
