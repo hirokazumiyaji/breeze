@@ -8,6 +8,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -310,24 +311,40 @@ fn host_is_loopback(value: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn ensure_stream_headers(stream: &mut dyn Write, headers_sent: &mut bool) -> bool {
-    if *headers_sent {
-        return true;
-    }
-    if stream.write_all(&response_stream_headers()).is_err() {
-        return false;
-    }
-    *headers_sent = true;
-    true
+/// The events of a streamed reply.
+struct EventStream<S> {
+    stream: S,
+    headers_sent: bool,
 }
 
-/// Returns when the client has closed the connection.
-fn wait_for_close(mut client: impl Read) {
-    // The time limit is meant for reading a request.
+impl<S: Write> EventStream<S> {
+    /// Returns whether the client still listens.
+    fn send(&mut self, events: &str) -> bool {
+        let mut bytes = Vec::new();
+        if !self.headers_sent {
+            bytes = response_stream_headers();
+            self.headers_sent = true;
+        }
+        bytes.extend_from_slice(events.as_bytes());
+        self.stream.write_all(&bytes).is_ok() && self.stream.flush().is_ok()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().expect("no thread has failed while writing")
+}
+
+/// Returns when the client has closed the connection. Whenever it has been silent for as
+/// long as it may take to read a request, a streamed reply goes on with a comment,
+/// because many clients give up after five minutes without a word.
+fn wait_for_close<S: Write>(mut client: impl Read, events: &Mutex<Option<EventStream<S>>>) {
     while matches!(
         io::copy(&mut client, &mut io::sink()),
         Err(error) if error.kind() == ErrorKind::WouldBlock
-    ) {}
+    ) && lock(events)
+        .as_mut()
+        .is_none_or(|events| events.send(": waiting\n\n"))
+    {}
 }
 
 fn handle_connection<S: Sync>(
@@ -348,14 +365,15 @@ fn handle_connection<S: Sync>(
         }
     };
     let cancel = AtomicBool::new(false);
+    let events = Mutex::new(None);
     thread::scope(|scope| {
         scope.spawn(|| {
-            wait_for_close(client);
+            wait_for_close(client, &events);
             cancel.store(true, Ordering::SeqCst);
         });
         // The reading thread has to end even if the backend panics.
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            answer(&request, stream, worker, tcp, &cancel);
+            answer(&request, stream, &events, worker, tcp, &cancel);
         }));
         // On macOS, a read that has just begun may miss this and never return. So shut down
         // both directions. Then the client sees the end and leaves, which ends the read.
@@ -363,9 +381,10 @@ fn handle_connection<S: Sync>(
     });
 }
 
-fn answer(
+fn answer<S: Write>(
     request: &Request,
-    mut stream: impl Write,
+    mut stream: S,
+    events: &Mutex<Option<EventStream<S>>>,
     worker: &ServeWorker,
     tcp: bool,
     cancel: &AtomicBool,
@@ -454,14 +473,13 @@ fn answer(
                 return;
             }
         };
-        let mut headers_sent = false;
+        *lock(events) = Some(EventStream {
+            stream,
+            headers_sent: false,
+        });
         let mut first = true;
         let mut tool_index = 0_usize;
         let result = permit.run(&chat, cancel, &mut |event| {
-            if !ensure_stream_headers(&mut stream, &mut headers_sent) {
-                cancel.store(true, Ordering::SeqCst);
-                return false;
-            }
             let model = chat.model.as_str();
             let frame = match event {
                 OutputEvent::Reasoning(text) => {
@@ -477,18 +495,19 @@ fn answer(
                 }
             };
             first = false;
-            if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+            let mut events = lock(events);
+            let listens = events.as_mut().is_some_and(|events| events.send(&frame));
+            if !listens {
                 cancel.store(true, Ordering::SeqCst);
-                return false;
             }
-            true
+            listens
         });
+        let Some(mut events) = lock(events).take() else {
+            return;
+        };
         match result {
             Ok(completion) => {
-                if !ensure_stream_headers(&mut stream, &mut headers_sent) {
-                    return;
-                }
-                let finish = render_content_chunk(
+                let mut end = render_content_chunk(
                     &id,
                     created,
                     chat.model.as_str(),
@@ -497,31 +516,21 @@ fn answer(
                     Some(&completion.finish_reason),
                     Some(&completion.usage),
                 );
-                if stream.write_all(finish.as_bytes()).is_ok() {
-                    if chat.diagnostics
-                        && let Some(diagnostics) = &completion.diagnostics
-                    {
-                        let frame = render_diagnostics_chunk(diagnostics);
-                        let _ = stream.write_all(frame.as_bytes());
-                    }
-                    let _ = stream.write_all(b"data: [DONE]\n\n");
+                if chat.diagnostics
+                    && let Some(diagnostics) = &completion.diagnostics
+                {
+                    end.push_str(&render_diagnostics_chunk(diagnostics));
                 }
-                let _ = stream.flush();
+                end.push_str("data: [DONE]\n\n");
+                events.send(&end);
+            }
+            Err(_) if cancel.load(Ordering::SeqCst) => {}
+            Err(error) if events.headers_sent => {
+                events.send(&format!("data: {}\n\n", error.render()));
             }
             Err(error) => {
-                if cancel.load(Ordering::SeqCst) {
-                    return;
-                }
-                if headers_sent {
-                    let mut frame = String::from("data: ");
-                    frame.push_str(&error.render());
-                    frame.push_str("\n\n");
-                    let _ = stream.write_all(frame.as_bytes());
-                    let _ = stream.flush();
-                } else {
-                    let _ = stream.write_all(&response_error(&error));
-                    let _ = stream.flush();
-                }
+                let _ = events.stream.write_all(&response_error(&error));
+                let _ = events.stream.flush();
             }
         }
     } else {
@@ -1400,6 +1409,80 @@ fn a_restarted_server_takes_instructions_from_the_disk() {
 }
 
 #[test]
+fn only_a_streamed_reply_begins_before_its_first_token() {
+    let backend = MuseBackend::new_loaded(
+        crate::generate::ScriptedModel::new(|_: &[u32], _| {
+            thread::sleep(Duration::from_millis(100));
+            crate::muse_tokenizer::REPLY.into()
+        }),
+        crate::muse_tokenizer::reply_tokenizer(),
+        String::from("muse"),
+    );
+    let worker = ServeWorker::with_queue(Box::new(backend), 0);
+    for stream in [true, false] {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let limit = Some(Duration::from_millis(5));
+        server.set_read_timeout(limit).unwrap();
+        let body = format!(
+            r#"{{"model":"muse","stream":{stream},"messages":[{{"role":"user","content":"a"}}]}}"#
+        );
+        let head = "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json";
+        let length = body.len();
+        write!(client, "{head}\r\nContent-Length: {length}\r\n\r\n{body}").unwrap();
+        handle_connection(&server, || server.shutdown(Shutdown::Both), &worker, false);
+        drop(server);
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(reply.contains("\n: waiting\n\n"), stream);
+        assert_eq!(reply.ends_with("\ndata: [DONE]\n\n"), stream);
+    }
+}
+
+#[test]
+fn a_client_that_does_not_read_has_left() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let limit = Some(Duration::from_millis(5));
+    server.set_read_timeout(limit).unwrap();
+    server.set_write_timeout(limit).unwrap();
+    while (&server).write(&[0; 1024]).is_ok() {}
+    let events = Mutex::new(Some(EventStream {
+        stream: &server,
+        headers_sent: false,
+    }));
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| wait_for_close(&server, &events));
+        thread::sleep(Duration::from_millis(200));
+        let left = waiting.is_finished();
+        drop(client);
+        assert!(left);
+    });
+}
+
+#[test]
+fn a_reply_ends_when_its_client_takes_no_more_tokens() {
+    let backend = MuseBackend::new_loaded(
+        crate::generate::ScriptedModel::new(|_: &[u32], _| crate::muse_tokenizer::REPLY.into()),
+        crate::muse_tokenizer::reply_tokenizer(),
+        String::from("muse"),
+    );
+    let worker = ServeWorker::with_queue(Box::new(backend), 0);
+    let body = r#"{"model":"muse","stream":true,"messages":[{"role":"user","content":"a"}]}"#;
+    let request = Request {
+        method: String::from("POST"),
+        path: String::from("/v1/chat/completions"),
+        headers: vec![(
+            String::from("content-type"),
+            String::from("application/json"),
+        )],
+        body: body.into(),
+    };
+    let (client, cancel): (&mut [u8], _) = (&mut [], AtomicBool::new(false));
+    answer(&request, client, &Mutex::new(None), &worker, false, &cancel);
+    assert!(cancel.load(Ordering::SeqCst));
+}
+
+#[test]
 fn requests_choose_how_long_muse_reasons() {
     let backend = MuseBackend::new_loaded(
         crate::generate::ScriptedModel::new(|_: &[u32], _| crate::muse_tokenizer::REPLY.into()),
@@ -1550,18 +1633,5 @@ fn quick_replies_always_end() {
                 }
             });
         }
-    });
-}
-
-#[test]
-fn a_silent_client_is_still_there_after_the_time_limit_of_a_request() {
-    let (stream, client) = UnixStream::pair().unwrap();
-    let limit = Duration::from_millis(1);
-    stream.set_read_timeout(Some(limit)).unwrap();
-    thread::scope(|scope| {
-        let waiting = scope.spawn(|| wait_for_close(&stream));
-        thread::sleep(limit * 50);
-        assert!(!waiting.is_finished());
-        drop(client);
     });
 }
