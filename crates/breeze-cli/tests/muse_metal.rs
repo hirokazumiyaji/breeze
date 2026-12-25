@@ -313,8 +313,8 @@ fn fixture_worker(
 fn follow_ups_reuse_the_reply_that_they_repeat() {
     use std::sync::atomic::AtomicBool;
 
-    let mut cached = fixture_worker(true);
-    let mut cold = fixture_worker(false);
+    let cached = fixture_worker(true);
+    let cold = fixture_worker(false);
     let cancel = AtomicBool::new(false);
     let ids: Vec<_> = (0..128).map(|i| (i * 3 + i / 4) % 14).collect();
     // The model never reads the last token of a reply that reaches its limit.
@@ -342,8 +342,8 @@ fn a_follow_up_to_a_cancelled_reply_matches_a_cold_run() {
     use breeze_cli::generate::GenerateError;
     use std::sync::atomic::AtomicBool;
 
-    let mut cached = fixture_worker(true);
-    let mut cold = fixture_worker(false);
+    let cached = fixture_worker(true);
+    let cold = fixture_worker(false);
     let cancel = AtomicBool::new(false);
     let ids: Vec<_> = (0..100).map(|i| (i * 3 + i / 4) % 14).collect();
     for (published, hit) in [(1, 64), (60, 128), (120, 192)] {
@@ -370,7 +370,7 @@ fn a_prompt_goes_on_after_the_tiles_that_were_read_ahead() {
     let ids: Vec<_> = (0..256).map(|i| (i * 7 + i / 3) % 14).collect();
     let expected = fixture_worker(false).run(&ids, 5, &[], &cancel).unwrap();
     for (prefix_cache, hit) in [(false, 0), (true, 192)] {
-        let mut worker = fixture_worker(prefix_cache);
+        let worker = fixture_worker(prefix_cache);
         for end in [250, ids.len()] {
             worker.run(&ids[..100], 100, &[], &cancel).unwrap();
             worker.read_ahead(&ids[..end]).unwrap();
@@ -388,8 +388,8 @@ fn cached_prompts_match_cold_runs() {
     use breeze_cli::generate::GenerateError;
     use std::sync::atomic::AtomicBool;
 
-    let mut cached = fixture_worker(true);
-    let mut cold = fixture_worker(false);
+    let cached = fixture_worker(true);
+    let cold = fixture_worker(false);
     let cancel = AtomicBool::new(false);
     let mut ids: Vec<_> = (0..320).map(|i| (i * 7 + i / 3) % 14).collect();
     for (length, edit, hit) in [
@@ -434,7 +434,7 @@ fn cached_prompts_match_cold_runs() {
         .unwrap();
     assert_eq!(timing.cached_prompt_tokens, 256);
     assert_eq!(out.tokens, cold.run(&ids, 5, &[], &cancel).unwrap().tokens);
-    cached.model();
+    drop(cached.model());
     let (_, timing) = cached
         .run_stream(&ids, 5, &[], &cancel, &mut |_| true)
         .unwrap();
