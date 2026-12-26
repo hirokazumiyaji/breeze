@@ -974,7 +974,7 @@ where
 
 impl<M: Model + Send> ChatBackend for MuseBackend<M>
 where
-    M::State: StateCursor,
+    M::State: StateCursor + Send,
 {
     fn model_id(&self) -> String {
         String::from(self.model_id.as_str())
