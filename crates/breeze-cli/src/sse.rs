@@ -1,7 +1,10 @@
 //! Server-sent event envelopes and collection helpers.
 
-use crate::api::{CompletionDiagnostics, push_json_string};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::api::{ApiError, ChatRequest, ChatResponse, parse_chat_request, push_json_string};
 use crate::json::JsonValue;
+use crate::serve::{Completion, OutputEvent, Protocol};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SseError;
@@ -16,88 +19,129 @@ pub struct SseSummary {
     pub events: usize,
 }
 
-fn begin_chunk(id: &str, created: u64, model: &str, first: bool) -> String {
-    let mut output = String::from("data: {\"id\":");
-    push_json_string(id, &mut output);
-    output.push_str(",\"object\":\"chat.completion.chunk\"");
-    output.push_str(",\"created\":");
-    output.push_str(&created.to_string());
-    output.push_str(",\"model\":");
-    push_json_string(model, &mut output);
-    output.push_str(",\"choices\":[{\"index\":0,\"delta\":{");
-    if first {
-        output.push_str("\"role\":\"assistant\",");
+/// The route `/v1/chat/completions`.
+pub struct ChatCompletions {
+    id: String,
+    created: u64,
+    model: String,
+    diagnostics: bool,
+    begun: bool,
+    calls: usize,
+}
+
+impl ChatCompletions {
+    fn begin_chunk(&mut self) -> String {
+        let mut output = String::from("data: {\"id\":");
+        push_json_string(&self.id, &mut output);
+        output.push_str(",\"object\":\"chat.completion.chunk\"");
+        output.push_str(",\"created\":");
+        output.push_str(&self.created.to_string());
+        output.push_str(",\"model\":");
+        push_json_string(&self.model, &mut output);
+        output.push_str(",\"choices\":[{\"index\":0,\"delta\":{");
+        if !self.begun {
+            output.push_str("\"role\":\"assistant\",");
+            self.begun = true;
+        }
+        output
     }
-    output
 }
 
-pub fn render_reasoning_chunk(
-    id: &str,
-    created: u64,
-    model: &str,
-    reasoning: &str,
-    first: bool,
-) -> String {
-    let mut output = begin_chunk(id, created, model, first);
-    output.push_str("\"reasoning_content\":");
-    push_json_string(reasoning, &mut output);
-    output.push_str("},\"finish_reason\":null}]}\n\n");
-    output
-}
-
-pub fn render_content_chunk(
-    id: &str,
-    created: u64,
-    model: &str,
-    content: &str,
-    first: bool,
-    finish_reason: Option<&str>,
-    usage: Option<&crate::api::Usage>,
-) -> String {
-    let mut output = begin_chunk(id, created, model, first);
-    output.push_str("\"content\":");
-    push_json_string(content, &mut output);
-    output.push_str("},\"finish_reason\":");
-    match finish_reason {
-        Some(reason) => push_json_string(reason, &mut output),
-        None => output.push_str("null"),
+impl Protocol for ChatCompletions {
+    fn parse(body: &[u8], model: &str) -> Result<ChatRequest, ApiError> {
+        parse_chat_request(body, model)
     }
-    output.push_str("}]");
-    append_usage(&mut output, usage);
-    output.push_str("}\n\n");
-    output
-}
 
-pub fn render_tool_chunk(
-    id: &str,
-    created: u64,
-    model: &str,
-    index: usize,
-    tool: &crate::api::ResponseToolCall,
-    first: bool,
-) -> String {
-    let mut output = begin_chunk(id, created, model, first);
-    output.push_str("\"tool_calls\":[{\"index\":");
-    output.push_str(&index.to_string());
-    output.push_str(",\"id\":");
-    push_json_string(&tool.id, &mut output);
-    output.push_str(",\"type\":\"function\",\"function\":{\"name\":");
-    push_json_string(&tool.name, &mut output);
-    output.push_str(",\"arguments\":");
-    push_json_string(&tool.arguments, &mut output);
-    output.push_str("}}]},\"finish_reason\":null}]}\n\n");
-    output
-}
+    fn new(id: u64, request: &ChatRequest) -> Self {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        Self {
+            id: format!("chatcmpl-{id}"),
+            created: now.map_or(0, |now| now.as_secs()),
+            model: String::from(&request.model),
+            diagnostics: request.diagnostics,
+            begun: false,
+            calls: 0,
+        }
+    }
 
-fn append_usage(output: &mut String, usage: Option<&crate::api::Usage>) {
-    if let Some(usage) = usage {
-        output.push_str(",\"usage\":{\"prompt_tokens\":");
+    fn next(&mut self, event: &OutputEvent) -> String {
+        let mut output = self.begin_chunk();
+        match event {
+            OutputEvent::Reasoning(text) => {
+                output.push_str("\"reasoning_content\":");
+                push_json_string(text, &mut output);
+            }
+            OutputEvent::Content(text) => {
+                output.push_str("\"content\":");
+                push_json_string(text, &mut output);
+            }
+            OutputEvent::ToolCall(call) => {
+                output.push_str("\"tool_calls\":[{\"index\":");
+                output.push_str(&self.calls.to_string());
+                output.push_str(",\"id\":");
+                push_json_string(&call.id, &mut output);
+                output.push_str(",\"type\":\"function\",\"function\":{\"name\":");
+                push_json_string(&call.name, &mut output);
+                output.push_str(",\"arguments\":");
+                push_json_string(&call.arguments, &mut output);
+                output.push_str("}}]");
+                self.calls += 1;
+            }
+        }
+        output.push_str("},\"finish_reason\":null}]}\n\n");
+        output
+    }
+
+    fn end(&mut self, completion: &Completion) -> String {
+        let mut output = self.begin_chunk();
+        output.push_str("\"content\":\"\"},\"finish_reason\":");
+        push_json_string(&completion.finish_reason, &mut output);
+        let usage = &completion.usage;
+        output.push_str("}],\"usage\":{\"prompt_tokens\":");
         output.push_str(&usage.prompt_tokens.to_string());
         output.push_str(",\"completion_tokens\":");
         output.push_str(&usage.completion_tokens.to_string());
         output.push_str(",\"total_tokens\":");
         output.push_str(&usage.total_tokens.to_string());
-        output.push('}');
+        output.push_str("}}\n\n");
+        if self.diagnostics
+            && let Some(diagnostics) = &completion.diagnostics
+        {
+            output.push_str("data: {\"breeze_diagnostics\":");
+            output.push_str(&diagnostics.render());
+            output.push_str("}\n\n");
+        }
+        output.push_str("data: [DONE]\n\n");
+        output
+    }
+
+    fn failure(error: &ApiError) -> String {
+        format!("data: {}\n\n", error.render())
+    }
+
+    fn whole(self, events: Vec<OutputEvent>, completion: Completion) -> String {
+        let mut content = String::new();
+        let mut reasoning_content = String::new();
+        let mut tool_calls = Vec::new();
+        for event in events {
+            match event {
+                OutputEvent::Reasoning(text) => reasoning_content.push_str(&text),
+                OutputEvent::Content(text) => content.push_str(&text),
+                OutputEvent::ToolCall(call) => tool_calls.push(call),
+            }
+        }
+        let response = ChatResponse {
+            id: self.id,
+            created: self.created,
+            model: self.model,
+            content,
+            reasoning_content,
+            tool_calls,
+            finish_reason: completion.finish_reason,
+            usage: completion.usage,
+            diagnostics: completion.diagnostics.filter(|_| self.diagnostics),
+        };
+        response.render()
     }
 }
 
@@ -196,11 +240,4 @@ pub fn collect_sse(reply: &str) -> Result<SseSummary, SseError> {
         }
     }
     Ok(summary)
-}
-
-pub fn render_diagnostics_chunk(diagnostics: &CompletionDiagnostics) -> String {
-    let mut output = String::from("data: {\"breeze_diagnostics\":");
-    output.push_str(&diagnostics.render());
-    output.push_str("}\n\n");
-    output
 }
