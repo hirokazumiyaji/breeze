@@ -1,4 +1,4 @@
-//! Greedy generation, and the worker that shares a model between requests.
+//! Generation, and the worker that shares a model between requests.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -15,9 +15,10 @@ use crate::grammar::{Constraint, ConstraintError, TokenMask, forced_span_with_ma
 #[cfg(test)]
 use crate::muse_tokenizer::MUSE_EOT_ID;
 use crate::muse_tokenizer::{
-    MUSE_START_ID, MuseTokenizer, MuseTokenizerError, ReplyDecoder, ReplyText,
+    MUSE_START_ID, MuseTokenizer, MuseTokenizerError, ReplyDecoder, ReplyText, stop_token_ids,
 };
 use crate::requests::{Requests, Text};
+use crate::sampling::Sampling;
 #[cfg(feature = "structured")]
 use crate::speculate::{consume_forced_token, verify_constrained_candidate};
 use breeze_core::session::{Command, Session, decide};
@@ -195,13 +196,14 @@ where
     if required > model.context_limit() {
         return Err(GenerateError::ContextOverflow);
     }
-    let (generated, _) = generate_greedy_timed(
+    let (generated, _) = generate_timed(
         model,
         state,
-        GreedyInput {
+        Input {
             started: Instant::now(),
             prompt,
             cached: 0,
+            sampling: &Sampling::GREEDY,
         },
         max_tokens,
         stop_ids,
@@ -253,10 +255,11 @@ fn prompt_tail<'a, M: Model>(
     Ok(prompt)
 }
 
-struct GreedyInput<'a> {
+struct Input<'a> {
     started: Instant,
     prompt: &'a [u32],
     cached: usize,
+    sampling: &'a Sampling,
 }
 
 /// Finds the latest copy of the longest possible end of `text`. Returns how many
@@ -279,10 +282,10 @@ fn lookup(text: &[u32], limit: usize) -> (usize, Vec<u32>) {
     (longest, guesses.copied().collect())
 }
 
-fn generate_greedy_timed<M: Model>(
+fn generate_timed<M: Model>(
     model: &mut M,
     state: &mut M::State,
-    input: GreedyInput<'_>,
+    input: Input<'_>,
     max_tokens: usize,
     stop_ids: &[u32],
     cancel: &AtomicBool,
@@ -300,7 +303,7 @@ where
         return Err(GenerateError::InvalidInput);
     }
     let tail = prompt_tail(model, state, suffix, cancel)?;
-    let mut pick = |candidates: &[Candidate]| candidates[0].1;
+    let mut pick = |candidates: &[Candidate]| input.sampling.pick(candidates);
     let mut next = pick(&model.candidates(state, tail).map_err(greedy_error)?);
     let mut pending = Vec::new().into_iter();
     let window = if on_token.is_some() {
@@ -706,11 +709,25 @@ where
             .map(|(generated, _)| generated)
     }
 
+    /// Always takes the most likely token.
     pub fn run_stream(
         &self,
         prompt: &[u32],
         max_tokens: usize,
         stop_ids: &[u32],
+        cancel: &AtomicBool,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Generated, GenerationTimings), GenerateError> {
+        let sampling = &Sampling::GREEDY;
+        self.run_sampled(prompt, max_tokens, stop_ids, sampling, cancel, on_token)
+    }
+
+    pub fn run_sampled(
+        &self,
+        prompt: &[u32],
+        max_tokens: usize,
+        stop_ids: &[u32],
+        sampling: &Sampling,
         cancel: &AtomicBool,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Generated, GenerationTimings), GenerateError> {
@@ -732,13 +749,14 @@ where
         let mut seat = self.seat(shared, (prompt.len(), max_tokens), cancel);
         let result = (|| {
             let mut state = seat.start()?;
-            let input = GreedyInput {
+            let input = Input {
                 started,
                 prompt,
                 cached: state.cursor(),
+                sampling,
             };
             let on_token = Some(on_token);
-            generate_greedy_timed(
+            generate_timed(
                 &mut seat, &mut state, input, max_tokens, stop_ids, cancel, on_token,
             )
         })();
@@ -766,7 +784,7 @@ where
         tokenizer: &MuseTokenizer,
         prompt: &[u32],
         max_tokens: usize,
-        stop_ids: &[u32],
+        sampling: &Sampling,
         cancel: &AtomicBool,
         mut emit: impl FnMut(ReplyText) -> bool,
     ) -> Result<(Generated, GenerationTimings), GenerateError> {
@@ -778,10 +796,11 @@ where
             reply.step(*id).map_err(failed)?;
         }
         let mut decode_error = None;
-        let result = self.run_stream(
+        let result = self.run_sampled(
             prompt,
             max_tokens,
-            stop_ids,
+            &stop_token_ids().map(|token| token.value()),
+            sampling,
             cancel,
             &mut |token| match reply.step(token) {
                 Ok(text) => text.is_none_or(&mut emit),

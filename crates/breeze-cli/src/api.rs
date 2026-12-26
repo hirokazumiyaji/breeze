@@ -1,9 +1,11 @@
 //! HTTP/JSON API envelopes for local serving behind the `serve` feature.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::json::{JsonValue, OrderedJson};
 use crate::muse_tools::Function;
+use crate::sampling::Sampling;
 
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -200,19 +202,31 @@ pub struct RequestMessage {
     pub tool_call_id: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<RequestMessage>,
     pub max_tokens: Option<usize>,
     pub stream: bool,
     pub token_limit_field: &'static str,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
     pub reasoning_effort: Option<String>,
     pub tools: Vec<Function>,
     /// The function that the reply must call.
     pub tool_choice: Option<String>,
     pub parallel_tool_calls: bool,
     pub diagnostics: bool,
+}
+
+impl ChatRequest {
+    /// The server decides what the request leaves open.
+    pub fn sampling(&self, default: &Sampling) -> Sampling {
+        Sampling {
+            temperature: self.temperature.unwrap_or(default.temperature),
+            top_p: self.top_p.unwrap_or(default.top_p),
+        }
+    }
 }
 
 pub fn parse_request(bytes: &[u8]) -> Result<(Request, usize), ApiError> {
@@ -375,6 +389,27 @@ fn invalid(param: &str, message: &str) -> ApiError {
     ApiError::new(400, "invalid_request_error", message).with_param(param)
 }
 
+fn number(
+    fields: &BTreeMap<String, JsonValue>,
+    name: &str,
+    highest: f32,
+) -> Result<Option<f32>, ApiError> {
+    let Some(value) = fields.get(name) else {
+        return Ok(None);
+    };
+    let number = match value {
+        JsonValue::Number(text) => text.parse().ok(),
+        _ => None,
+    };
+    match number {
+        Some(number) if (0.0..=highest).contains(&number) => Ok(Some(number)),
+        _ => {
+            let message = format!("{name} must be a number from 0 to {highest}");
+            Err(invalid(name, &message))
+        }
+    }
+}
+
 /// Remove a member of an object.
 fn take(object: &mut OrderedJson, name: &str) -> Option<OrderedJson> {
     let OrderedJson::Object(pairs) = object else {
@@ -465,6 +500,7 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
                 | "max_tokens"
                 | "max_completion_tokens"
                 | "temperature"
+                | "top_p"
                 | "n"
                 | "stream"
                 | "stream_options"
@@ -496,16 +532,8 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
                 .with_param("model"),
         );
     }
-    if let Some(temperature) = fields.get("temperature")
-        && !matches!(temperature, JsonValue::Number(value) if value == "0" || value == "0.0")
-    {
-        return Err(ApiError::new(
-            400,
-            "invalid_request_error",
-            "only temperature 0 is supported",
-        )
-        .with_param("temperature"));
-    }
+    let temperature = number(&fields, "temperature", 2.0)?;
+    let top_p = number(&fields, "top_p", 1.0)?;
     if let Some(n) = fields.get("n")
         && !matches!(n, JsonValue::Number(value) if value == "1")
     {
@@ -720,6 +748,8 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
         max_tokens,
         stream,
         token_limit_field,
+        temperature,
+        top_p,
         reasoning_effort,
         tools,
         tool_choice,

@@ -15,10 +15,10 @@ use breeze_models::qwen4::forward::Qwen4State;
 use crate::backend::{BackendError, load_source_with_budget, load_source_with_hardware};
 use crate::generate::{FinishReason, GenerateError, StateCursor, Worker};
 use crate::muse_backend::{is_muse_model, load_muse};
-use crate::muse_tokenizer::{
-    MuseTokenizer, ReasoningEffort, ReplyText, stop_token_ids as muse_stop_token_ids,
-};
+use crate::muse_gguf::recommended_sampling;
+use crate::muse_tokenizer::{MuseTokenizer, ReasoningEffort, ReplyText};
 use crate::options::parse_options;
+use crate::sampling::Sampling;
 use crate::tokenizer::{Message, TokenId, Utf8Decoder, encode_chat, stop_token_ids};
 
 const RUN_USAGE: &str = "\
@@ -333,6 +333,7 @@ fn publish(output: &mut dyn Write, text: &str) -> std::io::Result<()> {
 fn run_muse_model<M>(
     model: M,
     tokenizer: &MuseTokenizer,
+    sampling: &Sampling,
     arguments: &RunArguments,
     stdin: &mut dyn BufRead,
     stdout: &mut dyn Write,
@@ -344,10 +345,6 @@ where
 {
     let worker = Worker::new(model);
     let cancel = AtomicBool::new(false);
-    let stops: Vec<u32> = muse_stop_token_ids()
-        .iter()
-        .map(|token| token.value())
-        .collect();
     let default = ReasoningEffort::default();
     let effort = arguments.reasoning_effort.as_ref().unwrap_or(&default);
     let mut respond = |messages: &[Message]| -> Result<String, RunError> {
@@ -359,7 +356,7 @@ where
             tokenizer,
             &prompt,
             arguments.max_tokens,
-            &stops,
+            sampling,
             &cancel,
             |text| {
                 let written = match text {
@@ -429,6 +426,7 @@ fn execute_muse(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), RunError> {
+    let sampling = recommended_sampling(&arguments.model)?;
     #[cfg(target_os = "macos")]
     let strict_metal = arguments.prefix_cache
         || std::env::var("BREEZE_MUSE_BACKEND").ok().as_deref() == Some("metal");
@@ -443,6 +441,7 @@ fn execute_muse(
                 return run_muse_model(
                     loaded.model,
                     &loaded.tokenizer,
+                    &sampling,
                     arguments,
                     stdin,
                     stdout,
@@ -457,6 +456,7 @@ fn execute_muse(
     run_muse_model(
         loaded.model,
         &loaded.tokenizer,
+        &sampling,
         arguments,
         stdin,
         stdout,
@@ -648,6 +648,7 @@ mod tests {
         run_muse_model(
             ScriptedModel::new(reply),
             &reply_tokenizer(),
+            &Sampling::GREEDY,
             &arguments,
             &mut input.as_bytes(),
             &mut stdout,

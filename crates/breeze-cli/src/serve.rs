@@ -21,11 +21,11 @@ use crate::backend::LoadedModel;
 use crate::disk_cache::DiskCache;
 use crate::generate::{FinishReason, GenerateError, StateCursor, Worker};
 use crate::muse_backend::{is_muse_model, load_muse};
-use crate::muse_tokenizer::{
-    MuseTokenizer, ReasoningEffort, ReplyText, stop_token_ids as muse_stop_token_ids,
-};
+use crate::muse_gguf::recommended_sampling;
+use crate::muse_tokenizer::{MuseTokenizer, ReasoningEffort, ReplyText};
 use crate::muse_tools::{escape_header, read_arguments};
 use crate::options::parse_size;
+use crate::sampling::Sampling;
 use crate::sse::{
     render_content_chunk, render_diagnostics_chunk, render_reasoning_chunk, render_tool_chunk,
 };
@@ -865,16 +865,21 @@ impl ChatBackend for WorkerBackend {
             .unwrap_or_else(|| self.worker.longest_reply(&prompt));
         let mut decoder = Utf8Decoder::new();
         let mut decode_error = None;
-        let result = self
-            .worker
-            .run_stream(&prompt, max_tokens, &stops, cancel, &mut |token| {
+        let result = self.worker.run_sampled(
+            &prompt,
+            max_tokens,
+            &stops,
+            &request.sampling(&Sampling::GREEDY),
+            cancel,
+            &mut |token| {
                 let mut delta = String::new();
                 if let Err(error) = decoder.push_token(TokenId::new(token), &mut delta) {
                     decode_error = Some(error);
                     return false;
                 }
                 delta.is_empty() || emit(OutputEvent::Content(delta))
-            });
+            },
+        );
         if let Some(error) = decode_error {
             return Err(ApiError::new(500, "internal_error", error.to_string()));
         }
@@ -926,6 +931,7 @@ pub struct MuseBackend<M: Model> {
     tokenizer: MuseTokenizer,
     model_id: String,
     reasoning_effort: ReasoningEffort,
+    sampling: Sampling,
 }
 
 impl MuseBackend<breeze_models::muse_glimmer::forward::MuseModel> {
@@ -944,6 +950,7 @@ where
             tokenizer,
             model_id,
             reasoning_effort: ReasoningEffort::default(),
+            sampling: Sampling::GREEDY,
         }
     }
 
@@ -955,6 +962,12 @@ where
     /// Set the effort for requests that do not ask for one.
     pub fn with_reasoning_effort(mut self, reasoning_effort: ReasoningEffort) -> Self {
         self.reasoning_effort = reasoning_effort;
+        self
+    }
+
+    /// Set how to choose tokens for requests that do not say it.
+    pub fn with_sampling(mut self, sampling: Sampling) -> Self {
+        self.sampling = sampling;
         self
     }
 }
@@ -991,10 +1004,6 @@ where
             let header = self.tokenizer.encode(&header).map_err(invalid_request)?;
             prompt.extend(header.iter().map(|token| token.value()));
         }
-        let stops: Vec<u32> = muse_stop_token_ids()
-            .iter()
-            .map(|token| token.value())
-            .collect();
         let max_tokens = request
             .max_tokens
             .unwrap_or_else(|| self.worker.longest_reply(&prompt));
@@ -1007,7 +1016,7 @@ where
             &self.tokenizer,
             &prompt,
             max_tokens,
-            &stops,
+            &request.sampling(&self.sampling),
             cancel,
             |text| {
                 emit(match text {
@@ -1258,6 +1267,13 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
     let effort = arguments.reasoning_effort.unwrap_or_default();
     let backend: Box<dyn ChatBackend> = if muse {
+        let sampling = match recommended_sampling(&arguments.model) {
+            Ok(sampling) => sampling,
+            Err(error) => {
+                eprintln!("{error}");
+                return 1;
+            }
+        };
         #[cfg(target_os = "macos")]
         {
             if crate::run::muse_metal_enabled() {
@@ -1283,6 +1299,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                             Box::new(
                                 MuseBackend::new_loaded(loaded.model, loaded.tokenizer, model_id)
                                     .with_reasoning_effort(effort)
+                                    .with_sampling(sampling)
                                     .with_disk_cache(disk),
                             ),
                             bind,
@@ -1304,7 +1321,8 @@ pub fn run_cli(args: &[String]) -> i32 {
         match load_muse(&arguments.model) {
             Ok(loaded) => Box::new(
                 MuseBackend::new_loaded(loaded.model, loaded.tokenizer, model_id)
-                    .with_reasoning_effort(effort),
+                    .with_reasoning_effort(effort)
+                    .with_sampling(sampling),
             ),
             Err(error) => {
                 eprintln!("{error}");

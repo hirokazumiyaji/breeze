@@ -20,6 +20,7 @@ use crate::backend::BackendError;
 use crate::muse_draft::{
     DRAFT_KV_HEADS, DraftLayerWeights, DraftWeights, SELECTOR_RANK, SelectorWeights,
 };
+use crate::sampling::Sampling;
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const MAX_HEADER_BYTES: usize = 256 * 1024 * 1024;
@@ -44,6 +45,7 @@ struct GgufFile {
     data_start: u64,
     tensors: BTreeMap<String, GgufTensor>,
     numbers: BTreeMap<String, u32>,
+    fractions: BTreeMap<String, f32>,
     draft_target_layers: Vec<u32>,
 }
 
@@ -188,12 +190,16 @@ fn parse_header(file: File, len: u64) -> Result<GgufFile, BackendError> {
     let tensor_count = reader.u64()?;
     let metadata_count = reader.u64()?;
     let mut numbers = BTreeMap::new();
+    let mut fractions = BTreeMap::new();
     let mut draft_target_layers = Vec::new();
     for _ in 0..metadata_count {
         let key = reader.string()?;
         match reader.u32()? {
             4 => {
                 numbers.insert(key, reader.u32()?);
+            }
+            6 => {
+                fractions.insert(key, f32::from_bits(reader.u32()?));
             }
             9 if key == "dflash.target_layers" => draft_target_layers = reader.u32_array()?,
             kind => reader.skip_value(kind)?,
@@ -283,6 +289,7 @@ fn parse_header(file: File, len: u64) -> Result<GgufFile, BackendError> {
         data_start,
         tensors,
         numbers,
+        fractions,
         draft_target_layers,
     })
 }
@@ -590,6 +597,23 @@ impl GgufFile {
             mlp_down: matrix("ffn_down.weight", hidden, intermediate)?,
         })
     }
+}
+
+/// How the publisher of the model wants its tokens chosen.
+pub fn recommended_sampling(directory: &Path) -> Result<Sampling, BackendError> {
+    let mut sampling = Sampling::GREEDY;
+    if let Some(path) = find_gguf(directory)? {
+        let settings = GgufFile::open(&path)?.fractions;
+        for (key, setting) in [
+            ("general.sampling.temp", &mut sampling.temperature),
+            ("general.sampling.top_p", &mut sampling.top_p),
+        ] {
+            if let Some(recommended) = settings.get(key) {
+                *setting = *recommended;
+            }
+        }
+    }
+    Ok(sampling)
 }
 
 /// Load the DFlash2 draft model that lies next to the GGUF model file, if any.

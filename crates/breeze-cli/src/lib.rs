@@ -30,6 +30,7 @@ pub mod muse_tools;
 pub mod options;
 mod requests;
 pub mod run;
+pub mod sampling;
 #[cfg(feature = "serve")]
 pub mod serve;
 pub mod shards;
