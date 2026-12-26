@@ -1,12 +1,11 @@
 //! Weights of a DFlash2 draft model for Muse Glimmer 1.5, and the choice of its guesses.
 
-use breeze_models::ModelError;
 use breeze_models::muse_glimmer::weights::MuseMatrix;
+use breeze_models::{Logits, ModelError};
 
 pub const DRAFT_KV_HEADS: usize = 8;
 pub const SELECTOR_RANK: usize = 256;
 const CANDIDATES: usize = 16;
-const SCAN_BLOCK: usize = 64;
 
 /// The model also uses the embeddings and the output head of its target.
 pub struct DraftWeights {
@@ -62,7 +61,7 @@ impl SelectorWeights {
                 *value *= gate;
             }
             let mut best = f32::NEG_INFINITY;
-            for (score, token) in top_candidates(scores) {
+            for (score, token) in Logits::top(scores, CANDIDATES)? {
                 let successor = self.successors.row(token as usize, SELECTOR_RANK)?;
                 let follows: f32 = context.iter().zip(successor).map(|(a, b)| a * b).sum();
                 if score + follows > best {
@@ -73,28 +72,6 @@ impl SelectorWeights {
         }
         Ok(guesses)
     }
-}
-
-/// The highest scores and their tokens, best first.
-fn top_candidates(scores: &[f32]) -> [(f32, u32); CANDIDATES] {
-    let mut top = [(f32::NEG_INFINITY, 0); CANDIDATES];
-    for (block, chunk) in scores.chunks(SCAN_BLOCK).enumerate() {
-        let lowest = top[CANDIDATES - 1].0;
-        if !chunk
-            .iter()
-            .fold(false, |any, &score| any | (score > lowest))
-        {
-            continue;
-        }
-        for (i, &score) in chunk.iter().enumerate() {
-            if score > top[CANDIDATES - 1].0 {
-                let at = top.partition_point(|&(other, _)| other >= score);
-                top[at..].rotate_right(1);
-                top[at] = (score, (block * SCAN_BLOCK + i) as u32);
-            }
-        }
-    }
-    top
 }
 
 #[test]

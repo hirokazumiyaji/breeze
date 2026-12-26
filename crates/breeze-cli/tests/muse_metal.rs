@@ -149,10 +149,10 @@ fn decode_matches_prefill_at_context_limit() {
 #[test]
 fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
     use breeze_cli::muse_gpu::MuseGpuModel;
-    use breeze_models::Model;
     use breeze_models::muse_glimmer::config::{MuseGlimmerConfig, RawMuseGlimmerConfig};
     use breeze_models::muse_glimmer::forward::MuseModel;
     use breeze_models::muse_glimmer::weights::{MuseGgufMatrix, MuseLayerWeights, MuseWeights};
+    use breeze_models::{Candidate, Logits, Model};
 
     fn config() -> MuseGlimmerConfig {
         MuseGlimmerConfig::new(RawMuseGlimmerConfig {
@@ -276,9 +276,9 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
         }
     }
     let mut state = gpu.start().unwrap();
-    let mut expected = vec![gpu.advance_greedy(&mut state, &ids).unwrap()];
+    let mut expected = vec![gpu.candidates(&mut state, &ids).unwrap()[0].1];
     for i in 0..9 {
-        let next = gpu.advance_greedy(&mut state, &expected[i..]).unwrap();
+        let next = gpu.candidates(&mut state, &expected[i..]).unwrap()[0].1;
         expected.push(next);
     }
     for (length, wrong) in [(2, 1), (2, 2), (8, 1), (8, 4), (8, 7), (8, 8)] {
@@ -289,15 +289,34 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
         if wrong < length {
             draft[wrong] = (draft[wrong] + 1) % 17;
         }
-        let verified = gpu.verify_greedy(&mut state, &draft[..length]).unwrap();
+        let verified = gpu
+            .verify(&mut state, &draft[..length], &mut |candidates| {
+                candidates[0].1
+            })
+            .unwrap();
         assert_eq!(verified, expected[1..=wrong]);
         assert_eq!(state.position(), ids.len() + wrong);
-        assert_eq!(
-            gpu.advance_greedy(&mut state, &expected[wrong..=wrong])
-                .unwrap(),
-            expected[wrong + 1]
-        );
+        let next = gpu.candidates(&mut state, &expected[wrong..=wrong]);
+        assert_eq!(next.unwrap()[0].1, expected[wrong + 1]);
     }
+    let mut state = gpu.start().unwrap();
+    let logits = gpu.advance(&mut state, &ids).unwrap();
+    let mut state = gpu.start().unwrap();
+    gpu.prefill(&mut state, &ids[..250]).unwrap();
+    let mut offered = Vec::new();
+    let draft = [&ids[250..], &expected[..4]].concat();
+    let chosen = gpu
+        .verify(&mut state, &draft, &mut |candidates| {
+            offered.push(Vec::from(candidates));
+            candidates[usize::from(offered.len() == 3)].1
+        })
+        .unwrap();
+    assert_eq!(chosen[..2], expected[..2]);
+    assert_eq!(chosen[2..], [offered[2][1].1]);
+    assert_eq!(state.position(), ids.len() + 2);
+    let scores = |candidates: &[Candidate]| Vec::from_iter(candidates.iter().map(|best| best.0));
+    let best = Logits::top(logits.values(), 64).unwrap();
+    assert_close(&scores(&offered[0]), &scores(&best), "verified");
 }
 
 fn fixture_worker(
@@ -449,7 +468,7 @@ fn cached_prompts_match_cold_runs() {
 fn intermediate_prefill_preserves_logits_and_terminal_commits() {
     use breeze_cli::generate::{generate_greedy, greedy_token};
     use breeze_cli::muse_gpu::load_muse_gpu;
-    use breeze_models::Model;
+    use breeze_models::{Logits, Model};
     use std::sync::atomic::AtomicBool;
 
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
@@ -466,7 +485,8 @@ fn intermediate_prefill_preserves_logits_and_terminal_commits() {
     assert_eq!(actual.values(), expected.values());
     let first = greedy_token(&expected).unwrap();
     let mut state = model.start().unwrap();
-    assert_eq!(model.advance_greedy(&mut state, &ids).unwrap(), first);
+    let candidates = model.candidates(&mut state, &ids).unwrap();
+    assert_eq!(candidates, Logits::top(expected.values(), 64).unwrap());
     for stops in [&[][..], &[first][..]] {
         let mut state = model.start().unwrap();
         let out = generate_greedy(

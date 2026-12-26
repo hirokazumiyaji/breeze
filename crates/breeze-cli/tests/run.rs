@@ -1059,28 +1059,30 @@ fn cli_rejects_empty_input_and_discards_incomplete_utf8_on_length() {
 }
 
 #[test]
-fn greedy_checks_nonfinite_values_and_keeps_the_first_transformed_tie() {
+fn greedy_refuses_nonfinite_values_and_keeps_the_first_of_equal_ones() {
     let logits = Logits::new(vec![-5.0, 5.0, 6.0, 4.0, f32::NAN]);
-    let cap = |v: f32| v.min(5.0);
-    assert_eq!(logits.greedy_monotonic(4, cap), Ok(1));
-    assert_eq!(logits.greedy_monotonic(5, cap), Err(ModelError::NonFinite));
     assert_eq!(greedy_token(&logits), Err(GenerateError::NonFinite));
     assert_eq!(greedy_token_masked(&logits, 4), Ok(2));
-    let long = |last| {
-        let mut values = vec![1.0; 600];
-        values[300] = 4.0;
-        values[599] = last;
-        Logits::new(values).greedy_monotonic(600, cap)
-    };
-    assert_eq!(long(4.0), Ok(300));
-    assert_eq!(long(4.5), Ok(599));
-    assert_eq!(long(f32::NAN), Err(ModelError::NonFinite));
-    assert_eq!(long(f32::NEG_INFINITY), Err(ModelError::NonFinite));
     assert_eq!(greedy_token(&Logits::new(vec![0.0, -0.0])), Ok(0));
     assert_eq!(
         greedy_token(&Logits::new(vec![1.0, f32::NEG_INFINITY])),
         Err(GenerateError::NonFinite)
     );
+}
+
+#[test]
+fn the_highest_scores_come_first_and_equal_ones_in_the_order_of_their_ids() {
+    let mut scores = vec![0.0; 600];
+    (scores[3], scores[300], scores[599]) = (2.0, 5.0, 2.0);
+    assert_eq!(
+        Logits::top(&scores, 4),
+        Ok(vec![(5.0, 300), (2.0, 3), (2.0, 599), (0.0, 0)])
+    );
+    assert_eq!(Logits::top(&[1.0, 3.0], 4), Ok(vec![(3.0, 1), (1.0, 0)]));
+    for wrong in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        scores[400] = wrong;
+        assert_eq!(Logits::top(&scores, 4), Err(ModelError::NonFinite));
+    }
 }
 
 #[test]
