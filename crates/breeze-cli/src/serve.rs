@@ -959,7 +959,7 @@ where
             let call = self.tokenizer.encode_call(name).map_err(invalid_request)?;
             prompt.extend(call.into_iter().flatten());
         }
-        let tools = request.tools.iter();
+        let tools = request.callable();
         let starts = tools.map(|tool| self.tokenizer.encode_call(tool.name()));
         let starts = starts.collect::<Result<_, _>>().map_err(invalid_request)?;
         let reply = Reply::with_calls(&request.sampling(&self.sampling), starts);
@@ -983,7 +983,7 @@ where
                         return true;
                     }
                     ReplyText::Call { name, body } => {
-                        match read_arguments(&request.tools, &name, &body) {
+                        match read_arguments(request.callable(), &name, &body) {
                             Some(arguments) => {
                                 calls += 1;
                                 OutputEvent::ToolCall(ResponseToolCall {
@@ -1618,6 +1618,28 @@ fn a_reply_starts_inside_the_call_that_the_client_chose() {
             .prompt_ids
             .ends_with(&[10, 200_023, 11])
     );
+}
+
+#[test]
+fn a_call_of_a_tool_that_was_loaded_later_has_the_declared_types() {
+    let body = br#"{"model":"any","messages":[{"role":"user","content":"a"}],"tools":[{
+        "name":"now","input_schema":{"properties":{"at":{"type":"string"}}},"defer_loading":true
+    }]}"#;
+    let request = crate::messages::parse_messages_request(body).unwrap();
+    let backend = MuseBackend::new_loaded(
+        crate::generate::ScriptedModel::new(|_: &[u32], _| vec![10, 200_023, 200_023, 13]),
+        crate::muse_tokenizer::reply_tokenizer(),
+        String::from("muse"),
+    );
+    let mut calls = Vec::new();
+    let completion = backend.generate(&request, &AtomicBool::new(false), &mut |event| {
+        if let OutputEvent::ToolCall(call) = event {
+            calls.push(call.arguments);
+        }
+        true
+    });
+    assert_eq!(completion.unwrap().finish_reason, "tool_calls");
+    assert_eq!(calls, [r#"{"at": "7"}"#]);
 }
 
 #[test]
