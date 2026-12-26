@@ -145,7 +145,9 @@
   tests cover multi-token UTF-8 and cache accounting in diagnostics.
 - `muse_draft` writes a tiny model and a draft model to GGUF files. The draft model
   must load with its BF16 matrices converted, follow its context independently of
-  the batch sizes, and leave the generated tokens unchanged.
+  the batch sizes, and leave the generated tokens unchanged. Texts of different
+  lengths that share a pass must get the scores of passes of their own, from both
+  models.
 - The portable reference test uses 4 layers, hidden 16, 4 Q heads, 2 KV heads, head width 4,
   intermediate 24, vocab 32 and window 3; expected logits are stored in the test
   from the Python reference.
@@ -1819,7 +1821,8 @@ clients that send them.
 OpenCode asks for titles and summaries next to its main request, and subagents work
 side by side. Now up to nine requests [share the
 model](../design/serving.md#requests-that-share-the-model). They take turns on the
-GPU, and texts with the same beginning keep it once in the KV cache.
+GPU, their replies go on in the same passes, and texts with the same beginning keep it
+once in the KV cache.
 
 **Several agents.** OpenCode sessions started together, on AC power and next to other
 programs: with the version before on 2026-12-24, and with this one a day later. Each had
@@ -1934,6 +1937,36 @@ ready after 534 s instead of 285 s. The third one was ready at the same time.
 An earlier version used the second order. In a run with subagents, a reply of 166 tokens
 after a prompt of 14,466 took 162 s then, although the model needs about 3 s for it,
 because the time for its prompt counted.
+
+**Several replies.** Reading the weights takes most of the time of a pass, so one for
+eight tokens takes hardly longer than one for a single token. A reply that is written
+alone fills it with guesses of the [draft model](#dflash2-draft-model), and five of
+seven are wrong on average. Replies to several clients used to do this in turns. Now
+they [share each pass](../design/serving.md#requests-that-share-the-model). The table
+has the tokens per second of all replies together. The clients asked different questions
+and got 400 tokens each, chosen by chance.
+
+| Replies at the same time | In turns | In the same passes | llama.cpp |
+| --- | ---: | ---: | ---: |
+| 1 | 45 | 44 | 26 |
+| 2 | 43 | 70 | 35 |
+| 4 | 41 | 95 | 50 |
+| 8 | 40 | 132 | 103 |
+
+The values of Breeze are means of two runs on a warm GPU, in the order after, before,
+before, after. On a cool one, the new version reached up to 90, 104 and 141 tokens/s
+with two, four and eight replies. llama.cpp is build 13496 in one run each. It was
+faster with its draft model for one and two replies, and without it for more.
+
+Six replies of 300 tokens with a temperature of 0 were the same from both versions, and
+also when they were written at the same time. This took 17.8 instead of 42.9 s. Between
+two passes, the GPU waits for 0.1 to 0.2 ms.
+
+Agents gain less, because they spend most of their time on reading and seldom write at
+the same time. In simulations of recorded runs, the last of several separate agents was
+ready 1% earlier, and an agent with subagents 6%. If all prompts went first, more
+replies would meet. Then the last agent would be ready 13% earlier, but the average one
+11% later. So the order stays.
 
 **Waiting clients.** Next to another agent, a prompt of 32,126 tokens got its first
 token after 286 s, although 13,376 of them were in the cache. Many clients give up
