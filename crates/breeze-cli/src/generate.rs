@@ -18,7 +18,7 @@ use crate::muse_tokenizer::{
     MUSE_START_ID, MuseTokenizer, MuseTokenizerError, ReplyDecoder, ReplyText, stop_token_ids,
 };
 use crate::requests::{Requests, Text};
-use crate::sampling::Sampling;
+use crate::sampling::{Reply, Sampling};
 #[cfg(feature = "structured")]
 use crate::speculate::{consume_forced_token, verify_constrained_candidate};
 use breeze_core::session::{Command, Session, decide};
@@ -304,7 +304,9 @@ where
     }
     let tail = prompt_tail(model, state, suffix, cancel)?;
     let sampling = input.sampling;
-    let mut next = sampling.pick(&model.candidates(state, tail).map_err(greedy_error)?, None);
+    let mut reply = Reply::default();
+    let candidates = model.candidates(state, tail).map_err(greedy_error)?;
+    let mut next = reply.choose(sampling, &candidates, None);
     let mut pending = Vec::new().into_iter();
     let window = if on_token.is_some() {
         model.verify_window()
@@ -352,7 +354,7 @@ where
                 ids.extend(guesses.iter().map(|(token, _)| token));
             }
             let mut guesses = guesses.iter();
-            let mut pick = |candidates: &[_]| sampling.pick(candidates, guesses.next());
+            let mut pick = |candidates: &[_]| reply.choose(sampling, candidates, guesses.next());
             pending = model
                 .verify(state, &ids, &mut pick)
                 .map_err(greedy_error)?
@@ -360,7 +362,7 @@ where
             pending.next().ok_or(ModelError::InvalidState)?
         } else {
             let candidates = model.candidates(state, &[next]).map_err(greedy_error)?;
-            sampling.pick(&candidates, None)
+            reply.choose(sampling, &candidates, None)
         };
     };
     // Only callers keeping the state need the terminal token committed.
@@ -1029,6 +1031,10 @@ pub(crate) const INVALID: u32 = u32::MAX;
 #[cfg(test)]
 const ANY: u32 = u32::MAX - 1;
 
+/// Stands for token 1 in the reply of `ScriptedModel`, or for 2 with a lower score.
+#[cfg(test)]
+const RATHER_1: u32 = u32::MAX - 2;
+
 #[cfg(test)]
 thread_local! {
     /// The client of this thread leaves when the model has read this many tokens.
@@ -1097,6 +1103,7 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
         }
         match state.reply.as_mut().and_then(Iterator::next) {
             Some(ANY) => (0..64).map(|token| (0.0, token)).collect(),
+            Some(RATHER_1) => vec![(1.0, 1), (0.0, 2)],
             token => vec![(0.0, token.unwrap_or(MUSE_EOT_ID))],
         }
     }
@@ -1272,6 +1279,15 @@ fn guesses_save_work_without_changing_what_is_likely() {
     // Three of four guesses are right, which makes 3.6 tokens per batch of eight.
     let read = worker.lock_model().unwrap().read;
     assert!((16_000..20_000).contains(&read), "{read}");
+}
+
+#[test]
+fn a_reply_does_not_repeat_itself_for_ever() {
+    let worker = Worker::new(ScriptedModel::new(|_: &[u32], _| vec![RATHER_1; 92]));
+    let reply = worker.run(&[1; 100], 92, &[], &AtomicBool::new(false));
+    let ones = [1; 30];
+    let expected = [&ones[..], &[2], &ones, &[2], &ones].concat();
+    assert_eq!(reply.unwrap().tokens, expected);
 }
 
 #[test]
