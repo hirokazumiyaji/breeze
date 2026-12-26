@@ -908,7 +908,9 @@ where
         pick: &mut dyn FnMut(&[Candidate]) -> u32,
     ) -> Result<Vec<u32>, ModelError> {
         self.turn(state, ids, |model, state, ids| {
-            model.verify(state, ids, pick)
+            let texts = &mut [(state, ids)];
+            let chosen = model.verify(texts, &mut |_, candidates| pick(candidates))?;
+            Ok(chosen.concat())
         })
     }
 
@@ -918,7 +920,9 @@ where
         id: u32,
         pick: &mut dyn FnMut(&[Candidate]) -> u32,
     ) -> Result<(), ModelError> {
-        self.worker.lock_model()?.draft(state, id, pick)
+        let texts = &[(state, id, self.worker.window)];
+        let mut model = self.worker.lock_model()?;
+        model.draft(texts, &mut |_, candidates| pick(candidates))
     }
 
     fn prefill(&self, state: &mut M::State, ids: &[u32]) -> Result<(), ModelError> {
@@ -1085,37 +1089,43 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
 
     fn verify(
         &mut self,
-        state: &mut ScriptedState,
-        ids: &[u32],
-        pick: &mut dyn FnMut(&[Candidate]) -> u32,
-    ) -> Result<Vec<u32>, ModelError> {
-        let start = state.position;
-        self.prefill(state, ids)?;
-        let mut chosen = Vec::new();
-        for i in 1..=ids.len() {
-            state.position = start + i;
-            chosen.push(pick(&self.next(state)));
-            if chosen.last() != ids.get(i) {
-                break;
+        texts: &mut [(&mut ScriptedState, &[u32])],
+        pick: &mut dyn FnMut(usize, &[Candidate]) -> u32,
+    ) -> Result<Vec<Vec<u32>>, ModelError> {
+        assert!(texts.iter().map(|(_, ids)| ids.len()).sum::<usize>() <= self.verify_window());
+        let mut all = Vec::new();
+        for (index, (state, ids)) in texts.iter_mut().enumerate() {
+            let start = state.position;
+            self.prefill(state, ids)?;
+            let mut chosen = Vec::new();
+            for i in 1..=ids.len() {
+                state.position = start + i;
+                chosen.push(pick(index, &self.next(state)));
+                if chosen.last() != ids.get(i) {
+                    break;
+                }
             }
+            state.text.truncate(state.position);
+            all.push(chosen);
         }
-        state.text.truncate(state.position);
-        Ok(chosen)
+        Ok(all)
     }
 
     /// Guesses even tokens three times as often as odd ones.
     fn draft(
         &mut self,
-        state: &ScriptedState,
-        _: u32,
-        pick: &mut dyn FnMut(&[Candidate]) -> u32,
+        texts: &[(&ScriptedState, u32, usize)],
+        pick: &mut dyn FnMut(usize, &[Candidate]) -> u32,
     ) -> Result<(), ModelError> {
-        // A draft model writes to the slots after the text.
-        assert!(state.position + self.verify_window() <= state.tiles.len() * PROMPT_TILE);
+        assert!(texts.iter().map(|(.., count)| count).sum::<usize>() <= self.verify_window());
         let score = |token| if token % 2 == 0 { 3_f32.ln() } else { 0.0 };
         let candidates: Vec<Candidate> = (0..64).map(|token| (score(token), token)).collect();
-        for _ in 1..self.verify_window() {
-            pick(&candidates);
+        for (index, (state, _, count)) in texts.iter().enumerate() {
+            // A draft model writes to the slots after the text.
+            assert!(state.position + count <= state.tiles.len() * PROMPT_TILE);
+            for _ in 1..*count {
+                pick(index, &candidates);
+            }
         }
         Ok(())
     }

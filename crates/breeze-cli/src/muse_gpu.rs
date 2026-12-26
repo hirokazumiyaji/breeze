@@ -15,7 +15,7 @@ use breeze_models::{CANDIDATES, Candidate, Checkpoint, Logits, Model, ModelError
 use crate::backend::BackendError;
 use crate::generate::{PREFILL_BATCH, PROMPT_TILE, next_batch};
 use crate::muse_backend::{LoadedMuseParts, load_muse_parts};
-use crate::muse_draft::DraftWeights;
+use crate::muse_draft::{DraftWeights, SELECTOR_RANK};
 use crate::muse_gguf::load_draft;
 use crate::muse_metal::AffineMatrix;
 use crate::muse_tokenizer::MuseTokenizer;
@@ -1577,13 +1577,9 @@ impl MuseGpuModel {
         Ok(best)
     }
 
-    fn forward(
-        &mut self,
-        state: &mut MuseGpuState,
-        ids: &[u32],
-        outputs: usize,
-    ) -> Result<Vec<f32>, ModelError> {
-        if ids.is_empty() || outputs > VERIFY_BATCH || outputs > ids.len().min(PREFILL_BATCH) {
+    /// Checks whether a text can go on with these tokens.
+    fn check(&self, state: &MuseGpuState, ids: &[u32]) -> Result<(), ModelError> {
+        if ids.is_empty() {
             return Err(ModelError::InvalidInput);
         }
         let end = state
@@ -1599,33 +1595,48 @@ impl MuseGpuModel {
         {
             return Err(ModelError::InvalidInput);
         }
+        Ok(())
+    }
+
+    /// Reads the next tokens of each text. Returns the logits after the last `outputs`
+    /// rows.
+    fn pass(
+        &mut self,
+        texts: &[(&MuseGpuState, &[u32])],
+        outputs: usize,
+    ) -> Result<Vec<f32>, ModelError> {
+        let mut hidden = Vec::new();
+        for &id in texts.iter().flat_map(|(_, ids)| *ids) {
+            let embed = self.embed.row(id as usize, self.config.hidden_size())?;
+            let total = embed.iter().map(|v| v * v).sum::<f32>();
+            let inv = (total / embed.len() as f32 + self.config.rms_norm_eps())
+                .sqrt()
+                .recip();
+            for value in embed {
+                hidden.extend_from_slice(&(value * inv).to_le_bytes());
+            }
+        }
+        let texts = Vec::from_iter(texts.iter().map(|(state, ids)| (*state, ids.len())));
+        self.runner
+            .advance_hidden(&hidden, &texts, outputs as u32)
+            .map_err(|_| ModelError::InvalidState)
+    }
+
+    /// Reads a text of any length. Returns the logits after its last `outputs` tokens.
+    fn forward(
+        &mut self,
+        state: &mut MuseGpuState,
+        ids: &[u32],
+        outputs: usize,
+    ) -> Result<Vec<f32>, ModelError> {
+        self.check(state, ids)?;
         let mut raw = Vec::new();
-        let mut hidden =
-            Vec::with_capacity(ids.len().min(PREFILL_BATCH) * self.config.hidden_size() * 4);
         let mut rest = ids;
         while !rest.is_empty() {
             let tokens;
             (tokens, rest) = rest.split_at(next_batch(rest.len()));
-            hidden.clear();
-            for &id in tokens {
-                let embed = self.embed.row(id as usize, self.config.hidden_size())?;
-                let total = embed.iter().map(|v| v * v).sum::<f32>();
-                let inv = (total / embed.len() as f32 + self.config.rms_norm_eps())
-                    .sqrt()
-                    .recip();
-                for value in embed {
-                    hidden.extend_from_slice(&(value * inv).to_le_bytes());
-                }
-            }
-            let last = state.position + tokens.len() == end;
-            raw = self
-                .runner
-                .advance_hidden(
-                    &hidden,
-                    &[(state, tokens.len())],
-                    if last { outputs as u32 } else { 0 },
-                )
-                .map_err(|_| ModelError::InvalidState)?;
+            let outputs = if rest.is_empty() { outputs } else { 0 };
+            raw = self.pass(&[(state, tokens)], outputs)?;
             state.position += tokens.len();
         }
         Ok(raw)
@@ -1708,47 +1719,73 @@ impl Model for MuseGpuModel {
 
     fn verify(
         &mut self,
-        state: &mut Self::State,
-        ids: &[u32],
-        pick: &mut dyn FnMut(&[Candidate]) -> u32,
-    ) -> Result<Vec<u32>, ModelError> {
-        let start = state.position;
-        let raw = self.forward(state, ids, ids.len())?;
-        let mut chosen = Vec::with_capacity(ids.len());
-        for (i, row) in raw.chunks_exact(self.config.vocab_size()).enumerate() {
-            let next = pick(&self.best(row)?);
-            chosen.push(next);
-            if ids.get(i + 1) != Some(&next) {
-                break;
-            }
+        texts: &mut [(&mut Self::State, &[u32])],
+        pick: &mut dyn FnMut(usize, &[Candidate]) -> u32,
+    ) -> Result<Vec<Vec<u32>>, ModelError> {
+        let rows = texts.iter().map(|(_, ids)| ids.len()).sum();
+        if rows > VERIFY_BATCH {
+            return Err(ModelError::InvalidInput);
         }
-        // Rejected writes are beyond the cursor. The sliding ring reserves one batch of headroom.
-        state.position = start + chosen.len();
-        Ok(chosen)
+        let parts = texts.iter().map(|(state, ids)| (&**state, *ids));
+        let parts: Vec<(&MuseGpuState, &[u32])> = parts.collect();
+        for (state, ids) in &parts {
+            self.check(state, ids)?;
+        }
+        let raw = self.pass(&parts, rows)?;
+        let mut rest = &raw[..];
+        let mut all = Vec::with_capacity(texts.len());
+        for (index, (state, ids)) in texts.iter_mut().enumerate() {
+            let logits;
+            (logits, rest) = rest.split_at(ids.len() * self.config.vocab_size());
+            let mut chosen = Vec::with_capacity(ids.len());
+            for row in logits.chunks_exact(self.config.vocab_size()) {
+                let next = pick(index, &self.best(row)?);
+                chosen.push(next);
+                if ids.get(chosen.len()) != Some(&next) {
+                    break;
+                }
+            }
+            // Rejected writes are beyond the cursor. The sliding ring reserves one batch of headroom.
+            state.position += chosen.len();
+            all.push(chosen);
+        }
+        Ok(all)
     }
 
     fn draft(
         &mut self,
-        state: &Self::State,
-        id: u32,
-        pick: &mut dyn FnMut(&[Candidate]) -> u32,
+        texts: &[(&Self::State, u32, usize)],
+        pick: &mut dyn FnMut(usize, &[Candidate]) -> u32,
     ) -> Result<(), ModelError> {
         let Some(draft) = &self.runner.draft else {
             return Ok(());
         };
-        let width = self.config.hidden_size();
-        let mut hidden = Vec::with_capacity(VERIFY_BATCH * width * 4);
-        let masks = std::iter::repeat_n(draft.mask_token, VERIFY_BATCH - 1);
-        for token in std::iter::once(id).chain(masks) {
-            for value in self.embed.row(token as usize, width)? {
-                hidden.extend_from_slice(&value.to_le_bytes());
+        if texts.iter().map(|(.., count)| count).sum::<usize>() > VERIFY_BATCH {
+            return Err(ModelError::InvalidInput);
+        }
+        let mut hidden = Vec::new();
+        for (_, id, count) in texts {
+            let masks = std::iter::repeat_n(&draft.mask_token, count - 1);
+            for token in std::iter::once(id).chain(masks) {
+                let embed = self.embed.row(*token as usize, self.config.hidden_size())?;
+                hidden.extend(embed.into_iter().flat_map(f32::to_le_bytes));
             }
         }
+        let blocks = Vec::from_iter(texts.iter().map(|(state, _, count)| (*state, *count)));
         let (logits, gates) = self
             .runner
-            .run_draft(draft, &hidden, &[(state, VERIFY_BATCH)])
+            .run_draft(draft, &hidden, &blocks)
             .map_err(|_| ModelError::InvalidState)?;
-        draft.selector_weights.select(id, &logits, &gates, pick)
+        let (mut logits, mut gates) = (&logits[..], &gates[..]);
+        for (index, (_, id, count)) in texts.iter().enumerate() {
+            let (block, gate);
+            (block, logits) = logits.split_at(count * self.config.vocab_size());
+            (gate, gates) = gates.split_at(count * SELECTOR_RANK);
+            let mut pick = |candidates: &[Candidate]| pick(index, candidates);
+            let selector = &draft.selector_weights;
+            selector.select(*id, block, gate, &mut pick)?;
+        }
+        Ok(())
     }
 
     fn cache_tiles(&self) -> usize {

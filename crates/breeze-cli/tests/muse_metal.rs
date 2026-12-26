@@ -289,12 +289,9 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
         if wrong < length {
             draft[wrong] = (draft[wrong] + 1) % 17;
         }
-        let verified = gpu
-            .verify(&mut state, &draft[..length], &mut |candidates| {
-                candidates[0].1
-            })
-            .unwrap();
-        assert_eq!(verified, expected[1..=wrong]);
+        let texts = &mut [(&mut state, &draft[..length])];
+        let verified = gpu.verify(texts, &mut |_, candidates| candidates[0].1);
+        assert_eq!(verified.unwrap(), [&expected[1..=wrong]]);
         assert_eq!(state.position(), ids.len() + wrong);
         let next = gpu.candidates(&mut state, &expected[wrong..=wrong]);
         assert_eq!(next.unwrap()[0].1, expected[wrong + 1]);
@@ -306,11 +303,12 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
     let mut offered = Vec::new();
     let draft = [&ids[250..], &expected[..4]].concat();
     let chosen = gpu
-        .verify(&mut state, &draft, &mut |candidates| {
+        .verify(&mut [(&mut state, &draft)], &mut |_, candidates| {
             offered.push(Vec::from(candidates));
             candidates[usize::from(offered.len() == 3)].1
         })
-        .unwrap();
+        .unwrap()
+        .concat();
     assert_eq!(chosen[..2], expected[..2]);
     assert_eq!(chosen[2..], [offered[2][1].1]);
     assert_eq!(state.position(), ids.len() + 2);
