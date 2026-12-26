@@ -163,29 +163,31 @@ pub trait Model {
         Logits::top(&logits.values()[..count], CANDIDATES)
     }
 
-    /// How many tokens `verify` takes at most.
+    /// How many tokens one call of `verify` or `draft` takes at most, for all its texts
+    /// together.
     fn verify_window(&self) -> usize {
         0
     }
 
-    /// Commit the known token and the guesses after it for as long as `pick` chooses the
-    /// same ones from the candidates. Returns what it has chosen.
+    /// Commit the known token of each text and the guesses after it for as long as `pick`
+    /// chooses the same ones from the candidates. It also gets the index of the text.
+    /// Returns what it has chosen for each text.
     fn verify(
         &mut self,
-        _state: &mut Self::State,
-        _ids: &[u32],
-        _pick: &mut dyn FnMut(&[Candidate]) -> u32,
-    ) -> Result<Vec<u32>, ModelError> {
+        _texts: &mut [(&mut Self::State, &[u32])],
+        _pick: &mut dyn FnMut(usize, &[Candidate]) -> u32,
+    ) -> Result<Vec<Vec<u32>>, ModelError> {
         Err(ModelError::Unsupported)
     }
 
-    /// Guess the tokens after `id`, which the next step commits. `pick` chooses each
-    /// guess from its candidates. Without a draft model there are none.
+    /// Guess the tokens after the known one of each text, which the next step commits.
+    /// The number says how many tokens of the window the text takes, one of them for the
+    /// known token. `pick` gets the index of the text and chooses each guess from its
+    /// candidates. Without a draft model there are none.
     fn draft(
         &mut self,
-        _state: &Self::State,
-        _id: u32,
-        _pick: &mut dyn FnMut(&[Candidate]) -> u32,
+        _texts: &[(&Self::State, u32, usize)],
+        _pick: &mut dyn FnMut(usize, &[Candidate]) -> u32,
     ) -> Result<(), ModelError> {
         Ok(())
     }

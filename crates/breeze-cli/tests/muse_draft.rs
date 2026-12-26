@@ -210,12 +210,57 @@ fn draft_model_follows_the_context_and_keeps_the_output() {
 /// The best guesses of the draft model for the tokens after token 3.
 fn draft(model: &mut MuseGpuModel, state: &MuseGpuState) -> Vec<u32> {
     let mut guesses = Vec::new();
-    let mut pick = |candidates: &[Candidate]| {
+    let mut pick = |_, candidates: &[Candidate]| {
         guesses.push(candidates[0].1);
         candidates[0].1
     };
-    model.draft(state, 3, &mut pick).unwrap();
+    model.draft(&[(state, 3, 8)], &mut pick).unwrap();
     guesses
+}
+
+/// Scores in the order of the vocabulary.
+fn scores(candidates: &[Candidate]) -> impl Iterator<Item = f32> {
+    let mut candidates = Vec::from(candidates);
+    candidates.sort_by_key(|(_, token)| *token);
+    candidates.into_iter().map(|(score, _)| score)
+}
+
+/// The scores after each token of each text. All guesses count as right.
+fn read_together(
+    model: &mut MuseGpuModel,
+    texts: &mut [(&mut MuseGpuState, &[u32])],
+) -> Vec<Vec<f32>> {
+    let ids = Vec::from_iter(texts.iter().map(|(_, ids)| *ids));
+    let mut read = vec![0; texts.len()];
+    let mut all = vec![Vec::new(); texts.len()];
+    let mut pick = |text: usize, candidates: &[Candidate]| {
+        read[text] += 1;
+        all[text].extend(scores(candidates));
+        ids[text].get(read[text]).copied().unwrap_or_default()
+    };
+    model.verify(texts, &mut pick).unwrap();
+    all
+}
+
+/// The scores for each guess of the draft model, which always takes the best one.
+fn draft_together(
+    model: &mut MuseGpuModel,
+    texts: &[(&MuseGpuState, u32, usize)],
+) -> Vec<Vec<f32>> {
+    let mut all = vec![Vec::new(); texts.len()];
+    let mut pick = |text: usize, candidates: &[Candidate]| {
+        all[text].extend(scores(candidates));
+        candidates[0].1
+    };
+    model.draft(texts, &mut pick).unwrap();
+    all
+}
+
+fn assert_close(actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len());
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert!((actual - expected).abs() < 4e-4, "{actual} {expected}");
+    }
 }
 
 /// Reads a text whose first `cached` tokens are in the KV cache. Returns the scores
@@ -287,6 +332,69 @@ fn copied_tiles_match_cold_runs() {
         assert_eq!(read(&mut target, (&tiles, 192), &text), cold, "{tiles:?}");
     }
     fs::remove_dir_all(&directory).unwrap();
+}
+
+/// Some layers only look back 64 tokens.
+#[test]
+fn texts_in_one_pass_match_passes_of_their_own() {
+    let portable = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
+    let native = tiny_model("joint");
+    write_draft(&native, 13);
+    let texts = [7, 5, 3, 11].map(|step| Vec::from_iter((0..150).map(|i| (i * step + i / 5) % 13)));
+    // How long each text is, where it is in the cache, and how much a pass reads of it.
+    let shapes = [
+        (62, [5, 1, 9], 3),
+        (3, [0, 7, 2], 2),
+        (130, [8, 3, 6], 2),
+        (61, [4, 10, 11], 1),
+    ];
+    for directory in [&portable, &native] {
+        let [(mut together, mut states), (mut alone, mut expected_states)] = [(); 2].map(|()| {
+            let loaded = load_muse_gpu_with_cache(directory, 768, true);
+            let mut model = loaded.unwrap().model;
+            let texts = texts.iter().zip(&shapes);
+            let states = texts.map(|(text, (length, tiles, _))| {
+                let mut state = model.start().unwrap();
+                state.resume(tiles, 0);
+                model.prefill(&mut state, &text[..*length]).unwrap();
+                state
+            });
+            let states = Vec::from_iter(states);
+            (model, states)
+        });
+        for pass in 0..3 {
+            let parts = texts.iter().zip(&shapes).map(|(text, (length, _, count))| {
+                let start = length + pass * count;
+                &text[start..start + count]
+            });
+            let parts = Vec::from_iter(parts);
+            let mut joint = Vec::from_iter(states.iter_mut().zip(parts.iter().copied()));
+            let joint = read_together(&mut together, &mut joint);
+            for ((state, ids), joint) in expected_states.iter_mut().zip(parts).zip(joint) {
+                let expected = read_together(&mut alone, &mut [(state, ids)]).concat();
+                assert_close(&joint, &expected);
+            }
+            for (state, expected) in states.iter().zip(&expected_states) {
+                assert_eq!(state.position(), expected.position());
+            }
+        }
+        // A block must not see what a longer one has left in the cache.
+        for state in &expected_states {
+            draft(&mut alone, state);
+        }
+        for counts in [&[2, 4, 2][..], &[3, 3], &[2, 2, 2, 2], &[8]] {
+            let blocks = states
+                .iter()
+                .zip(counts)
+                .map(|(state, count)| (state, 3, *count));
+            let joint = draft_together(&mut together, &Vec::from_iter(blocks));
+            for ((state, count), joint) in expected_states.iter().zip(counts).zip(joint) {
+                let expected = draft_together(&mut alone, &[(state, 3, *count)]).concat();
+                assert_close(&joint, &expected);
+            }
+        }
+    }
+    fs::remove_dir_all(&native).unwrap();
 }
 
 #[test]
