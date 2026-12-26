@@ -7,8 +7,8 @@
   rejecting conflicting Content-Length values, unsupported/ambiguous
   Transfer-Encoding, malformed headers/request lines,
   header/body limits (16 KiB/1 MiB), and JSON request validation (model id,
-  messages/roles/content, max_tokens conflict, only temperature 0/n=1, stream
-  boolean, allowed top-level/message fields only). Typed API errors map to
+  messages/roles/content, max_tokens conflict, `temperature` from 0 to 2, `top_p`
+  from 0 to 1, only n=1, stream boolean, allowed top-level/message fields only). Typed API errors map to
   400/404/413/429/499/500/503; completion envelope includes choices, terminal text,
   tool calls, finish_reason and usage.
 - `sse.rs`: SSE chunk rendering and `collect_sse(&str)` aggregating content,
@@ -19,7 +19,8 @@
   backend lock, max queue, active accounting, admission permit taken before
   streaming headers so full queues return HTTP 429 even for `stream:true`),
   `WorkerBackend` over `generate::Worker<LoadedModel>` for `breeze serve`
-  (chat messages encoded, greedy generation, stop tokens, decoded visible text,
+  (chat messages encoded, greedy generation unless the request sets a
+  temperature, stop tokens, decoded visible text,
   usage/finish mapping), loopback TCP and Unix-socket
   listeners, loopback-only TCP listener validation, private UDS permissions
   (0o600), stale-socket recovery (connect refused -> dev/ino recheck -> unlink;

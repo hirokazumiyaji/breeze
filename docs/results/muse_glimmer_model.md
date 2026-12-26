@@ -100,10 +100,10 @@
   the selector, and `muse_gpu/draft.rs` runs it on the kernels and buffers of its
   target. Its KV cache adds 50 MiB, or 0.63 GiB with `--prefix-cache` at 32,768
   positions.
-- The CPU maps the logits buffer directly. Greedy inference scans the full
-  valid vocabulary and applies the monotonic softcap to new maxima. Comparing
-  the transformed scores preserves the first ID on rounded ties. The full
-  logits path remains available for constrained generation.
+- The CPU maps the logits buffer directly. It scans the full valid vocabulary
+  for the 64 best scores and applies the monotonic softcap to them. Equal scores
+  keep the order of their IDs. The full logits path remains available for
+  constrained generation.
 - The separate `muse_metal_forward.rs` implementation uses the affine4 cache
   in `muse_cache.rs`. The default GPU path skips this cache entirely. Existing
   cache files stay on disk. The cache key for the separate implementation
@@ -1527,7 +1527,8 @@ Muse then checks all of them. The [file for this
 model](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) has five layers. It
 reads the hidden states that enter five layers of Muse and shares the embeddings
 and the output head. A selector picks each guess by its score and by how well it
-follows the guess before it.
+follows the guess before it. If the reply is [chosen by
+chance](#replies-that-repeat-themselves), so are the guesses.
 
 Breeze loads the `dflash-*.gguf` file in the model directory. A copy still goes
 first when at least eight tokens match, because it costs nothing and was right as
@@ -1838,7 +1839,8 @@ their answers. The server had 65,536 positions.
 The requests of one agent used to push the text of the other one out of the cache,
 so both processed their files again and again. Now both stay. The tests that the agents
 wrote pass. The first task alone took 218 s. Replies differ from run to run: the agent
-with subagents and its helpers wrote 8,417 tokens before and 31,304 after.
+with subagents and its helpers wrote 8,417 tokens before and 31,304 after. Three replies
+that [repeated themselves](#replies-that-repeat-themselves) made up 24,576 of the latter.
 
 **Short requests.** A request for a title with 628 tokens came while another request
 processed a prompt of 42,000 tokens or wrote a long reply. Times are seconds until
@@ -1937,6 +1939,71 @@ because the time for its prompt counted.
 token after 286 s, although 13,376 of them were in the cache. Many clients give up
 after five minutes without a word, so a streamed reply now begins with a comment after
 five seconds.
+
+### Replies that repeat themselves
+
+Breeze used to take the most likely token every time. Three of 734 recorded replies to
+OpenCode then repeated a few words until their limit of 8,192 tokens. All three were in
+the run with subagents [above](#several-requests-at-once), and one subagent failed
+because of them. The same request got the same endless reply again.
+
+**Choice by chance.** The publisher recommends a temperature of 1 and a `top_p` of
+0.95 in the model file. `run` and `serve` [follow it](../design/serving.md#choosing-tokens)
+now, and requests may set their own values. This alone does not end such replies,
+because the model gets surer with each round. In three of them, the chance to leave
+the loop was 68% to 85% in the second round and below 0.1% after 7 to 22 rounds.
+
+**A rule against repetition.** So from the third time in a row, the score of the token
+that goes on with a passage falls. It must not fall if the user wants the repetition.
+An earlier version lowered it by 1 for every 64 repeated tokens, and an array of 256
+bytes ended after 8 to 12 of its 16 lines. What tells a loop from a wish is how
+unlikely the model found the repeated tokens. The negative logarithm of their
+probability was 2.4 to 9.3 in four loops. It was at most 0.7 in 14 replies that had to
+repeat something, eight of them with a text that the model chose itself. The score now
+falls by this number, times the number of repeated tokens, divided by 256.
+
+| Replies | Most likely token | By chance | By chance, with the rule |
+| --- | ---: | ---: | ---: |
+| To prompts for long lists, tables and pictures: stuck | 2 of 30 | 2 of 30 | 0 of 9 |
+| To the recorded requests: stuck | 3 of 3 | not tried | 0 of 9 |
+| To prompts that ask for repetition: right | 6 of 6 | 17 of 18 | 18 of 18 |
+
+The nine replies with the rule are to the three prompts that led to loops before, three
+times each. The recorded requests now get a tool call after 115 to 349 tokens. With a
+temperature of 0, the rule holds, too: they get one after 233 to 364 tokens, and the six
+prompts that ask for repetition get the right reply. The rule does not see a loop that
+changes a little each time. When asked for all MIME types, every version makes up names
+with rising numbers until the limit. Lists of numbers are often wanted, so there is no
+rule against them.
+
+**Speed.** A guess of the draft model saves time only if the model chooses the same
+token. On ten recorded requests, its best tokens would be right in 79.7% of the cases
+when the model chooses by chance. So it guesses by chance, too, and is right in 83.8%.
+In four runs with both versions, two in each order, the replies to these requests came
+at 70.1 tokens/s, and at 67.9 before. The replies differ, so this is no real difference.
+
+**Agents.** Four tasks for OpenCode ran at the same time, with 131,072 positions. Two of
+them are the changes to `configparser.py` and `textwrap.py` from above. The others were a
+Markdown table for `calendar.py` and a question about `configparser.py`. The table has
+the seconds until each one was ready.
+
+| | By chance | By chance, again | Temperature 0 |
+| --- | ---: | ---: | ---: |
+| `configparser.py` | 820 | 395 | 339 |
+| `textwrap.py` | 476 | 687 | 619 |
+| Question | 282 | 519 | 431 |
+| `calendar.py` | 1,177 | 1,108 | 990 |
+| Prompt tokens of all four | 162,584 | 140,846 | 138,046 |
+| Tokens written | 20,838 | 23,029 | 19,829 |
+
+All twelve ended well: no tool call failed, the tests that the agents wrote pass, and the
+answers are right. By chance, they took 15% longer on average. Most of it comes from the
+first task. With a temperature of 0, this agent always looks for the right lines and reads
+only those. By chance, it listed the files first in 7 of 20 replies, and then it reads two
+long files as a whole. Alone, the task took 371 and 373 s this way and 203 s the other way.
+
+The task with subagents [above](#several-requests-at-once) took 427 and 495 s. No reply
+repeated itself, and the longest one had 3,923 tokens.
 
 ## Historical measurements and limits
 
