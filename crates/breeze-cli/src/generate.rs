@@ -264,10 +264,9 @@ where
     }
     let cancel = seat.cancel;
     let tail = prompt_tail(suffix, cancel, |batch| seat.prefill(state, batch))?;
-    let sampling = input.sampling;
-    let mut reply = Reply::default();
+    let mut reply = Reply::new(input.sampling);
     let candidates = seat.candidates(state, tail).map_err(greedy_error)?;
-    let mut next = reply.choose(sampling, &candidates, None);
+    let mut next = reply.choose(&candidates, None);
     let mut pending = Vec::new().into_iter();
     let window = seat.worker.window;
     let prefill_end = Instant::now();
@@ -300,7 +299,7 @@ where
             let mut guesses = Vec::new();
             if matched < RELIABLE_MATCH && limit == window {
                 seat.draft(state, next, &mut |candidates| {
-                    guesses.push(sampling.guess(candidates));
+                    guesses.push(reply.guess(candidates));
                     guesses[guesses.len() - 1].0
                 })?;
             }
@@ -309,7 +308,7 @@ where
                 ids.extend(guesses.iter().map(|(token, _)| token));
             }
             let mut guesses = guesses.iter();
-            let mut pick = |candidates: &[_]| reply.choose(sampling, candidates, guesses.next());
+            let mut pick = |candidates: &[_]| reply.choose(candidates, guesses.next());
             pending = seat
                 .verify(state, &ids, &mut pick)
                 .map_err(greedy_error)?
@@ -317,7 +316,7 @@ where
             pending.next().ok_or(ModelError::InvalidState)?
         } else {
             let candidates = seat.candidates(state, &[next]).map_err(greedy_error)?;
-            reply.choose(sampling, &candidates, None)
+            reply.choose(&candidates, None)
         };
     };
     if cancel.load(Ordering::SeqCst) {

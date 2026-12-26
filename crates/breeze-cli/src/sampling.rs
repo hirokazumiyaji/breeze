@@ -18,12 +18,6 @@ impl Sampling {
         top_p: 1.0,
     };
 
-    /// Guesses the next token from the candidates of a draft model.
-    pub fn guess(&self, candidates: &[Candidate]) -> Guess {
-        let shares = self.shares(candidates);
-        (draw(&shares, random()), shares)
-    }
-
     /// Picks a token. A guess for it is often right, but does not change how often each
     /// token is picked.
     fn pick(&self, candidates: &[Candidate], guess: Option<&Guess>) -> u32 {
@@ -59,22 +53,31 @@ impl Sampling {
 /// A token and the shares that it was drawn from.
 pub type Guess = (u32, Vec<Candidate>);
 
-/// The tokens of a reply so far.
-#[derive(Default)]
+/// The tokens of a reply so far, and how to choose the next ones.
 pub struct Reply {
+    sampling: Sampling,
     tokens: Vec<u32>,
     /// How unlikely the model found each token, as the negative logarithm of its share.
     doubts: Vec<f32>,
 }
 
 impl Reply {
+    pub fn new(&Sampling { temperature, top_p }: &Sampling) -> Self {
+        Self {
+            sampling: Sampling { temperature, top_p },
+            tokens: Vec::new(),
+            doubts: Vec::new(),
+        }
+    }
+
+    /// Guesses the next token from the candidates of a draft model.
+    pub fn guess(&self, candidates: &[Candidate]) -> Guess {
+        let shares = self.sampling.shares(candidates);
+        (draw(&shares, random()), shares)
+    }
+
     /// Chooses the next token.
-    pub fn choose(
-        &mut self,
-        sampling: &Sampling,
-        candidates: &[Candidate],
-        guess: Option<&Guess>,
-    ) -> u32 {
+    pub fn choose(&mut self, candidates: &[Candidate], guess: Option<&Guess>) -> u32 {
         let plain = Sampling {
             temperature: 1.0,
             top_p: 1.0,
@@ -92,7 +95,7 @@ impl Reply {
             }
             candidates.sort_by(|(a, _), (b, _)| b.total_cmp(a));
         }
-        let token = sampling.pick(&candidates, guess);
+        let token = self.sampling.pick(&candidates, guess);
         self.doubts.push(-share_of(&shares, token).ln());
         self.tokens.push(token);
         token
@@ -224,8 +227,8 @@ fn only_the_third_time_in_a_row_is_a_repetition() {
 #[test]
 fn a_repetition_goes_on_if_the_model_was_sure_of_it() {
     for (lead, expected) in [(20.0, 5000), (2.0, 65), (1.0, 30)] {
-        let mut reply = Reply::default();
-        let mut choose = || reply.choose(&Sampling::GREEDY, &[(lead, 1), (0.0, 2)], None);
+        let mut reply = Reply::new(&Sampling::GREEDY);
+        let mut choose = || reply.choose(&[(lead, 1), (0.0, 2)], None);
         let ones = (0..5000).take_while(|_| choose() == 1).count();
         assert_eq!(ones, expected);
     }
