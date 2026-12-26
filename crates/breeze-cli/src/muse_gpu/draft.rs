@@ -5,9 +5,9 @@ use breeze_models::muse_glimmer::config::MuseGlimmerConfig;
 use breeze_models::muse_glimmer::weights::MuseMatrix;
 
 use super::{
-    Attention, GpuRunner, HeadLayout, KvCache, Pipelines, Projection, VERIFY_BATCH, bind_buffers,
-    bind_heads, create_buffer, lane_pipeline, record_op, record_pass, record_rows, storage_usage,
-    tiled_attention, uniform_buffer, upload_f32,
+    Attention, Batch, GpuRunner, HeadLayout, KvCache, Pipelines, Projection, VERIFY_BATCH,
+    bind_buffers, bind_heads, create_buffer, lane_pipeline, record_op, record_pass, record_rows,
+    storage_usage, tiled_attention, uniform_buffer, upload_f32,
 };
 use crate::backend::BackendError;
 use crate::generate::PREFILL_BATCH;
@@ -17,7 +17,10 @@ use crate::muse_draft::{
 use breeze_msl::AttentionLayout;
 
 const CAPTURE_SOURCE: &str = include_str!("../../shaders/capture.wgsl");
-const BLOCK_CONV_SOURCE: &str = include_str!("../../shaders/block_conv.wgsl");
+const BLOCK_CONV_SOURCE: &str = concat!(
+    include_str!("../../shaders/batch.wgsl"),
+    include_str!("../../shaders/block_conv.wgsl")
+);
 
 struct BlockConv {
     offsets: Projection,
@@ -91,7 +94,7 @@ impl DraftGpu {
         let norm = |input, weight: &[f32], output| {
             let weight = upload_f32(device, queue, weight);
             let params = &shared.final_norm_params;
-            let buffers = [input, &weight, input, output, params, &shared.position];
+            let buffers = [input, &weight, input, output, params, &shared.batch];
             bind_buffers(device, &pipelines.norm_layout, &buffers)
         };
 
@@ -117,7 +120,7 @@ impl DraftGpu {
                     &offsets,
                     output,
                     params,
-                    &shared.position,
+                    &shared.batch,
                     &shared.tiles,
                 ];
                 bind_buffers(device, &pipelines.attn_layout, &buffers)
@@ -250,26 +253,30 @@ impl DraftGpu {
         &self,
         pass: &mut wgpu::ComputePass<'_>,
         pipelines: &Pipelines,
-        batch: u32,
+        batch: &Batch,
     ) {
-        record_op(pass, pipelines, &self.features, batch);
-        record_pass(pass, &pipelines.norm, &self.feature_norm, 1, batch);
+        let tokens = batch.tokens;
+        record_op(pass, pipelines, &self.features, tokens);
+        record_pass(pass, &pipelines.norm, &self.feature_norm, 1, tokens);
+        let kv_heads = DRAFT_KV_HEADS as u32;
         for layer in &self.layers {
-            record_rows(pass, pipelines, &layer.qkv, self.kv_rows, batch);
-            record_pass(pass, &pipelines.qk, &layer.qk, DRAFT_KV_HEADS as u32, batch);
+            record_rows(pass, pipelines, &layer.qkv, self.kv_rows, tokens);
+            record_pass(pass, &pipelines.qk, &layer.qk, kv_heads, batch.rows());
         }
     }
 
-    /// Runs the layers on one block and leaves its hidden states ready for the output head.
-    pub(super) fn record_block(
+    /// Runs the layers on one block for each text and leaves the hidden states ready for
+    /// the output head.
+    pub(super) fn record_blocks(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
         pipelines: &Pipelines,
         silu: (&wgpu::BindGroup, u32),
+        blocks: &Batch,
     ) {
-        let batch = VERIFY_BATCH as u32;
+        let batch = blocks.tokens;
         let conv = |pass: &mut wgpu::ComputePass<'_>, bind| {
-            record_pass(pass, &self.conv, bind, self.hidden_groups, batch);
+            record_pass(pass, &self.conv, bind, self.hidden_groups, blocks.rows());
         };
         for layer in &self.layers {
             record_pass(pass, &pipelines.norm, &layer.attention_norm, 1, batch);
@@ -277,9 +284,9 @@ impl DraftGpu {
             conv(pass, &layer.attention_conv.before);
             record_op(pass, pipelines, &layer.qkv, batch);
             let qk_groups = self.num_heads + DRAFT_KV_HEADS as u32;
-            record_pass(pass, &pipelines.qk, &layer.qk, qk_groups, batch);
+            record_pass(pass, &pipelines.qk, &layer.qk, qk_groups, blocks.rows());
             self.attention
-                .record(pass, &layer.attention, self.num_heads, batch);
+                .record(pass, &layer.attention, self.num_heads, blocks);
             record_op(pass, pipelines, &layer.o_proj, batch);
             conv(pass, &layer.attention_conv.after);
             record_pass(pass, &pipelines.norm, &layer.mlp_norm, 1, batch);

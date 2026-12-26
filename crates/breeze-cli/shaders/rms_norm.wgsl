@@ -10,11 +10,6 @@ struct Params {
 @group(0) @binding(2) var<storage, read> residual_in: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> output: array<f32>;
 @group(0) @binding(4) var<uniform> params: Params;
-
-struct Batch {
-    position: u32,
-    count: u32,
-}
 @group(0) @binding(5) var<uniform> batch: Batch;
 
 var<workgroup> partials: array<f32, 256>;
@@ -29,7 +24,7 @@ fn rms_norm(
     @builtin(subgroup_invocation_id) lane: u32,
 ) {
     let width = params.n / 4u;
-    let base = (batch.count - grid.y + wg.y) * width;
+    let base = (batch.tokens - grid.y + wg.y) * width;
     var sum = 0.0;
     for (var i = tid; i < width; i += 256u) {
         let value = input[base + i];

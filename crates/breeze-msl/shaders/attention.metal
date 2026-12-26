@@ -16,15 +16,25 @@ struct Params {
     float scale;
 };
 
-struct Batch {
+// See batch.wgsl.
+struct Run {
     uint position;
+    uint row;
+    uint count;
+    uint tiles;
+};
+
+struct Batch {
     uint tokens;
     uint splits;
+    uint length;
+    uint padding;
+    Run runs[64];
 };
 
 // Each simdgroup scores eight queries that share their keys: eight tokens of
-// one head, or eight heads of a single token. The keys are split to fill the
-// GPU, and merge_attention adds up the partial sums.
+// one head, or eight heads of a token that makes up a run. The keys are split to
+// fill the GPU, and merge_attention adds up the partial sums.
 constant uint QUERIES = 8;
 constant uint TILE = 64;
 constant uint HEAD_DIM = 128;
@@ -44,11 +54,11 @@ struct Queries {
 };
 
 static Queries queries(uint unit, uint tile, constant Params &params, constant Batch &batch) {
-    const bool single = batch.tokens == 1;
+    const bool single = batch.length == 1;
     const uint units = single ? params.num_heads / QUERIES : params.num_heads;
     const uint outputs = (batch.tokens + QUERIES - 1) / QUERIES * QUERIES * params.q_dim;
     return {
-        tile * QUERIES,
+        batch.runs[tile].row,
         single ? unit * QUERIES : unit,
         single ? 0u : 1u,
         single ? 1u : 0u,
@@ -78,7 +88,6 @@ kernel void attention(
     device float *output [[buffer(4)]],
     constant Params &params [[buffer(5)]],
     constant Batch &batch [[buffer(6)]],
-    // Where the KV cache has each tile of the text.
     constant uint *tiles [[buffer(7)]],
     uint3 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
@@ -99,16 +108,17 @@ kernel void attention(
         sums[c] = make_filled_simdgroup_matrix<float, 8>(0.0f);
     }
 
-    const uint position = batch.position + own.token;
+    const Run run = batch.runs[group.y];
+    const uint position = run.position;
     const uint2 at = position + (pair * 2 + uint2(0, 1)) * own.token_step;
     // Draft tokens also see the tokens after them in their block.
-    const uint2 last = DRAFT ? position + QUERIES - 1 : at;
+    const uint2 last = DRAFT ? position + run.count - 1 : at;
     const uint first_block = (position + 1 - min(position + 1, params.window)) / 8;
     const uint blocks = (position + (QUERIES - 1) * own.token_step) / 8 + 1 - first_block;
     float2 total = 0.0f;
     for (uint i = blocks * group.z / batch.splits; i < blocks * (group.z + 1) / batch.splits; i++) {
         const uint first_key = (first_block + i) * 8;
-        const uint slot = (tiles[first_key / TILE] * TILE + first_key % TILE) % params.slots;
+        const uint slot = (tiles[run.tiles + first_key / TILE] * TILE + first_key % TILE) % params.slots;
         device const Cached4 *from_keys = keys + ((slot + r) * params.kv_dim + channels) / 4 + pair * 8;
         device const Cached4 *from_values = values + ((slot + pair * 2) * params.kv_dim + channels) / 4 + r * 4;
         // Loading everything first overlaps the loads with the products.
@@ -197,7 +207,12 @@ kernel void merge_attention(
     for (uint i = 0; i < 8; i++) {
         const uint odd = i % 2;
         const uint c = i / 2;
-        const uint token = own.token + (pair * 2 + odd) * own.token_step;
+        const uint index = (pair * 2 + odd) * own.token_step;
+        if (index >= batch.runs[group.y].count) {
+            // This row may belong to another text.
+            continue;
+        }
+        const uint token = own.token + index;
         const uint head = own.head + (pair * 2 + odd) * own.head_step;
         const uint channel = head * HEAD_DIM + simdgroup * 32 + c * 8 + r;
         float value = (i < 4 ? low[i] : high[i - 4]) / total[odd];
@@ -208,7 +223,9 @@ kernel void merge_attention(
         if (LANES) {
             // The order that lanes.wgsl describes.
             const uint block = head * HEAD_DIM + simdgroup * 32;
-            slot = batch.tokens == 1 ? block + r / 2 * 8 + c * 2 + r % 2 : (group.y * params.q_dim + block + lane) * 8 + i;
+            slot = batch.tokens == 1
+                ? block + r / 2 * 8 + c * 2 + r % 2
+                : (token / 8 * params.q_dim + block + r * 4 + token % 8 / 2) * 8 + c * 2 + token % 2;
         }
         output[slot] = value;
     }
