@@ -35,7 +35,7 @@ pub struct AttentionLayout {
     pub f16_cache: bool,
     /// Outputs follow the order of Q4_K projection inputs.
     pub lanes: bool,
-    /// All tokens of a batch see each other, and outputs are not gated.
+    /// All tokens of a run see each other, and outputs are not gated.
     pub draft: bool,
 }
 
@@ -43,9 +43,9 @@ pub struct AttentionLayout {
 /// entry `attention` leaves partial sums for the entry `merge_attention`.
 ///
 /// The pipelines must use the attention bind group layout. Heads must have 128
-/// channels, and each KV head must serve a multiple of 8 query heads unless every
-/// batch has several tokens. The KV cache must consist of tiles of 64 slots, and
-/// buffers must hold a multiple of 8 tokens. The output buffer also needs room for
+/// channels, and each KV head must serve a multiple of 8 query heads unless the runs
+/// of every batch have several tokens. The KV cache must consist of tiles of 64 slots,
+/// and buffers must hold a multiple of 8 tokens. The output buffer also needs room for
 /// 1,040 floats per eight queries and split. There must be at least one split.
 pub fn attention(
     device: &wgpu::Device,

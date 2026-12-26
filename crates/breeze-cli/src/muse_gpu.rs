@@ -46,10 +46,19 @@ const LANES_SOURCE: &str = include_str!("../shaders/lanes.wgsl");
 const Q4K_DECODE_SOURCE: &str = include_str!("../shaders/q4k_decode.wgsl");
 const PACK_SOURCE: &str = include_str!("../shaders/pack.wgsl");
 const AFFINE_SOURCE: &str = include_str!("../shaders/affine4.wgsl");
-const RMS_NORM_SOURCE: &str = include_str!("../shaders/rms_norm.wgsl");
+const RMS_NORM_SOURCE: &str = concat!(
+    include_str!("../shaders/batch.wgsl"),
+    include_str!("../shaders/rms_norm.wgsl")
+);
 const RMS_NORM_PAIR_SOURCE: &str = include_str!("../shaders/rms_norm_pair.wgsl");
-const QK_ROPE_KV_SOURCE: &str = include_str!("../shaders/qk_rope_kv.wgsl");
-const ATTENTION_SOURCE: &str = include_str!("../shaders/attention.wgsl");
+const QK_ROPE_KV_SOURCE: &str = concat!(
+    include_str!("../shaders/batch.wgsl"),
+    include_str!("../shaders/qk_rope_kv.wgsl")
+);
+const ATTENTION_SOURCE: &str = concat!(
+    include_str!("../shaders/batch.wgsl"),
+    include_str!("../shaders/attention.wgsl")
+);
 const SILU_MUL_SOURCE: &str = include_str!("../shaders/silu_mul.wgsl");
 
 struct ThreadWake {
@@ -413,6 +422,52 @@ struct Q4kPrompt {
     tile: wgpu::ComputePipeline,
 }
 
+/// The rows of one pass, see batch.wgsl.
+struct Batch {
+    tokens: u32,
+    /// The most tokens of a run.
+    length: u32,
+    /// Position, first row, number of tokens and start of the tile table.
+    runs: Vec<[u32; 4]>,
+}
+
+impl Batch {
+    /// Each text goes on with a number of tokens.
+    fn new(texts: &[(&MuseGpuState, usize)], length: u32) -> Self {
+        let mut runs = Vec::new();
+        let (mut tokens, mut tiles) = (0, 0);
+        for (state, count) in texts {
+            for start in (0..*count).step_by(length as usize) {
+                let count = (count - start).min(length as usize);
+                let run = [state.position + start, tokens + start, count, tiles];
+                runs.push(run.map(|value| value as u32));
+            }
+            tokens += count;
+            tiles += state.tiles.len();
+        }
+        Self {
+            tokens: tokens as u32,
+            length,
+            runs,
+        }
+    }
+
+    /// The rows of a dispatch that finds its tokens with batch.wgsl.
+    fn rows(&self) -> u32 {
+        self.runs.len() as u32 * self.length
+    }
+
+    /// Partial results of attention that keep all cores busy. Whole prompt tiles do so
+    /// without splitting, and their results must not depend on the batch size.
+    fn splits(&self) -> u32 {
+        if self.tokens < PROMPT_TILE as u32 {
+            160_u32.div_ceil(self.rows()).min(40)
+        } else {
+            1
+        }
+    }
+}
+
 struct Attention {
     score: wgpu::ComputePipeline,
     /// Adds up the partial results of attention.metal.
@@ -420,40 +475,29 @@ struct Attention {
 }
 
 impl Attention {
-    /// Partial results that keep all cores busy. Whole prompt tiles do so without
-    /// splitting, and their results must not depend on the batch size.
-    fn splits(batch: u32) -> u32 {
-        if batch == 1 {
-            40
-        } else if batch < PROMPT_TILE as u32 {
-            20_u32.div_ceil(batch.div_ceil(ATTENTION_TILE))
-        } else {
-            1
-        }
-    }
-
     fn record(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
         bind: &wgpu::BindGroup,
         heads: u32,
-        batch: u32,
+        batch: &Batch,
     ) {
         pass.set_bind_group(0, bind, &[]);
         pass.set_pipeline(&self.score);
         let Some(merge) = &self.merge else {
-            pass.dispatch_workgroups(heads, batch, 1);
+            pass.dispatch_workgroups(heads, batch.rows(), 1);
             return;
         };
         // A tile holds eight tokens of one head, or eight heads of one token.
-        let (columns, rows) = if batch == 1 {
-            (heads / ATTENTION_TILE, 1)
+        let columns = if batch.length == 1 {
+            heads / ATTENTION_TILE
         } else {
-            (heads, batch.div_ceil(ATTENTION_TILE))
+            heads
         };
-        pass.dispatch_workgroups(columns, rows, Self::splits(batch));
+        let runs = batch.runs.len() as u32;
+        pass.dispatch_workgroups(columns, runs, batch.splits());
         pass.set_pipeline(merge);
-        pass.dispatch_workgroups(columns, rows, 1);
+        pass.dispatch_workgroups(columns, runs, 1);
     }
 }
 
@@ -713,8 +757,8 @@ struct Shared {
     activated: wgpu::Buffer,
     down: wgpu::Buffer,
     logits: wgpu::Buffer,
-    position: wgpu::Buffer,
-    /// Where the KV cache has each tile of the text.
+    batch: wgpu::Buffer,
+    /// Where the KV cache has each tile of the texts.
     tiles: wgpu::Buffer,
     input_norm_params: wgpu::Buffer,
     post_norm_params: wgpu::Buffer,
@@ -868,17 +912,17 @@ impl GpuRunner {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_READ,
                 &[],
             ),
-            position: create_buffer(
+            batch: create_buffer(
                 &device,
                 &queue,
-                16,
+                16 + PREFILL_BATCH / ATTENTION_TILE as usize * 16,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                &uniform_bytes(&[0]),
+                &[],
             ),
             tiles: create_buffer(
                 &device,
                 &queue,
-                capacity.div_ceil(PROMPT_TILE) * 4,
+                capacity.div_ceil(PROMPT_TILE) * VERIFY_BATCH * 4,
                 storage_usage(),
                 &[],
             ),
@@ -925,7 +969,7 @@ impl GpuRunner {
                     binding(2, residual),
                     binding(3, output),
                     binding(4, params),
-                    binding(5, &shared.position),
+                    binding(5, &shared.batch),
                 ],
             )
         };
@@ -1166,7 +1210,7 @@ fn bind_heads(
         &keys,
         &values,
         &qk_params,
-        &shared.position,
+        &shared.batch,
         heads.qk_weights,
         &shared.tiles,
     ];
@@ -1177,7 +1221,7 @@ fn bind_heads(
         heads.qkv,
         &shared.attention,
         &attention_params,
-        &shared.position,
+        &shared.batch,
         &shared.tiles,
     ];
     let binds = [
@@ -1289,22 +1333,32 @@ impl GpuRunner {
         self.queue.submit(Some(encoder.finish()));
     }
 
-    fn write_batch(&self, hidden: &[u8], state: &MuseGpuState, batch: u32) {
-        let values = uniform_bytes(&[state.position as u32, batch, Attention::splits(batch)]);
-        let tiles = uniform_bytes(&state.tiles);
+    fn write_batch(&self, hidden: &[u8], texts: &[(&MuseGpuState, usize)], length: u32) -> Batch {
+        let batch = Batch::new(texts, length);
+        let head = [batch.tokens, batch.splits(), length, 0];
+        let values = uniform_bytes(&[&head[..], batch.runs.as_flattened()].concat());
+        let tiles = Vec::from_iter(texts.iter().map(|(state, _)| &state.tiles[..]));
+        let tiles = uniform_bytes(&tiles.concat());
         self.queue.write_buffer(&self.shared.hidden0, 0, hidden);
-        self.queue.write_buffer(&self.shared.position, 0, &values);
+        self.queue.write_buffer(&self.shared.batch, 0, &values);
         self.queue.write_buffer(&self.shared.tiles, 0, &tiles);
+        batch
     }
 
+    /// Goes on with one text, or with several that take a few tokens each.
     fn advance_hidden(
         &mut self,
         hidden: &[u8],
-        state: &MuseGpuState,
-        batch: u32,
+        texts: &[(&MuseGpuState, usize)],
         outputs: u32,
     ) -> Result<Vec<f32>, BackendError> {
-        self.write_batch(hidden, state, batch);
+        // Tokens of different texts have no keys in common, but heads of one token do.
+        let length = match texts {
+            [(_, 2..)] => ATTENTION_TILE,
+            _ => 1,
+        };
+        let rows = &self.write_batch(hidden, texts, length);
+        let batch = rows.tokens;
         let heads = self.num_heads as u32;
         let kv_heads = self.num_kv_heads as u32;
         let silu_groups = (self.intermediate as u32).div_ceil(256);
@@ -1326,12 +1380,12 @@ impl GpuRunner {
                     // Later positions only need the last layer's cached keys and values.
                     if outputs == 0 && is_last {
                         record_rows(pass, p, &layer.qkv, self.kv_rows, batch);
-                        record_pass(pass, &p.qk, &layer.qk, kv_heads, batch);
+                        record_pass(pass, &p.qk, &layer.qk, kv_heads, rows.rows());
                         return;
                     }
                     record_op(pass, p, &layer.qkv, batch);
-                    record_pass(pass, &p.qk, &layer.qk, heads + kv_heads, batch);
-                    p.attention.record(pass, &layer.attention, heads, batch);
+                    record_pass(pass, &p.qk, &layer.qk, heads + kv_heads, rows.rows());
+                    p.attention.record(pass, &layer.attention, heads, rows);
                     record_op(pass, p, &layer.o_proj, batch);
                     record_pass(pass, &p.norm_pair, &layer.attn_norms, 1, batch);
                     record_op(pass, p, &layer.mlp_gate_up, batch);
@@ -1348,7 +1402,7 @@ impl GpuRunner {
         }
         // The CPU reads the logits while the GPU prepares the next draft.
         if let Some(draft) = &self.draft {
-            self.submit(|pass| draft.record_context(pass, p, batch));
+            self.submit(|pass| draft.record_context(pass, p, rows));
         }
         if outputs == 0 {
             return Ok(Vec::new());
@@ -1356,22 +1410,22 @@ impl GpuRunner {
         self.read_logits(outputs)
     }
 
-    /// Runs the draft model on the embeddings of one block. Returns the logits
-    /// and the selector's gates.
+    /// Runs the draft model on the embeddings of one block for each text. Returns the
+    /// logits and the selector's gates.
     fn run_draft(
         &self,
         draft: &DraftGpu,
         hidden: &[u8],
-        state: &MuseGpuState,
+        texts: &[(&MuseGpuState, usize)],
     ) -> Result<(Vec<f32>, Vec<f32>), BackendError> {
-        let batch = VERIFY_BATCH as u32;
-        self.write_batch(hidden, state, batch);
+        let batch = self.write_batch(hidden, texts, ATTENTION_TILE);
         let silu_groups = (self.intermediate as u32).div_ceil(256);
         self.submit(|pass| {
-            draft.record_block(pass, &self.pipelines, (&self.silu_bind, silu_groups));
-            record_op(pass, &self.pipelines, &self.lm_head, batch);
+            let silu = (&self.silu_bind, silu_groups);
+            draft.record_blocks(pass, &self.pipelines, silu, &batch);
+            record_op(pass, &self.pipelines, &self.lm_head, batch.tokens);
         });
-        let logits = self.read_logits(batch)?;
+        let logits = self.read_logits(batch.tokens)?;
         Ok((logits, self.read(&draft.gates, draft.gates.size())?))
     }
 
@@ -1568,8 +1622,7 @@ impl MuseGpuModel {
                 .runner
                 .advance_hidden(
                     &hidden,
-                    state,
-                    tokens.len() as u32,
+                    &[(state, tokens.len())],
                     if last { outputs as u32 } else { 0 },
                 )
                 .map_err(|_| ModelError::InvalidState)?;
@@ -1611,7 +1664,7 @@ impl MuseGpuModel {
         let hidden = vec![0; self.config.hidden_size() * 4];
         let state = self.start()?;
         self.runner
-            .advance_hidden(&hidden, &state, 1, 1)
+            .advance_hidden(&hidden, &[(&state, 1)], 1)
             .map(|_| ())
             .map_err(|_| ModelError::InvalidState)
     }
@@ -1693,7 +1746,7 @@ impl Model for MuseGpuModel {
         }
         let (logits, gates) = self
             .runner
-            .run_draft(draft, &hidden, state)
+            .run_draft(draft, &hidden, &[(state, VERIFY_BATCH)])
             .map_err(|_| ModelError::InvalidState)?;
         draft.selector_weights.select(id, &logits, &gates, pick)
     }

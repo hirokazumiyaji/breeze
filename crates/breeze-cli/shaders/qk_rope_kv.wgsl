@@ -8,12 +8,6 @@ struct Params {
     rms_eps: f32,
 }
 
-struct Batch {
-    position: u32,
-    tokens: u32,
-    splits: u32,
-}
-
 @group(0) @binding(0) var<storage, read> qkv: array<f32>;
 @group(0) @binding(1) var<storage, read_write> q_out: array<f32>;
 @group(0) @binding(2) var<storage, read_write> keys: array<Cached>;
@@ -22,7 +16,6 @@ struct Batch {
 @group(0) @binding(5) var<uniform> batch: Batch;
 // One weight per query channel, then one per key channel.
 @group(0) @binding(6) var<storage, read> weights: array<f32>;
-// Where the KV cache has each tile of the text.
 @group(0) @binding(7) var<storage, read> tiles: array<u32>;
 
 const TILE: u32 = 64u;
@@ -59,13 +52,16 @@ fn qk_rope_kv(
     @builtin(subgroup_invocation_id) lane: u32,
     @builtin(subgroup_size) width: u32,
 ) {
+    let token = find_token(wg.y);
+    if (!token.exists) {
+        return;
+    }
     let dim = params.head_dim;
     let half = dim / 2u;
-    let position = batch.position + wg.y;
     // Each token has its keys first, then its values, then its queries.
     let kv_heads = params.kv_dim / dim;
     let is_q = wg.x >= kv_heads;
-    let base = wg.y * params.stride + select(wg.x, wg.x + kv_heads, is_q) * dim;
+    let base = token.row * params.stride + select(wg.x, wg.x + kv_heads, is_q) * dim;
     let step = min(width, 32u);
     var sum = 0.0;
     for (var i = lane; i < half; i += step) {
@@ -76,17 +72,18 @@ fn qk_rope_kv(
     let inv = 1.0 / sqrt(subgroupAdd(sum) / f32(dim) + params.rms_eps);
     let weight = select(dim, 0u, is_q);
     for (var i = tid; i < half; i += 32u) {
-        let rotation = rope_pair(i, dim, position, params.theta);
+        let rotation = rope_pair(i, dim, token.position, params.theta);
         let first = qkv[base + i] * inv * weights[weight + i];
         let second = qkv[base + i + half] * inv * weights[weight + i + half];
         let a = first * rotation.x - second * rotation.y;
         let b = second * rotation.x + first * rotation.y;
         if (is_q) {
-            let dst = wg.y * params.q_dim + (wg.x - kv_heads) * dim;
+            let dst = token.row * params.q_dim + (wg.x - kv_heads) * dim;
             q_out[dst + key_slot(i)] = a;
             q_out[dst + key_slot(i + half)] = b;
         } else {
-            let slot = (tiles[position / TILE] * TILE + position % TILE) % params.slots;
+            let tile = tiles[token.tiles + token.position / TILE];
+            let slot = (tile * TILE + token.position % TILE) % params.slots;
             let cache = slot * params.kv_dim + wg.x * dim;
             let v = base + params.kv_dim;
             values[cache + value_slot(i)] = Cached(qkv[v + i]);
