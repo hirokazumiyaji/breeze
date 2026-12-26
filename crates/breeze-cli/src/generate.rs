@@ -175,44 +175,6 @@ pub fn greedy_token(logits: &Logits) -> Result<u32, GenerateError> {
     greedy_token_masked(logits, logits.len())
 }
 
-/// Generate greedily from token IDs using the pure transition API.
-pub fn generate_greedy<M, S>(
-    model: &mut M,
-    state: &mut S,
-    prompt: &[u32],
-    max_tokens: usize,
-    stop_ids: &[u32],
-    cancel: &AtomicBool,
-) -> Result<Generated, GenerateError>
-where
-    M: Model<State = S>,
-    S: StateCursor,
-{
-    let required = state
-        .cursor()
-        .checked_add(prompt.len())
-        .and_then(|value| value.checked_add(max_tokens))
-        .ok_or(GenerateError::ContextOverflow)?;
-    if required > model.context_limit() {
-        return Err(GenerateError::ContextOverflow);
-    }
-    let (generated, _) = generate_timed(
-        model,
-        state,
-        Input {
-            started: Instant::now(),
-            prompt,
-            cached: 0,
-            sampling: &Sampling::GREEDY,
-        },
-        max_tokens,
-        stop_ids,
-        cancel,
-        None,
-    )?;
-    Ok(generated)
-}
-
 fn elapsed_ns(start: Instant, end: Instant) -> u64 {
     end.saturating_duration_since(start)
         .as_nanos()
@@ -235,18 +197,17 @@ fn build_timings(
     }
 }
 
-fn prompt_tail<'a, M: Model>(
-    model: &mut M,
-    state: &mut M::State,
+fn prompt_tail<'a>(
     mut prompt: &'a [u32],
     cancel: &AtomicBool,
+    mut prefill: impl FnMut(&[u32]) -> Result<(), ModelError>,
 ) -> Result<&'a [u32], GenerateError> {
     while next_batch(prompt.len()) < prompt.len() {
         if cancel.load(Ordering::SeqCst) {
             return Err(GenerateError::Cancelled);
         }
         let (batch, rest) = prompt.split_at(next_batch(prompt.len()));
-        model.prefill(state, batch)?;
+        prefill(batch)?;
         prompt = rest;
     }
     if cancel.load(Ordering::SeqCst) {
@@ -283,13 +244,12 @@ fn lookup(text: &[u32], limit: usize) -> (usize, Vec<u32>) {
 }
 
 fn generate_timed<M: Model>(
-    model: &mut M,
+    seat: &Seat<'_, M>,
     state: &mut M::State,
     input: Input<'_>,
     max_tokens: usize,
     stop_ids: &[u32],
-    cancel: &AtomicBool,
-    mut on_token: Option<&mut dyn FnMut(u32) -> bool>,
+    on_token: &mut dyn FnMut(u32) -> bool,
 ) -> Result<(Generated, GenerationTimings), GenerateError>
 where
     M::State: StateCursor,
@@ -302,17 +262,13 @@ where
     if input.prompt.is_empty() || max_tokens == 0 {
         return Err(GenerateError::InvalidInput);
     }
-    let tail = prompt_tail(model, state, suffix, cancel)?;
-    let sampling = input.sampling;
-    let mut reply = Reply::default();
-    let candidates = model.candidates(state, tail).map_err(greedy_error)?;
-    let mut next = reply.choose(sampling, &candidates, None);
+    let cancel = seat.cancel;
+    let tail = prompt_tail(suffix, cancel, |batch| seat.prefill(state, batch))?;
+    let mut reply = Reply::new(input.sampling);
+    let candidates = seat.candidates(state, tail).map_err(greedy_error)?;
+    let mut next = reply.choose(&candidates, None);
     let mut pending = Vec::new().into_iter();
-    let window = if on_token.is_some() {
-        model.verify_window()
-    } else {
-        0
-    };
+    let window = seat.worker.window;
     let prefill_end = Instant::now();
     let end = input.prompt.len() + max_tokens;
     let mut text = Vec::with_capacity(end);
@@ -327,13 +283,11 @@ where
         }
         text.push(next);
         first_token.get_or_insert_with(Instant::now);
-        if let Some(publish) = &mut on_token
-            && (!publish(next) || cancel.load(Ordering::SeqCst))
-        {
+        if !on_token(next) || cancel.load(Ordering::SeqCst) {
             return Err(GenerateError::Cancelled);
         }
         // Other requests may need the rest of the KV cache.
-        let end = end.min(model.context_limit());
+        let end = end.min(seat.limit());
         if text.len() == end {
             break None;
         }
@@ -344,8 +298,8 @@ where
             let (matched, mut ids) = lookup(&text, limit);
             let mut guesses = Vec::new();
             if matched < RELIABLE_MATCH && limit == window {
-                model.draft(state, next, &mut |candidates| {
-                    guesses.push(sampling.guess(candidates));
+                seat.draft(state, next, &mut |candidates| {
+                    guesses.push(reply.guess(candidates));
                     guesses[guesses.len() - 1].0
                 })?;
             }
@@ -354,21 +308,17 @@ where
                 ids.extend(guesses.iter().map(|(token, _)| token));
             }
             let mut guesses = guesses.iter();
-            let mut pick = |candidates: &[_]| reply.choose(sampling, candidates, guesses.next());
-            pending = model
+            let mut pick = |candidates: &[_]| reply.choose(candidates, guesses.next());
+            pending = seat
                 .verify(state, &ids, &mut pick)
                 .map_err(greedy_error)?
                 .into_iter();
             pending.next().ok_or(ModelError::InvalidState)?
         } else {
-            let candidates = model.candidates(state, &[next]).map_err(greedy_error)?;
-            reply.choose(sampling, &candidates, None)
+            let candidates = seat.candidates(state, &[next]).map_err(greedy_error)?;
+            reply.choose(&candidates, None)
         };
     };
-    // Only callers keeping the state need the terminal token committed.
-    if on_token.is_none() {
-        model.prefill(state, &[next])?;
-    }
     if cancel.load(Ordering::SeqCst) {
         return Err(GenerateError::Cancelled);
     }
@@ -450,7 +400,7 @@ pub fn generate_constrained_greedy<M: Model>(
     if prompt.is_empty() || max_tokens == 0 || force_limit > 32 {
         return Err(GenerateError::InvalidInput);
     }
-    let tail = prompt_tail(model, state, prompt, cancel)?;
+    let tail = prompt_tail(prompt, cancel, |batch| model.prefill(state, batch))?;
     let mut logits = model.advance(state, tail)?;
     let valid_count = model.valid_token_count();
     let mut tokens = Vec::with_capacity(max_tokens);
@@ -766,10 +716,7 @@ where
                 cached: state.cursor(),
                 sampling,
             };
-            let on_token = Some(on_token);
-            generate_timed(
-                &mut seat, &mut state, input, max_tokens, stop_ids, cancel, on_token,
-            )
+            generate_timed(&seat, &mut state, input, max_tokens, stop_ids, on_token)
         })();
         let result = match result {
             Err(_) if cancel.load(Ordering::SeqCst) => Err(GenerateError::Cancelled),
@@ -900,7 +847,7 @@ where
     /// Lets the model go on with these tokens of the text when it is the turn of this
     /// request. The call gets those that no other request has read.
     fn turn<T>(
-        &mut self,
+        &self,
         state: &mut M::State,
         ids: &[u32],
         call: impl FnOnce(&mut M, &mut M::State, &[u32]) -> Result<T, ModelError>,
@@ -931,13 +878,6 @@ where
         let Text { tokens, tiles } = requests.text(self.id);
         disk.save(&mut *model, tiles, self.held, tokens)
     }
-}
-
-impl<M: Model> Model for Seat<'_, M>
-where
-    M::State: StateCursor,
-{
-    type State = M::State;
 
     /// The state starts after what the cache has of the text.
     fn start(&mut self) -> Result<M::State, ModelError> {
@@ -957,24 +897,12 @@ where
         Ok(state)
     }
 
-    fn advance(&mut self, _: &mut M::State, _: &[u32]) -> Result<Logits, ModelError> {
-        Err(ModelError::Unsupported)
-    }
-
-    fn candidates(
-        &mut self,
-        state: &mut M::State,
-        ids: &[u32],
-    ) -> Result<Vec<Candidate>, ModelError> {
+    fn candidates(&self, state: &mut M::State, ids: &[u32]) -> Result<Vec<Candidate>, ModelError> {
         self.turn(state, ids, M::candidates)
     }
 
-    fn verify_window(&self) -> usize {
-        self.worker.window
-    }
-
     fn verify(
-        &mut self,
+        &self,
         state: &mut M::State,
         ids: &[u32],
         pick: &mut dyn FnMut(&[Candidate]) -> u32,
@@ -985,7 +913,7 @@ where
     }
 
     fn draft(
-        &mut self,
+        &self,
         state: &M::State,
         id: u32,
         pick: &mut dyn FnMut(&[Candidate]) -> u32,
@@ -993,23 +921,15 @@ where
         self.worker.lock_model()?.draft(state, id, pick)
     }
 
-    fn prefill(&mut self, state: &mut M::State, ids: &[u32]) -> Result<(), ModelError> {
+    fn prefill(&self, state: &mut M::State, ids: &[u32]) -> Result<(), ModelError> {
         self.turn(state, ids, |model, state, ids| match ids {
             [] => Ok(()),
             ids => model.prefill(state, ids),
         })
     }
 
-    fn checkpoint(&mut self, _: &M::State) -> Result<breeze_models::Checkpoint, ModelError> {
-        Err(ModelError::Unsupported)
-    }
-
-    fn restore(&mut self, _: &breeze_models::Checkpoint) -> Result<M::State, ModelError> {
-        Err(ModelError::Unsupported)
-    }
-
-    /// Changes while the request runs.
-    fn context_limit(&self) -> usize {
+    /// How many tokens the text may have. This changes while the request runs.
+    fn limit(&self) -> usize {
         lock(&self.worker.requests).limit(self.id)
     }
 }
