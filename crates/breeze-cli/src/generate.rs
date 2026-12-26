@@ -245,6 +245,7 @@ fn lookup(text: &[u32], limit: usize) -> (usize, Vec<u32>) {
 
 /// What a reply needs to go on in a pass.
 struct Round<S> {
+    request: u64,
     state: S,
     reply: Reply,
     /// The last token and guesses for the next ones. After the pass, the next ones.
@@ -326,6 +327,7 @@ where
     let tail = prompt_tail(suffix, cancel, |batch| seat.prefill(&mut state, batch))?;
     let candidates = seat.candidates(&mut state, tail).map_err(greedy_error)?;
     let mut round = Round {
+        request: seat.id,
         state,
         reply: Reply::new(input.sampling),
         ids: Vec::new(),
@@ -638,7 +640,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Runs the requests of several threads on one model.
 pub struct Worker<M: Model> {
     model: Mutex<M>,
-    requests: Mutex<Requests>,
+    requests: Mutex<Requests<Round<M::State>>>,
     /// Another request may be the next one.
     changed: Condvar,
     /// Held by one request at a time if they cannot share the KV cache of the model.
@@ -874,18 +876,23 @@ impl<M: Model> Seat<'_, M>
 where
     M::State: StateCursor,
 {
-    /// Waits until this request goes next and has room for a text of `end` tokens.
-    /// Returns its tiles and how many of its tokens the cache has.
-    fn wait(&self, end: usize) -> Result<(Vec<u32>, usize), ModelError> {
+    /// Waits until this request goes next and the function lets it. Returns nothing once a
+    /// pass with its reply has ended.
+    fn wait<T>(
+        &self,
+        mut go: impl FnMut(&mut Requests<Round<M::State>>, Instant) -> Option<T>,
+    ) -> Result<Option<T>, ModelError> {
         let Worker { changed, .. } = self.worker;
         let mut requests = lock(&self.worker.requests);
-        while !self.cancel.load(Ordering::SeqCst) {
+        // A pass needs the tiles of its texts until it ends.
+        while requests.writes(self.id) || !self.cancel.load(Ordering::SeqCst) {
             let now = Instant::now();
+            if requests.sends(self.id) {
+                return Ok(None);
+            }
             if requests.next(now) == Some(self.id) {
-                // Guesses go beyond the text.
-                if requests.extend(self.id, self.shared, end + self.worker.window) {
-                    let Text { tokens, tiles } = requests.text(self.id);
-                    return Ok((Vec::from(&tiles[..]), tokens.len()));
+                if let Some(turn) = go(&mut requests, now) {
+                    return Ok(Some(turn));
                 }
                 changed.notify_all();
             }
@@ -897,18 +904,55 @@ where
         Err(ModelError::InvalidState)
     }
 
-    /// Lets the reply go on in a pass.
+    /// Waits for the turn of this request and for room for a text of `end` tokens. Returns
+    /// its tiles and how many of its tokens the cache has.
+    fn room(&self, end: usize) -> Result<(Vec<u32>, usize), ModelError> {
+        self.come_back(None);
+        let room = self.wait(|requests, _| {
+            // Guesses go beyond the text.
+            let possible = requests.extend(self.id, self.shared, end + self.worker.window);
+            possible.then(|| {
+                let Text { tokens, tiles } = requests.text(self.id);
+                (Vec::from(&tiles[..]), tokens.len())
+            })
+        })?;
+        room.ok_or(ModelError::InvalidState)
+    }
+
+    fn come_back(&self, round: Option<Round<M::State>>) {
+        lock(&self.worker.requests).come_back(self.id, round);
+        self.worker.changed.notify_all();
+    }
+
+    /// Lets the reply go on in a pass with those of other requests. One of them runs it for
+    /// all.
     fn write(&self, round: Round<M::State>) -> Result<Round<M::State>, ModelError> {
-        let (tiles, read) = self.wait(round.state.cursor() + round.ids.len())?;
-        let mut rounds = [round];
-        rounds[0].state.resume(&tiles, read);
+        self.come_back(Some(round));
+        let gather = |requests: &mut Requests<Round<M::State>>, now| {
+            let mut rounds = requests.gather(self.id, self.worker.window, now);
+            for round in &mut rounds {
+                let Text { tokens, tiles } = requests.text(round.request);
+                round.state.resume(tiles, tokens.len());
+            }
+            (!rounds.is_empty()).then_some(rounds)
+        };
+        while let Some(rounds) = self.wait(gather)? {
+            self.pass(rounds)?;
+        }
+        let round = lock(&self.worker.requests).written(self.id);
+        round.ok_or(ModelError::InvalidState)
+    }
+
+    fn pass(&self, mut rounds: Vec<Round<M::State>>) -> Result<(), ModelError> {
         let mut model = self.worker.lock_model()?;
         let started = Instant::now();
         let read = write_together(&mut *model, &mut rounds)?;
         drop(model);
-        self.record(&read.concat(), started);
-        let [round] = rounds;
-        Ok(round)
+        let rounds = rounds.into_iter().zip(read);
+        let rounds = Vec::from_iter(rounds.map(|(round, read)| (round.request, round, read)));
+        lock(&self.worker.requests).deliver(rounds, started.elapsed(), Instant::now());
+        self.worker.changed.notify_all();
+        Ok(())
     }
 
     /// Lets the model go on with these tokens of the text when it is the turn of this
@@ -920,7 +964,7 @@ where
         call: impl FnOnce(&mut M, &mut M::State, &[u32]) -> Result<T, ModelError>,
     ) -> Result<T, ModelError> {
         let end = state.cursor() + ids.len();
-        let (tiles, read) = self.wait(end)?;
+        let (tiles, read) = self.room(end)?;
         let read = read.min(end);
         state.resume(&tiles, read);
         let ids = &ids[ids.len() - (end - read)..];
@@ -949,7 +993,7 @@ where
     /// The state starts after what the cache has of the text.
     fn start(&mut self) -> Result<M::State, ModelError> {
         let mut state = self.worker.lock_model()?.start()?;
-        let (tiles, held) = self.wait(0)?;
+        let (tiles, held) = self.room(0)?;
         self.held = held;
         let Some(disk) = &self.worker.disk else {
             state.resume(&tiles, held);
@@ -1005,6 +1049,7 @@ fn replies_share_a_pass_evenly() {
             // Only the draft model has the right guesses if it may guess better.
             let guess = if draft { 9 } else { 0 };
             Round {
+                request: 0,
                 state,
                 reply: Reply::new(&Sampling::GREEDY),
                 ids: vec![0, guess, guess, guess, guess, guess, guess, guess],
@@ -1048,6 +1093,8 @@ pub(crate) struct ScriptedModel<F> {
     shares: bool,
     /// How many tokens it has read.
     read: usize,
+    /// How many passes have written replies.
+    passes: usize,
 }
 
 #[cfg(test)]
@@ -1059,6 +1106,7 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
             slots: Vec::new(),
             shares: true,
             read: 0,
+            passes: 0,
         }
         .with_context(8192)
     }
@@ -1165,6 +1213,7 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
         pick: &mut dyn FnMut(usize, &[Candidate]) -> u32,
     ) -> Result<Vec<Vec<u32>>, ModelError> {
         assert!(texts.iter().map(|(_, ids)| ids.len()).sum::<usize>() <= self.verify_window());
+        self.passes += 1;
         let mut all = Vec::new();
         for (index, (state, ids)) in texts.iter_mut().enumerate() {
             let start = state.position;
@@ -1396,6 +1445,101 @@ fn a_short_request_does_not_wait_for_the_end_of_a_long_reply() {
         done.store(true, Ordering::SeqCst);
         assert_eq!(long.join().unwrap().err(), Some(GenerateError::Cancelled));
     });
+}
+
+#[test]
+fn replies_to_several_clients_are_written_together() {
+    let reply = |read: &[u32], _| (read[0]..).step_by(10).take(1000).collect();
+    let worker = Worker::new(ScriptedModel::new(reply));
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for client in 1..=4 {
+            let (worker, start, cancel) = (&worker, &start, AtomicBool::new(false));
+            scope.spawn(move || {
+                start.wait();
+                let result = worker.run(&[client; 100], 1000, &[], &cancel);
+                assert_eq!(result.unwrap().tokens, reply(&[client], 0));
+            });
+        }
+    });
+    // No guess is right, so each of them would need 1000 passes of its own.
+    let passes = worker.model().passes;
+    assert!(passes < 2000, "{passes}");
+}
+
+#[test]
+fn a_client_that_does_not_read_its_reply_does_not_hold_up_others() {
+    let worker = Worker::new(ScriptedModel::new(|_: &[u32], _| (0..1000).collect()));
+    let start = std::sync::Barrier::new(2);
+    let (done, other) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let (worker, start) = (&worker, &start);
+        scope.spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let result = worker.run_stream(&[8; 100], 1000, &[], &cancel, &mut |token| {
+                if token == 100 {
+                    start.wait();
+                }
+                true
+            });
+            done.send(result.is_ok())
+        });
+        start.wait();
+        // This request has written less, so it goes first and runs the passes of both.
+        let cancel = AtomicBool::new(false);
+        let result = worker.run_stream(&[7; 100], 500, &[], &cancel, &mut |token| {
+            token != 250 || other.recv_timeout(Duration::from_secs(4)) == Ok(true)
+        });
+        assert_eq!(result.unwrap().0.tokens.len(), 500);
+    });
+}
+
+#[test]
+fn a_request_does_not_end_while_its_reply_is_in_a_pass() {
+    let worker = Worker::new(ScriptedModel::new(|_: &[u32], _| (0..500).collect()));
+    // This one stays first after the turn that reads the prompt, so the reply waits for it.
+    let leader = lock(&worker.requests).start(0, 0);
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let reply = scope.spawn(|| worker.run(&[7; 10], 500, &[], &cancel));
+        let gather = || lock(&worker.requests).gather(leader, 8, Instant::now());
+        while gather().is_empty() {
+            std::thread::yield_now();
+        }
+        cancel.store(true, Ordering::SeqCst);
+        worker.changed.notify_all();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!reply.is_finished());
+        lock(&worker.requests).finish(leader, false, Instant::now());
+        worker.changed.notify_all();
+        let result = reply.join().unwrap();
+        assert_eq!(result.err(), Some(GenerateError::Cancelled));
+    });
+}
+
+#[test]
+fn a_pass_that_fails_ends_the_requests_in_it() {
+    let mut failed = 0;
+    for _ in 0..20 {
+        let worker = Worker::new(ScriptedModel::new(|read: &[u32], _| {
+            let reply = (0..500).map(|i| if i == read[0] { INVALID } else { i });
+            reply.collect()
+        }));
+        let start = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let clients = [250, 1000].map(|client| {
+                let (worker, start, cancel) = (&worker, &start, AtomicBool::new(false));
+                scope.spawn(move || {
+                    start.wait();
+                    worker.run(&[client; 100], 500, &[], &cancel)
+                })
+            });
+            clients.map(|client| client.join().unwrap().err())
+        });
+        assert!(results[0].is_some());
+        failed += i32::from(results[1].is_some());
+    }
+    assert!(failed > 0);
 }
 
 /// Adds a request that has read most of its prompt and does not go on.

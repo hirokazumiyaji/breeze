@@ -13,6 +13,9 @@ const MARGIN: usize = 1024;
 /// How long a text keeps its room after a reply if others use the model too. The next
 /// request of an agent goes on with it, and most tools need less time.
 const REST: Duration = Duration::from_secs(5);
+/// How long a pass waits for replies that the last one has brought on. They need about a
+/// millisecond to come back, and would otherwise wait for a pass of their own.
+const PATIENCE: Duration = Duration::from_millis(20);
 
 #[derive(Default)]
 pub(crate) struct Text {
@@ -21,8 +24,22 @@ pub(crate) struct Text {
     pub(crate) tiles: Vec<u32>,
 }
 
-struct Running {
+/// What a running request does.
+#[derive(PartialEq)]
+enum Phase {
+    /// It reads its prompt or waits for the model.
+    Waits,
+    /// Its reply is part of a pass that the thread of this request runs.
+    Writes(u64),
+    /// It sends the tokens that a pass has written until then.
+    Sends(Instant),
+}
+
+struct Running<R> {
     text: Text,
+    phase: Phase,
+    /// What its reply needs to go on in a pass, or what came out of the last one.
+    round: Option<R>,
     /// How many tokens its prompt has.
     prompt: usize,
     /// How many tiles the text gets, if necessary after other requests have ended.
@@ -37,7 +54,7 @@ struct Running {
 
 /// The requests that share a model, and the texts that share its KV cache. A tile
 /// that is part of several texts never changes.
-pub(crate) struct Requests {
+pub(crate) struct Requests<R> {
     tiles: usize,
     /// Texts of earlier requests. The least recently used one comes first.
     idle: Vec<Text>,
@@ -45,12 +62,12 @@ pub(crate) struct Requests {
     resting: Vec<(Instant, Text)>,
     /// How long they keep it.
     pub(crate) rest: Duration,
-    running: BTreeMap<u64, Running>,
+    running: BTreeMap<u64, Running<R>>,
     /// How long all requests have used the model.
     clock: Duration,
 }
 
-impl Requests {
+impl<R> Requests<R> {
     pub(crate) fn new(tiles: usize) -> Self {
         Self {
             tiles,
@@ -67,6 +84,8 @@ impl Requests {
         let id = self.running.last_key_value().map_or(0, |(id, _)| id + 1);
         let request = Running {
             text: Text::default(),
+            phase: Phase::Waits,
+            round: None,
             prompt,
             promised: (prompt + reply.min(REPLY)).div_ceil(PROMPT_TILE),
             longest: (prompt + reply).div_ceil(PROMPT_TILE),
@@ -81,7 +100,7 @@ impl Requests {
         &self.running[&id].text
     }
 
-    fn request(&mut self, id: u64) -> &mut Running {
+    fn request(&mut self, id: u64) -> &mut Running<R> {
         self.running
             .get_mut(&id)
             .expect("the request has not ended")
@@ -93,9 +112,79 @@ impl Requests {
             let (_, text) = self.resting.remove(0);
             self.release(text);
         }
-        let ready = self.running.iter().filter(|(_, request)| !request.paused);
-        let next = ready.rev().min_by_key(|(_, request)| request.due);
-        next.map(|(id, _)| *id)
+        self.queue(now).first().copied()
+    }
+
+    /// The requests that can go on, in the order in which they do.
+    fn queue(&self, now: Instant) -> Vec<u64> {
+        let ready = self.running.iter().rev().filter(|(_, request)| {
+            let late = matches!(request.phase, Phase::Sends(since) if since + PATIENCE <= now);
+            !request.paused && !late
+        });
+        let mut queue = Vec::from_iter(ready.map(|(id, _)| *id));
+        queue.sort_by_key(|id| self.running[id].due);
+        queue
+    }
+
+    /// The request waits for the model again. A reply that only needs its next tokens can go
+    /// on together with others.
+    pub(crate) fn come_back(&mut self, id: u64, round: Option<R>) {
+        let request = self.request(id);
+        request.phase = Phase::Waits;
+        request.round = round;
+    }
+
+    /// Takes the replies that go on in the next pass, which has this many rows and runs on
+    /// the thread of the leader. There are none yet if others are about to come back.
+    pub(crate) fn gather(&mut self, leader: u64, rows: usize, now: Instant) -> Vec<R> {
+        let mut rounds = Vec::new();
+        let queue = self.queue(now);
+        let waits = |id: &u64| self.running[id].phase == Phase::Waits;
+        if !queue.iter().all(waits) {
+            return rounds;
+        }
+        for id in queue {
+            let Running { text, round, .. } = &self.running[&id];
+            let end = text.tokens.len() + rows;
+            if round.is_some() && rounds.len() < rows && self.extend(id, &[], end) {
+                let request = self.request(id);
+                request.phase = Phase::Writes(leader);
+                rounds.extend(request.round.take());
+            }
+        }
+        rounds
+    }
+
+    /// Hands back the replies that a pass has brought on, with what the model has read for
+    /// each. They share the time that it took.
+    pub(crate) fn deliver(
+        &mut self,
+        rounds: Vec<(u64, R, Vec<u32>)>,
+        used: Duration,
+        now: Instant,
+    ) {
+        let used = used / rounds.len() as u32;
+        for (id, round, read) in rounds {
+            self.advance(id, &read, used);
+            let request = self.request(id);
+            request.phase = Phase::Sends(now);
+            request.round = Some(round);
+        }
+    }
+
+    /// Whether a pass goes on with the reply at the moment.
+    pub(crate) fn writes(&self, id: u64) -> bool {
+        matches!(self.running[&id].phase, Phase::Writes(_))
+    }
+
+    /// Whether the last pass of the reply has ended.
+    pub(crate) fn sends(&self, id: u64) -> bool {
+        matches!(self.running[&id].phase, Phase::Sends(_))
+    }
+
+    /// What a pass has made of a reply, after it has ended.
+    pub(crate) fn written(&mut self, id: u64) -> Option<R> {
+        self.request(id).round.take()
     }
 
     /// Adds to a text what the cache has of the prompt, and tiles for `end` tokens, but
@@ -238,6 +327,12 @@ impl Requests {
     /// Ends a request. Later ones can use its text if the cache is intact.
     pub(crate) fn finish(&mut self, id: u64, intact: bool, now: Instant) {
         let ended = self.running.remove(&id);
+        for request in self.running.values_mut() {
+            // The pass has failed.
+            if request.phase == Phase::Writes(id) {
+                request.phase = Phase::Sends(now);
+            }
+        }
         self.wake();
         match ended {
             Some(Running { mut text, .. }) if intact => {
@@ -264,10 +359,18 @@ impl Requests {
         self.wake();
     }
 
-    /// How long it takes until the next text has rested.
+    /// How long it takes until the next text has rested or a reply is late.
     pub(crate) fn pause(&self, now: Instant) -> Duration {
-        let next = self.resting.first();
-        next.map_or(self.rest, |(end, _)| *end - now)
+        let late = self
+            .running
+            .values()
+            .filter_map(|request| match request.phase {
+                Phase::Sends(since) => Some(since + PATIENCE),
+                _ => None,
+            });
+        let rested = self.resting.first().map(|(end, _)| *end);
+        let next = late.chain(rested).filter(|end| *end > now).min();
+        next.map_or(self.rest, |end| end - now)
     }
 
     fn resting(&self) -> impl Iterator<Item = &Text> {
@@ -288,7 +391,7 @@ impl Requests {
 }
 
 #[cfg(test)]
-impl Requests {
+impl<R> Requests<R> {
     /// How many requests wait for room.
     pub(crate) fn paused(&self) -> usize {
         let running = self.running.values();
@@ -301,6 +404,33 @@ mod tests {
     use super::*;
 
     const STEP: Duration = Duration::from_millis(1);
+
+    type Requests = super::Requests<u64>;
+
+    /// Adds requests whose replies can go on. The newest one goes first.
+    fn replies<const COUNT: usize>(requests: &mut Requests) -> [u64; COUNT] {
+        [(); COUNT].map(|()| {
+            let id = requests.start(0, 100);
+            requests.come_back(id, Some(id));
+            id
+        })
+    }
+
+    fn gather(requests: &mut Requests, rows: usize, now: Instant) -> Vec<u64> {
+        let leader = requests.next(now).unwrap();
+        requests.gather(leader, rows, now)
+    }
+
+    /// Ends a pass in which each of these replies got a token.
+    fn deliver(requests: &mut Requests, replies: &[u64], now: Instant) {
+        let rounds = replies.iter().map(|id| (*id, *id, vec![1]));
+        requests.deliver(rounds.collect(), STEP, now);
+    }
+
+    fn come_back(requests: &mut Requests, id: u64) {
+        let round = requests.written(id);
+        requests.come_back(id, round);
+    }
 
     /// Runs one request alone. Returns how many tokens of its text it did not read.
     fn run(requests: &mut Requests, text: &[u32]) -> usize {
@@ -443,6 +573,78 @@ mod tests {
             }
             assert!(share.contains(&turns), "{turns}");
         }
+    }
+
+    #[test]
+    fn replies_that_are_ready_go_on_together() {
+        let now = Instant::now();
+        let mut requests = Requests::new(1000);
+        let [first, second, third] = replies(&mut requests);
+        let prompt = requests.start(100, 10);
+        requests.advance(prompt, &[1; 50], STEP);
+        assert_eq!(gather(&mut requests, 8, now), [third, second, first]);
+    }
+
+    #[test]
+    fn a_pass_takes_the_replies_that_are_due_first() {
+        let now = Instant::now();
+        let mut requests = Requests::new(1000);
+        let ids: [u64; 5] = replies(&mut requests);
+        for pass in [[4, 3], [2, 1], [0, 4], [3, 2], [1, 0], [4, 3]] {
+            let pass = pass.map(|index| ids[index]);
+            assert_eq!(gather(&mut requests, 2, now), pass);
+            deliver(&mut requests, &pass, now);
+            pass.iter().for_each(|id| come_back(&mut requests, *id));
+        }
+        assert_eq!(requests.clock, 6 * STEP);
+    }
+
+    #[test]
+    fn a_pass_waits_for_the_replies_of_the_last_one_but_not_for_long() {
+        let now = Instant::now();
+        let mut requests = Requests::new(1000);
+        let [first, second] = replies(&mut requests);
+        assert_eq!(gather(&mut requests, 8, now), [second, first]);
+        // This one comes too late for the pass.
+        let [third] = replies(&mut requests);
+        assert_eq!(requests.next(now), Some(third));
+        assert!(gather(&mut requests, 8, now).is_empty());
+        deliver(&mut requests, &[second, first], now);
+        come_back(&mut requests, second);
+        assert!(gather(&mut requests, 8, now).is_empty());
+        assert_eq!(requests.pause(now + PATIENCE / 2), PATIENCE / 2);
+        assert_eq!(requests.pause(now + PATIENCE), REST);
+        assert_eq!(gather(&mut requests, 8, now + PATIENCE), [third, second]);
+    }
+
+    #[test]
+    fn a_reply_without_room_does_not_hold_up_the_others() {
+        let now = Instant::now();
+        let mut requests = Requests::new(20);
+        // Both may need twelve tiles.
+        let [first, second] = [(); 2].map(|()| requests.start(0, 12 * PROMPT_TILE));
+        for (id, end) in [(first, 8 * PROMPT_TILE), (second, 10 * PROMPT_TILE)] {
+            assert!(requests.extend(id, &[], end));
+            requests.advance(id, &vec![1; end], STEP);
+            requests.come_back(id, Some(id));
+        }
+        assert_eq!(requests.next(now), Some(first));
+        assert_eq!(gather(&mut requests, 8, now), [second]);
+        assert_eq!(requests.paused(), 1);
+        requests.finish(second, true, now);
+        assert_eq!(gather(&mut requests, 8, now + REST), [first]);
+    }
+
+    #[test]
+    fn a_pass_that_fails_leaves_its_replies_nothing() {
+        let now = Instant::now();
+        let mut requests = Requests::new(1000);
+        let [follower, leader] = replies(&mut requests);
+        assert_eq!(gather(&mut requests, 8, now), [leader, follower]);
+        assert!(requests.writes(follower));
+        requests.finish(leader, false, now);
+        assert!(!requests.writes(follower));
+        assert!(requests.written(follower).is_none());
     }
 
     #[test]
