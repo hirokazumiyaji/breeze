@@ -202,6 +202,18 @@ pub struct RequestMessage {
     pub tool_call_id: Option<String>,
 }
 
+impl RequestMessage {
+    pub(crate) fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct ChatRequest {
     pub model: String,
@@ -385,11 +397,35 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
-fn invalid(param: &str, message: &str) -> ApiError {
+pub(crate) fn invalid(param: &str, message: &str) -> ApiError {
     ApiError::new(400, "invalid_request_error", message).with_param(param)
 }
 
-fn number(
+pub(crate) fn positive(
+    fields: &BTreeMap<String, JsonValue>,
+    name: &str,
+) -> Result<Option<usize>, ApiError> {
+    let Some(value) = fields.get(name) else {
+        return Ok(None);
+    };
+    match value.as_u64() {
+        Some(number) if number > 0 => Ok(Some(number as usize)),
+        _ => Err(invalid(name, &format!("{name} must be a positive integer"))),
+    }
+}
+
+pub(crate) fn flag(
+    fields: &BTreeMap<String, JsonValue>,
+    name: &str,
+    default: bool,
+) -> Result<bool, ApiError> {
+    fields.get(name).map_or(Ok(default), |value| {
+        let message = format!("{name} must be boolean");
+        value.as_bool().ok_or_else(|| invalid(name, &message))
+    })
+}
+
+pub(crate) fn number(
     fields: &BTreeMap<String, JsonValue>,
     name: &str,
     highest: f32,
@@ -411,7 +447,7 @@ fn number(
 }
 
 /// Remove a member of an object.
-fn take(object: &mut OrderedJson, name: &str) -> Option<OrderedJson> {
+pub(crate) fn take(object: &mut OrderedJson, name: &str) -> Option<OrderedJson> {
     let OrderedJson::Object(pairs) = object else {
         return None;
     };
@@ -473,11 +509,21 @@ fn content_text(content: Option<&JsonValue>) -> Option<String> {
     }
 }
 
-pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest, ApiError> {
+pub(crate) fn read_body(body: &[u8]) -> Result<OrderedJson, ApiError> {
     let text = std::str::from_utf8(body)
         .map_err(|_| ApiError::new(400, "invalid_request_error", "body is not UTF-8"))?;
-    let mut parsed = OrderedJson::parse(text)
-        .map_err(|_| ApiError::new(400, "invalid_request_error", "invalid JSON"))?;
+    OrderedJson::parse(text)
+        .map_err(|_| ApiError::new(400, "invalid_request_error", "invalid JSON"))
+}
+
+pub(crate) fn fields_of(body: OrderedJson) -> Result<BTreeMap<String, JsonValue>, ApiError> {
+    body.into_value()
+        .into_object()
+        .ok_or_else(|| ApiError::new(400, "invalid_request_error", "body must be an object"))
+}
+
+pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest, ApiError> {
+    let mut parsed = read_body(body)?;
     // The model sees the members of a schema in the order of the client.
     let mut tools = match take(&mut parsed, "tools") {
         None | Some(OrderedJson::Null) => Vec::new(),
@@ -488,10 +534,7 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
             .ok_or_else(|| invalid("tools", "tools must be functions"))?,
         Some(_) => return Err(invalid("tools", "tools must be a list")),
     };
-    let fields = parsed
-        .into_value()
-        .into_object()
-        .ok_or_else(|| ApiError::new(400, "invalid_request_error", "body must be an object"))?;
+    let fields = fields_of(parsed)?;
     for key in fields.keys() {
         if !matches!(
             key.as_str(),
@@ -552,31 +595,7 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
     } else {
         "max_tokens"
     };
-    let max_tokens = match fields
-        .get("max_tokens")
-        .or_else(|| fields.get("max_completion_tokens"))
-    {
-        Some(JsonValue::Number(value)) => {
-            let limit = value.parse::<usize>().ok().filter(|value| *value > 0);
-            Some(limit.ok_or_else(|| {
-                ApiError::new(
-                    400,
-                    "invalid_request_error",
-                    format!("{token_limit_field} must be a positive integer"),
-                )
-                .with_param(token_limit_field)
-            })?)
-        }
-        Some(_) => {
-            return Err(ApiError::new(
-                400,
-                "invalid_request_error",
-                format!("{token_limit_field} must be a number"),
-            )
-            .with_param(token_limit_field));
-        }
-        None => None,
-    };
+    let max_tokens = positive(&fields, token_limit_field)?;
     let reasoning_effort = match fields.get("reasoning_effort") {
         Some(JsonValue::String(effort)) => Some(effort.to_string()),
         Some(_) => {
@@ -608,34 +627,9 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
             Some(name.to_string())
         }
     };
-    let parallel_tool_calls = match fields.get("parallel_tool_calls") {
-        None => true,
-        Some(value) => value
-            .as_bool()
-            .ok_or_else(|| invalid("parallel_tool_calls", "parallel_tool_calls must be boolean"))?,
-    };
-    let stream = match fields.get("stream") {
-        Some(JsonValue::Bool(value)) => *value,
-        Some(_) => {
-            return Err(
-                ApiError::new(400, "invalid_request_error", "stream must be boolean")
-                    .with_param("stream"),
-            );
-        }
-        None => false,
-    };
-    let diagnostics = match fields.get("breeze_diagnostics") {
-        Some(JsonValue::Bool(value)) => *value,
-        Some(_) => {
-            return Err(ApiError::new(
-                400,
-                "invalid_request_error",
-                "breeze_diagnostics must be boolean",
-            )
-            .with_param("breeze_diagnostics"));
-        }
-        None => false,
-    };
+    let parallel_tool_calls = flag(&fields, "parallel_tool_calls", true)?;
+    let stream = flag(&fields, "stream", false)?;
+    let diagnostics = flag(&fields, "breeze_diagnostics", false)?;
     let messages = match fields.get("messages") {
         Some(JsonValue::Array(items)) if !items.is_empty() => items,
         _ => {

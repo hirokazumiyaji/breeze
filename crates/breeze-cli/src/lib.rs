@@ -14,6 +14,8 @@ pub mod grammar;
 pub mod hardware;
 pub mod json;
 pub mod linear;
+#[cfg(feature = "serve")]
+pub mod messages;
 pub mod muse_backend;
 #[cfg(target_os = "macos")]
 pub mod muse_cache;
