@@ -220,7 +220,7 @@ struct Input<'a> {
     started: Instant,
     prompt: &'a [u32],
     cached: usize,
-    sampling: &'a Sampling,
+    reply: Reply,
 }
 
 /// Finds the latest copy of the longest possible end of `text`. Returns how many
@@ -329,7 +329,7 @@ where
     let mut round = Round {
         request: seat.id,
         state,
-        reply: Reply::new(input.sampling),
+        reply: input.reply,
         ids: Vec::new(),
         draft: false,
     };
@@ -734,8 +734,8 @@ where
         cancel: &AtomicBool,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Generated, GenerationTimings), GenerateError> {
-        let sampling = &Sampling::GREEDY;
-        self.run_sampled(prompt, max_tokens, stop_ids, sampling, cancel, on_token)
+        let reply = Reply::new(&Sampling::GREEDY);
+        self.run_sampled(prompt, max_tokens, stop_ids, reply, cancel, on_token)
     }
 
     pub fn run_sampled(
@@ -743,7 +743,7 @@ where
         prompt: &[u32],
         max_tokens: usize,
         stop_ids: &[u32],
-        sampling: &Sampling,
+        reply: Reply,
         cancel: &AtomicBool,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Generated, GenerationTimings), GenerateError> {
@@ -769,7 +769,7 @@ where
                 started,
                 prompt,
                 cached: state.cursor(),
-                sampling,
+                reply,
             };
             generate_timed(&seat, state, input, max_tokens, stop_ids, on_token)
         })();
@@ -797,25 +797,25 @@ where
         tokenizer: &MuseTokenizer,
         prompt: &[u32],
         max_tokens: usize,
-        sampling: &Sampling,
+        reply: Reply,
         cancel: &AtomicBool,
         mut emit: impl FnMut(ReplyText) -> bool,
     ) -> Result<(Generated, GenerationTimings), GenerateError> {
         let failed = |error: MuseTokenizerError| GenerateError::Decode(error.to_string());
-        let mut reply = ReplyDecoder::new(tokenizer);
+        let mut decoder = ReplyDecoder::new(tokenizer);
         // The prompt opens the first message.
         let header = prompt.rsplit(|id| *id == MUSE_START_ID).next();
         for id in header.into_iter().flatten() {
-            reply.step(*id).map_err(failed)?;
+            decoder.step(*id).map_err(failed)?;
         }
         let mut decode_error = None;
         let result = self.run_sampled(
             prompt,
             max_tokens,
             &stop_token_ids().map(|token| token.value()),
-            sampling,
+            reply,
             cancel,
-            &mut |token| match reply.step(token) {
+            &mut |token| match decoder.step(token) {
                 Ok(text) => text.is_none_or(&mut emit),
                 Err(error) => {
                     decode_error = Some(error);
@@ -827,7 +827,7 @@ where
             return Err(failed(error));
         }
         let (generated, timings) = result?;
-        let tail = reply
+        let tail = decoder
             .finish(generated.finish_reason == FinishReason::Stop)
             .map_err(failed)?;
         if !tail.is_none_or(emit) {
@@ -1324,7 +1324,8 @@ fn guesses_save_work_without_changing_what_is_likely() {
         top_p: 1.0,
     };
     let cancel = AtomicBool::new(false);
-    let result = worker.run_sampled(&[7], 8000, &[], &sampling, &cancel, &mut |_| true);
+    let reply = Reply::new(&sampling);
+    let result = worker.run_sampled(&[7], 8000, &[], reply, &cancel, &mut |_| true);
     let tokens = result.unwrap().0.tokens;
     let even = tokens.iter().filter(|token| **token % 2 == 0).count();
     assert!((3600..4400).contains(&even), "{even}");

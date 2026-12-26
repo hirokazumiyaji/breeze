@@ -18,7 +18,7 @@ use crate::muse_backend::{is_muse_model, load_muse};
 use crate::muse_gguf::recommended_sampling;
 use crate::muse_tokenizer::{MuseTokenizer, ReasoningEffort, ReplyText};
 use crate::options::parse_options;
-use crate::sampling::Sampling;
+use crate::sampling::{Reply, Sampling};
 use crate::tokenizer::{Message, TokenId, Utf8Decoder, encode_chat, stop_token_ids};
 
 const RUN_USAGE: &str = "\
@@ -356,7 +356,7 @@ where
             tokenizer,
             &prompt,
             arguments.max_tokens,
-            sampling,
+            Reply::new(sampling),
             &cancel,
             |text| {
                 let written = match text {

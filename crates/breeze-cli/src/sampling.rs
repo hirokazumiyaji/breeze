@@ -2,6 +2,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::vec::IntoIter;
 
 use breeze_models::Candidate;
 
@@ -59,6 +60,10 @@ pub struct Reply {
     tokens: Vec<u32>,
     /// How unlikely the model found each token, as the negative logarithm of its share.
     doubts: Vec<f32>,
+    /// The header of each call that the reply may contain, and the tokens that follow it.
+    calls: Vec<[Vec<u32>; 2]>,
+    /// The tokens that come next, whatever the model wants.
+    due: IntoIter<u32>,
 }
 
 impl Reply {
@@ -67,6 +72,15 @@ impl Reply {
             sampling: Sampling { temperature, top_p },
             tokens: Vec::new(),
             doubts: Vec::new(),
+            calls: Vec::new(),
+            due: Vec::new().into_iter(),
+        }
+    }
+
+    pub fn with_calls(sampling: &Sampling, calls: Vec<[Vec<u32>; 2]>) -> Self {
+        Self {
+            calls,
+            ..Self::new(sampling)
         }
     }
 
@@ -95,9 +109,16 @@ impl Reply {
             }
             candidates.sort_by(|(a, _), (b, _)| b.total_cmp(a));
         }
-        let token = self.sampling.pick(&candidates, guess);
+        let pick = || self.sampling.pick(&candidates, guess);
+        let token = self.due.next().unwrap_or_else(pick);
         self.doubts.push(-share_of(&shares, token).ln());
         self.tokens.push(token);
+        // Muse sometimes gets the beginning of a call wrong, although its header names the
+        // function. The agent would lose that call.
+        let mut calls = self.calls.iter();
+        if let Some([_, start]) = calls.find(|[header, _]| self.tokens.ends_with(header)) {
+            self.due = Vec::from(&start[..]).into_iter();
+        }
         token
     }
 }
@@ -206,6 +227,15 @@ fn guesses_do_not_change_how_often_tokens_are_taken() {
             assert!((found - share).abs() < 0.005, "{found} instead of {share}");
         }
     }
+}
+
+#[test]
+fn a_call_begins_as_its_header_says() {
+    let calls = vec![[vec![3, 4], vec![5, 6]], [vec![3, 7], vec![8]]];
+    let mut reply = Reply::with_calls(&Sampling::GREEDY, calls);
+    let mut choose = |token| reply.choose(&[(1.0, token), (0.0, 0)], None);
+    let wanted = [3, 4, 1, 1, 1, 4, 3, 7, 1, 1];
+    assert_eq!(wanted.map(&mut choose), [3, 4, 5, 6, 1, 4, 3, 7, 8, 1]);
 }
 
 #[test]
