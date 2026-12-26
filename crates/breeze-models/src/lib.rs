@@ -179,10 +179,15 @@ pub trait Model {
         Err(ModelError::Unsupported)
     }
 
-    /// Guess the tokens after `id`, which the next step commits. Without a draft
-    /// model there is no result. Otherwise it starts with `id`.
-    fn draft(&mut self, _state: &Self::State, _id: u32) -> Result<Option<Vec<u32>>, ModelError> {
-        Ok(None)
+    /// Guess the tokens after `id`, which the next step commits. `pick` chooses each
+    /// guess from its candidates. Without a draft model there are none.
+    fn draft(
+        &mut self,
+        _state: &Self::State,
+        _id: u32,
+        _pick: &mut dyn FnMut(&[Candidate]) -> u32,
+    ) -> Result<(), ModelError> {
+        Ok(())
     }
 
     /// Commit input positions whose predictions will be discarded.

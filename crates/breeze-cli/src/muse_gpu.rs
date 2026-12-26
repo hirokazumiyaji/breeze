@@ -1674,9 +1674,14 @@ impl Model for MuseGpuModel {
         Ok(chosen)
     }
 
-    fn draft(&mut self, state: &Self::State, id: u32) -> Result<Option<Vec<u32>>, ModelError> {
+    fn draft(
+        &mut self,
+        state: &Self::State,
+        id: u32,
+        pick: &mut dyn FnMut(&[Candidate]) -> u32,
+    ) -> Result<(), ModelError> {
         let Some(draft) = &self.runner.draft else {
-            return Ok(None);
+            return Ok(());
         };
         let width = self.config.hidden_size();
         let mut hidden = Vec::with_capacity(VERIFY_BATCH * width * 4);
@@ -1690,8 +1695,7 @@ impl Model for MuseGpuModel {
             .runner
             .run_draft(draft, &hidden, state)
             .map_err(|_| ModelError::InvalidState)?;
-        let guesses = draft.selector_weights.select(id, &logits, &gates)?;
-        Ok(Some(guesses))
+        draft.selector_weights.select(id, &logits, &gates, pick)
     }
 
     fn cache_tiles(&self) -> usize {

@@ -303,8 +303,8 @@ where
         return Err(GenerateError::InvalidInput);
     }
     let tail = prompt_tail(model, state, suffix, cancel)?;
-    let mut pick = |candidates: &[Candidate]| input.sampling.pick(candidates);
-    let mut next = pick(&model.candidates(state, tail).map_err(greedy_error)?);
+    let sampling = input.sampling;
+    let mut next = sampling.pick(&model.candidates(state, tail).map_err(greedy_error)?, None);
     let mut pending = Vec::new().into_iter();
     let window = if on_token.is_some() {
         model.verify_window()
@@ -339,19 +339,28 @@ where
         next = if let Some(token) = pending.next() {
             token
         } else if limit > 1 {
-            let (matched, copied) = lookup(&text, limit);
-            let guesses = if matched < RELIABLE_MATCH && limit == window {
-                model.draft(state, next)?
-            } else {
-                None
-            };
+            let (matched, mut ids) = lookup(&text, limit);
+            let mut guesses = Vec::new();
+            if matched < RELIABLE_MATCH && limit == window {
+                model.draft(state, next, &mut |candidates| {
+                    guesses.push(sampling.guess(candidates));
+                    guesses[guesses.len() - 1].0
+                })?;
+            }
+            if !guesses.is_empty() {
+                ids.truncate(1);
+                ids.extend(guesses.iter().map(|(token, _)| token));
+            }
+            let mut guesses = guesses.iter();
+            let mut pick = |candidates: &[_]| sampling.pick(candidates, guesses.next());
             pending = model
-                .verify(state, &guesses.unwrap_or(copied), &mut pick)
+                .verify(state, &ids, &mut pick)
                 .map_err(greedy_error)?
                 .into_iter();
             pending.next().ok_or(ModelError::InvalidState)?
         } else {
-            pick(&model.candidates(state, &[next]).map_err(greedy_error)?)
+            let candidates = model.candidates(state, &[next]).map_err(greedy_error)?;
+            sampling.pick(&candidates, None)
         };
     };
     // Only callers keeping the state need the terminal token committed.
@@ -973,8 +982,13 @@ where
         })
     }
 
-    fn draft(&mut self, state: &M::State, id: u32) -> Result<Option<Vec<u32>>, ModelError> {
-        self.worker.lock_model()?.draft(state, id)
+    fn draft(
+        &mut self,
+        state: &M::State,
+        id: u32,
+        pick: &mut dyn FnMut(&[Candidate]) -> u32,
+    ) -> Result<(), ModelError> {
+        self.worker.lock_model()?.draft(state, id, pick)
     }
 
     fn prefill(&mut self, state: &mut M::State, ids: &[u32]) -> Result<(), ModelError> {
@@ -1010,6 +1024,10 @@ fn lookup_copies_the_latest_text_after_the_longest_match() {
 /// A token that `ScriptedModel` refuses.
 #[cfg(test)]
 pub(crate) const INVALID: u32 = u32::MAX;
+
+/// Stands for any of 64 tokens in the reply of `ScriptedModel`.
+#[cfg(test)]
+const ANY: u32 = u32::MAX - 1;
 
 #[cfg(test)]
 thread_local! {
@@ -1072,13 +1090,15 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
         text
     }
 
-    fn next(&mut self, state: &mut ScriptedState) -> u32 {
+    fn next(&mut self, state: &mut ScriptedState) -> Vec<Candidate> {
         if state.reply.is_none() {
             let text = self.text(state);
             state.reply = Some((self.script)(&text, text.len() - state.read).into_iter());
         }
-        let reply = state.reply.as_mut().and_then(Iterator::next);
-        reply.unwrap_or(MUSE_EOT_ID)
+        match state.reply.as_mut().and_then(Iterator::next) {
+            Some(ANY) => (0..64).map(|token| (0.0, token)).collect(),
+            token => vec![(0.0, token.unwrap_or(MUSE_EOT_ID))],
+        }
     }
 }
 
@@ -1129,7 +1149,7 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
         ids: &[u32],
     ) -> Result<Vec<Candidate>, ModelError> {
         self.prefill(state, ids)?;
-        Ok(vec![(0.0, self.next(state))])
+        Ok(self.next(state))
     }
 
     fn verify_window(&self) -> usize {
@@ -1147,7 +1167,7 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
         let mut chosen = Vec::new();
         for i in 1..=ids.len() {
             state.position = start + i;
-            chosen.push(pick(&[(0.0, self.next(state))]));
+            chosen.push(pick(&self.next(state)));
             if chosen.last() != ids.get(i) {
                 break;
             }
@@ -1156,10 +1176,21 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
         Ok(chosen)
     }
 
-    /// A draft model writes to the slots after the text.
-    fn draft(&mut self, state: &ScriptedState, _: u32) -> Result<Option<Vec<u32>>, ModelError> {
+    /// Guesses even tokens three times as often as odd ones.
+    fn draft(
+        &mut self,
+        state: &ScriptedState,
+        _: u32,
+        pick: &mut dyn FnMut(&[Candidate]) -> u32,
+    ) -> Result<(), ModelError> {
+        // A draft model writes to the slots after the text.
         assert!(state.position + self.verify_window() <= state.tiles.len() * PROMPT_TILE);
-        Ok(None)
+        let score = |token| if token % 2 == 0 { 3_f32.ln() } else { 0.0 };
+        let candidates: Vec<Candidate> = (0..64).map(|token| (score(token), token)).collect();
+        for _ in 1..self.verify_window() {
+            pick(&candidates);
+        }
+        Ok(())
     }
 
     fn prefill(&mut self, state: &mut ScriptedState, ids: &[u32]) -> Result<(), ModelError> {
@@ -1224,6 +1255,23 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Worker<ScriptedModel<F>> {
         let result = self.run_stream(prompt, limit, &[], &cancel, &mut |_| true);
         result.unwrap().1.cached_prompt_tokens
     }
+}
+
+#[test]
+fn guesses_save_work_without_changing_what_is_likely() {
+    let worker = Worker::new(ScriptedModel::new(|_: &[u32], _| vec![ANY; 8000]));
+    let sampling = Sampling {
+        temperature: 1.0,
+        top_p: 1.0,
+    };
+    let cancel = AtomicBool::new(false);
+    let result = worker.run_sampled(&[7], 8000, &[], &sampling, &cancel, &mut |_| true);
+    let tokens = result.unwrap().0.tokens;
+    let even = tokens.iter().filter(|token| **token % 2 == 0).count();
+    assert!((3600..4400).contains(&even), "{even}");
+    // Three of four guesses are right, which makes 3.6 tokens per batch of eight.
+    let read = worker.lock_model().unwrap().read;
+    assert!((16_000..20_000).contains(&read), "{read}");
 }
 
 #[test]
