@@ -243,9 +243,69 @@ fn lookup(text: &[u32], limit: usize) -> (usize, Vec<u32>) {
     (longest, guesses.copied().collect())
 }
 
+/// What a reply needs to go on in a pass.
+struct Round<S> {
+    state: S,
+    reply: Reply,
+    /// The last token and guesses for the next ones. After the pass, the next ones.
+    ids: Vec<u32>,
+    /// The draft model may guess better.
+    draft: bool,
+}
+
+/// Lets several replies go on in one pass, which they share evenly. Returns what the model
+/// has read for each.
+fn write_together<M: Model>(
+    model: &mut M,
+    rounds: &mut [Round<M::State>],
+) -> Result<Vec<Vec<u32>>, ModelError> {
+    let count = rounds.len();
+    let mut guesses = Vec::from_iter(rounds.iter().map(|_| Vec::new()));
+    let mut drafts = Vec::new();
+    for (index, round) in rounds.iter_mut().enumerate() {
+        let share = (model.verify_window() + count - 1 - index) / count;
+        round.ids.truncate(share);
+        if round.draft && share > 1 {
+            drafts.push((index, share));
+        }
+    }
+    if !drafts.is_empty() {
+        let texts = drafts.iter().map(|(index, share)| {
+            let round = &rounds[*index];
+            (&round.state, round.ids[0], *share)
+        });
+        model.draft(&Vec::from_iter(texts), &mut |text, candidates| {
+            let (index, _) = drafts[text];
+            let guess = rounds[index].reply.guess(candidates);
+            let token = guess.0;
+            guesses[index].push(guess);
+            token
+        })?;
+    }
+    let mut texts = Vec::new();
+    let mut replies = Vec::new();
+    for (round, guesses) in rounds.iter_mut().zip(&guesses) {
+        if !guesses.is_empty() {
+            round.ids.truncate(1);
+            round.ids.extend(guesses.iter().map(|(token, _)| token));
+        }
+        texts.push((&mut round.state, &round.ids[..]));
+        replies.push((&mut round.reply, guesses.iter()));
+    }
+    let chosen = model.verify(&mut texts, &mut |text, candidates| {
+        let (reply, guesses) = &mut replies[text];
+        reply.choose(candidates, guesses.next())
+    })?;
+    let read = rounds.iter_mut().zip(chosen).map(|(round, chosen)| {
+        round.ids.truncate(chosen.len());
+        std::mem::replace(&mut round.ids, chosen)
+    });
+    Ok(read.collect())
+}
+
 fn generate_timed<M: Model>(
     seat: &Seat<'_, M>,
-    state: &mut M::State,
+    mut state: M::State,
     input: Input<'_>,
     max_tokens: usize,
     stop_ids: &[u32],
@@ -263,10 +323,15 @@ where
         return Err(GenerateError::InvalidInput);
     }
     let cancel = seat.cancel;
-    let tail = prompt_tail(suffix, cancel, |batch| seat.prefill(state, batch))?;
-    let mut reply = Reply::new(input.sampling);
-    let candidates = seat.candidates(state, tail).map_err(greedy_error)?;
-    let mut next = reply.choose(&candidates, None);
+    let tail = prompt_tail(suffix, cancel, |batch| seat.prefill(&mut state, batch))?;
+    let candidates = seat.candidates(&mut state, tail).map_err(greedy_error)?;
+    let mut round = Round {
+        state,
+        reply: Reply::new(input.sampling),
+        ids: Vec::new(),
+        draft: false,
+    };
+    let mut next = round.reply.choose(&candidates, None);
     let mut pending = Vec::new().into_iter();
     let window = seat.worker.window;
     let prefill_end = Instant::now();
@@ -295,28 +360,16 @@ where
         next = if let Some(token) = pending.next() {
             token
         } else if limit > 1 {
-            let (matched, mut ids) = lookup(&text, limit);
-            let mut guesses = Vec::new();
-            if matched < RELIABLE_MATCH && limit == window {
-                seat.draft(state, next, &mut |candidates| {
-                    guesses.push(reply.guess(candidates));
-                    guesses[guesses.len() - 1].0
-                })?;
-            }
-            if !guesses.is_empty() {
-                ids.truncate(1);
-                ids.extend(guesses.iter().map(|(token, _)| token));
-            }
-            let mut guesses = guesses.iter();
-            let mut pick = |candidates: &[_]| reply.choose(candidates, guesses.next());
-            pending = seat
-                .verify(state, &ids, &mut pick)
-                .map_err(greedy_error)?
-                .into_iter();
+            let (matched, ids) = lookup(&text, limit);
+            round.ids = ids;
+            round.draft = matched < RELIABLE_MATCH && limit == window;
+            round = seat.write(round).map_err(greedy_error)?;
+            pending = std::mem::take(&mut round.ids).into_iter();
             pending.next().ok_or(ModelError::InvalidState)?
         } else {
-            let candidates = seat.candidates(state, &[next]).map_err(greedy_error)?;
-            reply.choose(&candidates, None)
+            let candidates = seat.candidates(&mut round.state, &[next]);
+            let candidates = candidates.map_err(greedy_error)?;
+            round.reply.choose(&candidates, None)
         };
     };
     if cancel.load(Ordering::SeqCst) {
@@ -709,14 +762,14 @@ where
         let shared = prompt.split_last().map_or(&[][..], |(_, shared)| shared);
         let mut seat = self.seat(shared, (prompt.len(), max_tokens), cancel);
         let result = (|| {
-            let mut state = seat.start()?;
+            let state = seat.start()?;
             let input = Input {
                 started,
                 prompt,
                 cached: state.cursor(),
                 sampling,
             };
-            generate_timed(&seat, &mut state, input, max_tokens, stop_ids, on_token)
+            generate_timed(&seat, state, input, max_tokens, stop_ids, on_token)
         })();
         let result = match result {
             Err(_) if cancel.load(Ordering::SeqCst) => Err(GenerateError::Cancelled),
@@ -844,6 +897,20 @@ where
         Err(ModelError::InvalidState)
     }
 
+    /// Lets the reply go on in a pass.
+    fn write(&self, round: Round<M::State>) -> Result<Round<M::State>, ModelError> {
+        let (tiles, read) = self.wait(round.state.cursor() + round.ids.len())?;
+        let mut rounds = [round];
+        rounds[0].state.resume(&tiles, read);
+        let mut model = self.worker.lock_model()?;
+        let started = Instant::now();
+        let read = write_together(&mut *model, &mut rounds)?;
+        drop(model);
+        self.record(&read.concat(), started);
+        let [round] = rounds;
+        Ok(round)
+    }
+
     /// Lets the model go on with these tokens of the text when it is the turn of this
     /// request. The call gets those that no other request has read.
     fn turn<T>(
@@ -901,30 +968,6 @@ where
         self.turn(state, ids, M::candidates)
     }
 
-    fn verify(
-        &self,
-        state: &mut M::State,
-        ids: &[u32],
-        pick: &mut dyn FnMut(&[Candidate]) -> u32,
-    ) -> Result<Vec<u32>, ModelError> {
-        self.turn(state, ids, |model, state, ids| {
-            let texts = &mut [(state, ids)];
-            let chosen = model.verify(texts, &mut |_, candidates| pick(candidates))?;
-            Ok(chosen.concat())
-        })
-    }
-
-    fn draft(
-        &self,
-        state: &M::State,
-        id: u32,
-        pick: &mut dyn FnMut(&[Candidate]) -> u32,
-    ) -> Result<(), ModelError> {
-        let texts = &[(state, id, self.worker.window)];
-        let mut model = self.worker.lock_model()?;
-        model.draft(texts, &mut |_, candidates| pick(candidates))
-    }
-
     fn prefill(&self, state: &mut M::State, ids: &[u32]) -> Result<(), ModelError> {
         self.turn(state, ids, |model, state, ids| match ids {
             [] => Ok(()),
@@ -945,6 +988,35 @@ fn lookup_copies_the_latest_text_after_the_longest_match() {
     assert_eq!(lookup(&text, 3), (3, vec![3, 4, 9]));
     assert_eq!(lookup(&text[..10], 8), (1, vec![3, 5, 8, 3, 5, 8, 3, 5]));
     assert_eq!(lookup(&text[..9], 8), (0, vec![8]));
+}
+
+#[test]
+fn replies_share_a_pass_evenly() {
+    let mut model = ScriptedModel::new(|_: &[u32], _| vec![0; 100]);
+    for (drafts, shares) in [
+        (vec![true], vec![8]),
+        (vec![false, true, true], vec![3, 3, 2]),
+        (vec![true; 8], vec![1; 8]),
+    ] {
+        let rounds = (0..).zip(drafts).map(|(tile, draft)| {
+            let mut state = ScriptedState::default();
+            state.resume(&[tile], 0);
+            model.candidates(&mut state, &[7]).unwrap();
+            // Only the draft model has the right guesses if it may guess better.
+            let guess = if draft { 9 } else { 0 };
+            Round {
+                state,
+                reply: Reply::new(&Sampling::GREEDY),
+                ids: vec![0, guess, guess, guess, guess, guess, guess, guess],
+                draft,
+            }
+        });
+        let mut rounds = Vec::from_iter(rounds);
+        let read = write_together(&mut model, &mut rounds).unwrap();
+        for ((share, read), round) in shares.into_iter().zip(read).zip(rounds) {
+            assert_eq!((&read, &round.ids), (&vec![0; share], &vec![0; share]));
+        }
+    }
 }
 
 /// A token that `ScriptedModel` refuses.
@@ -1123,6 +1195,7 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
         for (index, (state, _, count)) in texts.iter().enumerate() {
             // A draft model writes to the slots after the text.
             assert!(state.position + count <= state.tiles.len() * PROMPT_TILE);
+            assert!(*count > 1, "a pass without a guess");
             for _ in 1..*count {
                 pick(index, &candidates);
             }
