@@ -115,6 +115,10 @@ impl Protocol for ChatCompletions {
         output
     }
 
+    fn error(error: &ApiError) -> String {
+        error.render()
+    }
+
     fn failure(error: &ApiError) -> String {
         format!("data: {}\n\n", error.render())
     }

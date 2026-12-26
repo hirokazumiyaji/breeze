@@ -16,11 +16,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::api::parse_chat_request;
 use crate::api::{
     ApiError, ChatRequest, CompletionDiagnostics, MAX_QUEUE, Request, ResponseToolCall, Usage,
-    parse_request, response_error, response_ok, response_stream_headers,
+    parse_request, response_error, response_failed, response_ok, response_stream_headers,
 };
 use crate::backend::LoadedModel;
 use crate::disk_cache::DiskCache;
 use crate::generate::{FinishReason, GenerateError, StateCursor, Worker};
+use crate::messages::Messages;
 use crate::muse_backend::{is_muse_model, load_muse};
 use crate::muse_gguf::recommended_sampling;
 use crate::muse_tokenizer::{MuseTokenizer, ReasoningEffort, ReplyText};
@@ -72,6 +73,8 @@ pub trait Protocol: Sized {
     fn next(&mut self, event: &OutputEvent) -> String;
     /// The end of a streamed reply.
     fn end(&mut self, completion: &Completion) -> String;
+    /// The body of a response without a reply.
+    fn error(error: &ApiError) -> String;
     /// The end of a streamed reply that failed.
     fn failure(error: &ApiError) -> String;
     /// A reply that is not streamed.
@@ -415,23 +418,6 @@ fn answer<S: Write>(
             return respond(stream, &response_error(&error));
         }
     }
-    if request.method == "POST"
-        && request.path == "/v1/chat/completions"
-        && !request.headers.iter().any(|(name, value)| {
-            name == "content-type"
-                && value
-                    .split(';')
-                    .next()
-                    .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
-        })
-    {
-        let error = ApiError::new(
-            400,
-            "invalid_request_error",
-            "Content-Type must be application/json",
-        );
-        return respond(stream, &response_error(&error));
-    }
     if request.method == "GET" && request.path == "/health" {
         if worker.shutdown.load(Ordering::SeqCst) || !worker.healthy() {
             let error = ApiError::new(503, "service_unavailable", "server is unhealthy");
@@ -448,11 +434,31 @@ fn answer<S: Write>(
         body.push_str(",\"object\":\"model\"}]}");
         return respond(stream, &response_ok(&body, "application/json"));
     }
-    if request.method != "POST" || request.path != "/v1/chat/completions" {
-        let error = ApiError::new(404, "not_found", "route not found");
-        return respond(stream, &response_error(&error));
+    let (path, _) = request.path.split_once('?').unwrap_or((&request.path, ""));
+    match (request.method.as_str(), path) {
+        ("POST", "/v1/chat/completions") => {
+            reply::<ChatCompletions, S>(request, stream, events, worker, cancel);
+        }
+        ("POST", "/v1/messages") => {
+            reply::<Messages, S>(request, stream, events, worker, cancel);
+        }
+        _ => {
+            let error = ApiError::new(404, "not_found", "route not found");
+            respond(stream, &response_error(&error));
+        }
     }
-    reply::<ChatCompletions, S>(request, stream, events, worker, cancel);
+}
+
+fn check_media_type(request: &Request) -> Result<(), ApiError> {
+    let is_json = request.headers.iter().any(|(name, value)| {
+        let media = value.split(';').next().unwrap_or_default();
+        name == "content-type" && media.trim().eq_ignore_ascii_case("application/json")
+    });
+    if is_json {
+        return Ok(());
+    }
+    let message = "Content-Type must be application/json";
+    Err(ApiError::new(400, "invalid_request_error", message))
 }
 
 fn respond(mut stream: impl Write, response: &[u8]) {
@@ -468,10 +474,14 @@ fn reply<P: Protocol, S: Write>(
     worker: &ServeWorker,
     cancel: &AtomicBool,
 ) {
-    let parsed = P::parse(&request.body, worker.model_id());
-    let (chat, permit) = match parsed.and_then(|chat| Ok((chat, worker.admit()?))) {
+    let failed = |error: &ApiError| response_failed(error.status, &P::error(error));
+    let admitted = check_media_type(request).and_then(|()| {
+        let chat = P::parse(&request.body, worker.model_id())?;
+        Ok((chat, worker.admit()?))
+    });
+    let (chat, permit) = match admitted {
         Ok(admitted) => admitted,
-        Err(error) => return respond(stream, &response_error(&error)),
+        Err(error) => return respond(stream, &failed(&error)),
     };
     let mut protocol = P::new(worker.next_id(), &chat);
     if !chat.stream {
@@ -482,7 +492,7 @@ fn reply<P: Protocol, S: Write>(
         });
         let response = match result {
             Ok(completion) => response_ok(&protocol.whole(parts, completion), "application/json"),
-            Err(error) => response_error(&error),
+            Err(error) => failed(&error),
         };
         return respond(stream, &response);
     }
@@ -510,7 +520,7 @@ fn reply<P: Protocol, S: Write>(
         Err(error) if events.headers_sent => {
             events.send(&P::failure(&error));
         }
-        Err(error) => respond(events.stream, &response_error(&error)),
+        Err(error) => respond(events.stream, &failed(&error)),
     }
 }
 
@@ -751,6 +761,22 @@ fn chat_messages(request: &ChatRequest) -> Result<Vec<Message>, ApiError> {
     Ok(messages)
 }
 
+/// How many tokens the reply may have.
+fn reply_limit(request: &ChatRequest, prompt: usize, context: usize) -> Result<usize, ApiError> {
+    let room = context.saturating_sub(prompt);
+    if room == 0 {
+        let highest = context - 1;
+        // Claude Code sums up the conversation after an error with these words.
+        let message = format!("prompt is too long: {prompt} tokens > {highest} maximum");
+        return Err(ApiError::new(400, "context_length_exceeded", message));
+    }
+    Ok(match request.max_tokens {
+        Some(limit) if request.may_fill_context => limit.min(room),
+        Some(limit) => limit,
+        None => room,
+    })
+}
+
 pub struct WorkerBackend {
     worker: Worker<LoadedModel>,
     model_id: String,
@@ -792,9 +818,7 @@ impl ChatBackend for WorkerBackend {
             prompt.push(token.value());
         }
         let stops: Vec<u32> = stop_token_ids().iter().map(|token| token.value()).collect();
-        let max_tokens = request
-            .max_tokens
-            .unwrap_or_else(|| self.worker.longest_reply(&prompt));
+        let max_tokens = reply_limit(request, prompt.len(), self.worker.context())?;
         let mut decoder = Utf8Decoder::new();
         let mut decode_error = None;
         let result = self.worker.run_sampled(
@@ -939,9 +963,7 @@ where
         let starts = tools.map(|tool| self.tokenizer.encode_call(tool.name()));
         let starts = starts.collect::<Result<_, _>>().map_err(invalid_request)?;
         let reply = Reply::with_calls(&request.sampling(&self.sampling), starts);
-        let max_tokens = request
-            .max_tokens
-            .unwrap_or_else(|| self.worker.longest_reply(&prompt));
+        let max_tokens = reply_limit(request, prompt.len(), self.worker.context())?;
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
@@ -1482,6 +1504,34 @@ fn replies_without_a_limit_may_fill_the_context() {
         panic!("the prompt does not fit");
     };
     assert_eq!(error.code, "context_length_exceeded");
+}
+
+#[test]
+fn a_limit_of_the_messages_api_may_be_more_than_what_fits() {
+    let model = crate::generate::ScriptedModel::new(|_: &[u32], _| {
+        let mut reply = vec![8, 200_023];
+        reply.resize(9000, 0);
+        reply
+    });
+    let tokenizer = crate::muse_tokenizer::reply_tokenizer();
+    let backend = MuseBackend::new_loaded(model, tokenizer, String::from("muse"));
+    let reply = |content: &str, limit| {
+        let body = format!(
+            r#"{{"model":"any","max_tokens":{limit},"messages":[{{"role":"user","content":"{content}"}}]}}"#
+        );
+        let request = crate::messages::parse_messages_request(body.as_bytes()).unwrap();
+        backend.generate(&request, &AtomicBool::new(false), &mut |_| true)
+    };
+    assert_eq!(reply("a", 9000).unwrap().usage.total_tokens, 8192);
+    assert_eq!(reply("a", 5).unwrap().usage.completion_tokens, 5);
+    let Err(error) = reply(&"a".repeat(9000), 9000) else {
+        panic!("the prompt does not fit");
+    };
+    assert_eq!((error.status, error.param.as_deref()), (400, None));
+    let words = error.message.strip_prefix("prompt is too long: ").unwrap();
+    let (tokens, limit) = words.split_once(" tokens > ").unwrap();
+    assert!((9000..10_000).contains(&tokens.parse().unwrap()));
+    assert_eq!(limit, "8191 maximum");
 }
 
 #[cfg(test)]

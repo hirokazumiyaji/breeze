@@ -836,11 +836,10 @@ where
         Ok((generated, timings))
     }
 
-    /// The longest reply to a prompt. It is never zero, so a prompt that fills
-    /// the context is reported as too long.
+    /// How many tokens a prompt and its reply may have together.
     #[cfg(feature = "serve")]
-    pub(crate) fn longest_reply(&self, prompt: &[u32]) -> usize {
-        self.context.saturating_sub(prompt.len()).max(1)
+    pub(crate) fn context(&self) -> usize {
+        self.context
     }
 
     /// The model for other uses. They may change the KV cache.

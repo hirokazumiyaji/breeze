@@ -300,6 +300,50 @@ fn reasoning_is_reported_apart_from_the_content() {
 }
 
 #[test]
+fn the_messages_api_has_its_own_replies_and_errors() {
+    let server = start(
+        Box::new(MockBackend::new("ok")),
+        ServerConfig::tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+    )
+    .expect("server");
+    let address = server.tcp_addr().expect("addr");
+    let reply = |stream: bool, message: &str| {
+        let body = format!(
+            r#"{{"model":"any","max_tokens":9,"stream":{stream},"messages":[{{"role":"user","content":"{message}"}}]}}"#
+        );
+        let request = format!(
+            "POST /v1/messages?beta=true HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (headers, body) = split_response(&read_response_tcp(address, &request));
+        (status(&headers), String::from_utf8(body).expect("utf8"))
+    };
+    let (code, whole) = reply(false, "reason");
+    let content = r#""content":[{"type":"thinking","thinking":"plan","signature":""},{"type":"text","text":"ok"}],"stop_reason":"end_turn""#;
+    assert!(code == 200 && whole.contains(content), "{code} {whole}");
+    let (code, events) = reply(true, "hi");
+    assert_eq!(code, 200);
+    assert!(events.starts_with("event: message_start\n"), "{events}");
+    let end = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    assert!(events.ends_with(end), "{events}");
+    let pressure = r#"{"type":"error","error":{"type":"overloaded_error","message":"pressure"}}"#;
+    for stream in [false, true] {
+        assert_eq!(reply(stream, "fail503"), (503, String::from(pressure)));
+    }
+    let (code, error) = reply(true, r#""},{"role":"other","content":""#);
+    assert!(
+        code == 400 && error.contains("messages: role must be"),
+        "{error}"
+    );
+    let (code, events) = reply(true, "streamfail");
+    let end = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"mid-stream failure\"}}\n\n";
+    assert!(code == 200 && events.ends_with(end), "{code} {events}");
+    // Agents send pictures as text.
+    assert_eq!(reply(false, &"x".repeat(2 << 20)).0, 200);
+    server.shutdown();
+}
+
+#[test]
 fn clients_may_send_the_reasoning_of_earlier_replies_back() {
     let parse = |message: &str| {
         let body = format!(
@@ -548,7 +592,7 @@ fn http_parser_rejects_ambiguous_framing_and_limits() {
     assert_eq!(parse_request(chunked).err().map(|e| e.status), Some(400));
     let ambiguous = b"POST / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: identity\r\n\r\nx";
     assert_eq!(parse_request(ambiguous).err().map(|e| e.status), Some(400));
-    let too_large = b"POST / HTTP/1.1\r\nContent-Length: 2097152\r\n\r\n";
+    let too_large = b"POST / HTTP/1.1\r\nContent-Length: 33554433\r\n\r\n";
     assert_eq!(parse_request(too_large).err().map(|e| e.status), Some(413));
     let signed = b"POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello";
     assert_eq!(parse_request(signed).err().map(|e| e.status), Some(400));
@@ -614,7 +658,7 @@ fn error_status_mapping_and_post_header_failure() {
         status(&split_response(&read_response_tcp(address, &request)).0),
         404
     );
-    let too_large = "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2097152\r\n\r\n";
+    let too_large = "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 33554433\r\n\r\n";
     assert_eq!(
         status(&split_response(&read_response_tcp(address, too_large)).0),
         413
@@ -728,6 +772,7 @@ fn full_queue_returns_429_and_cancel_releases_worker() {
         max_tokens: Some(8),
         stream: true,
         token_limit_field: "max_tokens",
+        may_fill_context: false,
         temperature: None,
         top_p: None,
         reasoning_effort: None,
