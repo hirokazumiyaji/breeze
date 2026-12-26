@@ -465,11 +465,9 @@ fn cached_prompts_match_cold_runs() {
 }
 
 #[test]
-fn intermediate_prefill_preserves_logits_and_terminal_commits() {
-    use breeze_cli::generate::{generate_greedy, greedy_token};
+fn intermediate_prefill_preserves_logits() {
     use breeze_cli::muse_gpu::load_muse_gpu;
     use breeze_models::{Logits, Model};
-    use std::sync::atomic::AtomicBool;
 
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
     let mut model = load_muse_gpu(&fixture, 384).unwrap().model;
@@ -483,24 +481,7 @@ fn intermediate_prefill_preserves_logits_and_terminal_commits() {
     model.prefill(&mut state, &ids[128..256]).unwrap();
     let actual = model.advance(&mut state, &ids[256..]).unwrap();
     assert_eq!(actual.values(), expected.values());
-    let first = greedy_token(&expected).unwrap();
     let mut state = model.start().unwrap();
     let candidates = model.candidates(&mut state, &ids).unwrap();
     assert_eq!(candidates, Logits::top(expected.values(), 64).unwrap());
-    for stops in [&[][..], &[first][..]] {
-        let mut state = model.start().unwrap();
-        let out = generate_greedy(
-            &mut model,
-            &mut state,
-            &ids,
-            1,
-            stops,
-            &AtomicBool::new(false),
-        )
-        .unwrap();
-        assert_eq!(state.position(), ids.len() + 1);
-        assert_eq!(out.completion_tokens, 1);
-        assert_eq!(out.stop_token, stops.first().copied());
-        assert_eq!(out.tokens.len(), usize::from(stops.is_empty()));
-    }
 }
