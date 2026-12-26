@@ -2038,6 +2038,68 @@ long files as a whole. Alone, the task took 371 and 373 s this way and 203 s the
 The task with subagents [above](#several-requests-at-once) took 427 and 495 s. No reply
 repeated itself, and the longest one had 3,923 tokens.
 
+### Claude Code
+
+`serve` also answers the [Messages API](../design/serving.md#messages-api), so Claude
+Code can use Muse without a program in between. Version 2.1.358 worked with the command
+and the settings [in the README](../../README.md#claude-code) on 2026-12-27, on AC power
+and next to other programs. For the measurements, it ran in a sandbox and did not ask before
+commands.
+
+**First words.** Claude Code sends about 12,200 tokens of instructions and tools. The
+instructions name a folder for notes on the project, so another folder shares only their
+beginning.
+
+| Session with a short question | Prompt processed (tokens) | First words (s) | Whole session (s) |
+| --- | ---: | ---: | ---: |
+| First one | 12,256 | 53.2 | 56 |
+| Same folder | 35 | 0.6 | 13 |
+| Same folder, after a restart of the server | 2,527 | 13.5 | 17 |
+| Another folder | 11,376 | 50.0 | 64 |
+
+The instructions of a folder take 0.8 GiB on the disk, so a limit of 4 GiB holds those of
+five folders. Without the notes (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`), a session in another
+folder processed 2,477 tokens, and its first words came after 11.1 s. With
+`CLAUDE_CODE_SIMPLE=1`, Claude Code has three tools and short instructions. All of them have
+1,527 tokens, and the first words came after 6.5 s.
+
+**Tasks.** Claude Code did the tasks that OpenCode did [above](#several-requests-at-once).
+Alone, the change to `configparser.py` took 165, 181 and 217 s, and 203, 371 and 373 s with
+OpenCode. The task with two subagents took 373 and 402 s, and 427 and 495 s with OpenCode.
+Some of these runs used earlier versions of `serve`. Three tasks at the same time were ready
+after 304, 351 and 698 s: the question about `configparser.py`, the new function in
+`textwrap.py` and the Markdown table in `calendar.py`. The tests that Claude Code wrote pass,
+and the answers are right.
+
+**Beginning of a call.** Muse writes a header with the name of the tool, and then a text that
+begins with the same name in a fixed form. It sometimes went on with the first parameter too
+early: after `name="B`, or after `name="Bash` and a mark that starts the text anew. The server
+could not read such a call and sent it as text, and Claude Code stopped in the middle of its
+work. This happened in 11 of 48 replies to one recorded request and in 2 of 48 to another
+one. llama.cpp gives the wrong tokens the same shares, so Breeze does not cause it. Now the
+server writes this beginning itself. No call was broken in 48 replies to each of the two
+requests, and none of the 104 calls in the sessions and tasks of this section.
+
+**Later tools.** Claude Code loads some tools only when it needs them, among them all tools
+of MCP servers. The definition then follows the text that is already in the cache. It added
+156 tokens for a small tool of an MCP server and 518 for the tool that edits notebooks.
+
+**Long sessions.** With `--context 65536` and the same number in the settings, Claude Code
+summed up the conversation twice while it read four modules and took notes on them. It was
+ready after 392 s, and the notes are right. The summaries took 43 and 46 s, and reading the
+shorter conversations again 70 and 100 s. So 131,072 positions are better if there is memory
+for them. The server then took 27 GB.
+
+**Stopping.** After Esc in the middle of a reply, the next question used 13,440 tokens of the
+cache, and its first words came after 0.4 s.
+
+**Not working.** Muse reads text only, so it is told that a picture was left out. Claude Code
+then examined a picture with programs of its own and described it correctly. The web search
+runs on the servers of the original service, and Claude Code said that it does not work. In
+the auto mode for permissions, which is the default on the screen, the original service checks
+actions before they run. Without this check, Claude Code stopped at the first one with a
+notice. With the settings in the README, it asks for permission instead and then goes on.
+
 ## Historical measurements and limits
 
 - This is the portable text-only model core plus tokenizer, loader and

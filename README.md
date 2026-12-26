@@ -64,6 +64,40 @@ Add `--disk-cache 4G` to `serve --prefix-cache`, and the instructions [survive a
 
 A chat with `run` leaves the reasoning out. With `--prefix-cache`, it processes each answer right after printing it, while you read. The next reply then began after 0.5 to 0.6 instead of 1.7 to 11.8 seconds.
 
+### Claude Code
+
+`serve` also answers the [Messages API](docs/design/serving.md#messages-api), so Claude Code can work with Muse. Its instructions have about 12,000 tokens and its tasks grow long. So give the server a large context, and let it keep instructions on disk:
+
+```sh
+cargo run --release --locked -p breeze-cli --features serve -- serve "$model" \
+  --context 131072 --prefix-cache --disk-cache 4G
+```
+
+Save these settings as `~/breeze.json`, and start `claude --settings ~/breeze.json` in the folder of your project. Sessions without this option stay as they are.
+
+```json
+{
+  "permissions": { "disableAutoMode": "disable" },
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8080",
+    "ANTHROPIC_AUTH_TOKEN": "local",
+    "ANTHROPIC_MODEL": "muse",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "muse",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "muse",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "muse",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL": "muse",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "131072",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  }
+}
+```
+
+The auto mode for permissions needs a safety check that only the original service offers. The settings turn it off, so Claude Code asks you before it runs a command or changes a file. The server accepts any token and any name for the model. But the name must not begin with `claude-`, or Claude Code ignores the size of the context.
+
+The [first answer](docs/results/muse_glimmer_model.md#claude-code) in a folder began after about 50 seconds, because Muse has to read the instructions. Later sessions in the same folder began to answer after 0.6 seconds, or after 14 if the server had been started again. A small change to a Python module with its tests took about three minutes. The instructions name a folder for the notes that Claude Code keeps on each project. If you switch between many folders, add `"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"`. Claude Code then keeps no notes, and the first answer in another folder began after 11 seconds.
+
+Pictures and web search do not work. Anthropic [does not support](https://code.claude.com/docs/en/llm-gateway) Claude Code with models of others, so an update may break this. It worked with version 2.1.358.
+
 ## Implementation rules
 
 - Keep domain logic and model math in `no_std` crates. Isolate files, threads, networking and GPU access in host adapters.
