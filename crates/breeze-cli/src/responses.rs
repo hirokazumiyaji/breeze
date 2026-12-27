@@ -13,9 +13,9 @@ use crate::sse::event;
 #[cfg(test)]
 use crate::sse::{assert_events, completion};
 
-fn read_text(content: OrderedJson) -> Option<String> {
+fn read_texts(content: OrderedJson) -> Option<Vec<String>> {
     let parts = match content {
-        OrderedJson::String(text) => return Some(text),
+        OrderedJson::String(text) => return Some(vec![text]),
         OrderedJson::Array(parts) => parts,
         _ => return None,
     };
@@ -23,8 +23,35 @@ fn read_text(content: OrderedJson) -> Option<String> {
         let kind = take_text(&mut part, "type")?;
         Some(take_text(&mut part, "text").unwrap_or_else(|| left_out(&kind)))
     };
-    let texts: Option<Vec<String>> = parts.into_iter().map(read).collect();
-    Some(texts?.join(PARAGRAPH))
+    parts.into_iter().map(read).collect()
+}
+
+fn read_text(content: OrderedJson) -> Option<String> {
+    Some(read_texts(content)?.join(PARAGRAPH))
+}
+
+const RULES: &str = "# AGENTS.md instructions";
+
+/// The rules of the project and the environment are a message of the user.
+fn is_context(text: &str) -> bool {
+    let starts = [RULES, "<environment_context>"];
+    let ends = ["</INSTRUCTIONS>", "</environment_context>"];
+    starts.iter().any(|start| text.starts_with(start)) && ends.iter().any(|end| text.ends_with(end))
+}
+
+/// The next conversation has these instructions, too, but may be in another folder. The cache
+/// only has what comes before the first difference, and the disk only has system messages. So
+/// what names the folder comes last.
+fn share(text: String, messages: &mut Vec<RequestMessage>) {
+    let last = ["<permissions instructions>", "<environment_context>"];
+    let place = |text: &str| last.iter().position(|start| text.starts_with(start));
+    let at = messages.partition_point(|message| place(&message.content) <= place(&text));
+    let rules = text.strip_prefix(RULES);
+    let text = match rules.and_then(|rules| rules.split_once('\n')) {
+        Some((_folder, rules)) => format!("{RULES}\n{rules}"),
+        None => text,
+    };
+    messages.insert(at, RequestMessage::new("system", text));
 }
 
 /// The reply that the next item belongs to. Muse writes all items of a reply as one message.
@@ -49,12 +76,15 @@ fn read_item(mut item: OrderedJson, messages: &mut Vec<RequestMessage>) -> Optio
     match kind.as_deref() {
         None | Some("message") => {
             let role = take_text(&mut item, "role")?;
-            let text = read_text(take(&mut item, "content")?)?;
-            // The disk keeps the system messages before the question.
+            let texts = read_texts(take(&mut item, "content")?)?;
             let begins = messages.iter().all(|message| message.role == "system");
+            if begins && (role == "developer" || texts.iter().all(|text| is_context(text))) {
+                texts.into_iter().for_each(|text| share(text, messages));
+                return Some(());
+            }
+            let text = texts.join(PARAGRAPH);
             match role.as_str() {
                 "assistant" => append(&mut reply(messages).content, &text),
-                "developer" if begins => messages.push(RequestMessage::new("system", text)),
                 "system" | "developer" | "user" => messages.push(RequestMessage::new(role, text)),
                 _ => return None,
             }
@@ -369,7 +399,8 @@ fn instructions_before_the_question_are_system_messages() {
     let expected = [
         message("system", "a"),
         message("system", "b"),
-        message("system", "c\n\nd"),
+        message("system", "c"),
+        message("system", "d"),
         message("user", "e"),
         message("developer", "f"),
         message("user", "g"),
@@ -377,7 +408,45 @@ fn instructions_before_the_question_are_system_messages() {
     let request = read(input, r#","instructions":"a""#).unwrap();
     assert_eq!(request.messages, expected);
     assert_eq!(read(input, "").unwrap().messages, expected[1..]);
-    assert_eq!(read(r#""e""#, "").unwrap().messages, expected[3..4]);
+    assert_eq!(read(r#""e""#, "").unwrap().messages, expected[4..5]);
+}
+
+/// The next conversation has the rules, too, but may be in another folder. The cache only
+/// has what comes before the first difference.
+#[test]
+fn what_names_the_folder_comes_after_the_rules() {
+    let rules = r##"{"type":"input_text","text":"# AGENTS.md instructions for /a\n\n<INSTRUCTIONS>\nb\n</INSTRUCTIONS>"}"##;
+    let environment =
+        r#"{"type":"input_text","text":"<environment_context>\n/a\n</environment_context>"}"#;
+    let input = format!(
+        r#"[
+            {{"role":"developer","content":[
+                {{"type":"input_text","text":"<permissions instructions>/a"}},
+                {{"type":"input_text","text":"c"}}
+            ]}},
+            {{"role":"user","content":[{rules},{environment}]}},
+            {{"role":"user","content":"d"}},
+            {{"role":"user","content":[{environment}]}}
+        ]"#
+    );
+    let message = |role: &str, text: &str| RequestMessage::new(role, text);
+    let place = "<environment_context>\n/a\n</environment_context>";
+    let expected = [
+        message("system", "c"),
+        message(
+            "system",
+            "# AGENTS.md instructions\n\n<INSTRUCTIONS>\nb\n</INSTRUCTIONS>",
+        ),
+        message("system", "<permissions instructions>/a"),
+        message("system", place),
+        message("user", "d"),
+        message("user", place),
+    ];
+    assert_eq!(read(&input, "").unwrap().messages, expected);
+    let quoted = format!(
+        r#"[{{"role":"user","content":[{environment},{{"type":"input_text","text":"d"}}]}}]"#
+    );
+    assert_eq!(read(&quoted, "").unwrap().messages[0].role, "user");
 }
 
 /// Only the same text matches the reply in the cache.
