@@ -323,7 +323,7 @@ impl<'a> ReplyDecoder<'a> {
 
     pub(crate) fn step(&mut self, id: u32) -> Result<Option<ReplyText>, MuseTokenizerError> {
         match id {
-            MUSE_START_ID => self.finish(true),
+            MUSE_EOM_ID | MUSE_START_ID => self.finish(true),
             MUSE_MESSAGE_ID => {
                 let header = self.tokenizer.decode_ids(&take(&mut self.pending))?;
                 let recipient = header.rsplit_once(" to=").map_or("user", |(_, name)| name);
@@ -355,8 +355,8 @@ impl<'a> ReplyDecoder<'a> {
         }
     }
 
-    /// End the message. Only one that was cut short may stop inside a character,
-    /// and a call that was cut short lacks arguments.
+    /// End the message. A text that was cut short may stop inside a character, and a call
+    /// that was cut short lacks arguments.
     pub(crate) fn finish(
         &mut self,
         complete: bool,
@@ -371,12 +371,7 @@ impl<'a> ReplyDecoder<'a> {
                 return Ok(complete.then_some(ReplyText::Call { name, body: text }));
             }
         };
-        if text.ends_with(char::REPLACEMENT_CHARACTER) {
-            if complete {
-                return Err(MuseTokenizerError::Decode(String::from(
-                    "incomplete final UTF-8",
-                )));
-            }
+        if !complete && text.ends_with(char::REPLACEMENT_CHARACTER) {
             text.pop();
         }
         Ok((!text.is_empty()).then(|| channel(text)))
@@ -517,15 +512,18 @@ fn a_reply_cut_in_a_header_shows_only_complete_messages() {
 }
 
 #[test]
-fn only_a_cut_reply_may_end_inside_a_character() {
+fn a_reply_that_ends_inside_a_character_is_not_lost() {
     let reply = [8, 200_023, 0, 4];
     assert_eq!(
         read_reply(&reply, false).unwrap(),
         [content("a"), content("a")]
     );
-    assert!(matches!(
-        read_reply(&reply, true),
-        Err(MuseTokenizerError::Decode(_))
-    ));
-    assert!(read_reply(&[6, 200_023, 4, 200_007, 200_022, 5], false).is_err());
+    assert_eq!(
+        read_reply(&reply, true).unwrap(),
+        [content("a"), content("a\u{fffd}")]
+    );
+    assert_eq!(
+        read_reply(&[6, 200_023, 4, 200_007, 200_022, 5], false).unwrap(),
+        [reasoning("a\u{fffd}")]
+    );
 }

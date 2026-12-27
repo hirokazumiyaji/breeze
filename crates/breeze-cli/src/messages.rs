@@ -112,8 +112,9 @@ fn take_notes(instructions: &mut String) -> Option<String> {
 /// what the next one has, too, moves from the question to the instructions.
 fn share_reminders(texts: &mut Vec<String>, messages: &mut Vec<RequestMessage>) {
     let place = |text: &String| {
-        let text = text.strip_prefix(REMINDER[0])?.strip_suffix(REMINDER[1])?;
-        SHARED.iter().position(|start| text.starts_with(start))
+        let (text, behind) = text.strip_prefix(REMINDER[0])?.split_once(REMINDER[1])?;
+        let is_shared = |start: &&str| behind.is_empty() && text.starts_with(*start);
+        SHARED.iter().position(is_shared)
     };
     let all = texts.drain(..);
     let (mut shared, own): (Vec<_>, _) = all.partition(|text| place(text).is_some());
@@ -215,6 +216,7 @@ pub fn parse_messages_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         (None | Some("auto"), _) => None,
         (Some("none"), _) => {
             tools.clear();
+            later_tools.clear();
             None
         }
         (Some("tool"), Some(name)) if tools.iter().any(|tool| tool.name() == name) => {
@@ -579,16 +581,19 @@ fn reminders_behind_a_summary_join_the_instructions_too() {
 }
 
 #[test]
-fn a_question_stays_a_question_behind_a_reminder_in_the_same_text() {
-    let text = "<system-reminder>\n# Environment\n</system-reminder>\n\nb";
-    let message = format!(r#"{{"role":"user","content":{}}}"#, quoted(text));
-    assert_eq!(
-        read(&message, r#","system":"a""#).unwrap().messages,
-        [
-            RequestMessage::new("system", "a"),
-            RequestMessage::new("user", text)
-        ]
-    );
+fn a_question_stays_a_question_next_to_reminders_in_the_same_text() {
+    let before = "<system-reminder>\n# Environment\n</system-reminder>\n\nb";
+    let around = format!("{before}\n<system-reminder>\nc\n</system-reminder>");
+    for text in [before, &around] {
+        let message = format!(r#"{{"role":"user","content":{}}}"#, quoted(text));
+        assert_eq!(
+            read(&message, r#","system":"a""#).unwrap().messages,
+            [
+                RequestMessage::new("system", "a"),
+                RequestMessage::new("user", text)
+            ]
+        );
+    }
 }
 
 #[test]
@@ -652,6 +657,14 @@ fn tools_and_the_choice_among_them_are_read() {
         assert_eq!(request.tool_choice.as_deref(), chosen, "{choice}");
         assert_eq!(request.parallel_tool_calls, parallel, "{choice}");
     }
+}
+
+#[test]
+fn a_request_without_tools_does_not_load_them_later() {
+    let fields = r#","tool_choice":{"type":"none"},"tools":[
+        {"name":"now","input_schema":{},"defer_loading":true}
+    ]"#;
+    assert_eq!(read(QUESTION, fields).unwrap().callable().count(), 0);
 }
 
 #[test]

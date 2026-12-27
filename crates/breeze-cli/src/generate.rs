@@ -219,7 +219,6 @@ fn prompt_tail<'a>(
 struct Input<'a> {
     started: Instant,
     prompt: &'a [u32],
-    cached: usize,
     reply: Reply,
 }
 
@@ -305,7 +304,7 @@ fn write_together<M: Model>(
 }
 
 fn generate_timed<M: Model>(
-    seat: &Seat<'_, M>,
+    seat: &mut Seat<'_, M>,
     mut state: M::State,
     input: Input<'_>,
     max_tokens: usize,
@@ -318,7 +317,7 @@ where
     let start = input.started;
     let suffix = input
         .prompt
-        .get(input.cached..)
+        .get(state.cursor()..)
         .ok_or(GenerateError::InvalidInput)?;
     if input.prompt.is_empty() || max_tokens == 0 {
         return Err(GenerateError::InvalidInput);
@@ -377,13 +376,7 @@ where
     if cancel.load(Ordering::SeqCst) {
         return Err(GenerateError::Cancelled);
     }
-    let timings = build_timings(
-        input.cached,
-        start,
-        prefill_end,
-        first_token,
-        Instant::now(),
-    );
+    let timings = build_timings(seat.cached, start, prefill_end, first_token, Instant::now());
     let tokens = text.split_off(input.prompt.len());
     Ok((
         Generated {
@@ -692,6 +685,7 @@ where
             shared,
             cancel,
             held: 0,
+            cached: 0,
             intact: false,
         }
     }
@@ -765,13 +759,13 @@ where
         let mut seat = self.seat(shared, (prompt.len(), max_tokens), cancel);
         let result = (|| {
             let state = seat.start()?;
+            seat.cached = state.cursor();
             let input = Input {
                 started,
                 prompt,
-                cached: state.cursor(),
                 reply,
             };
-            generate_timed(&seat, state, input, max_tokens, stop_ids, on_token)
+            generate_timed(&mut seat, state, input, max_tokens, stop_ids, on_token)
         })();
         let result = match result {
             Err(_) if cancel.load(Ordering::SeqCst) => Err(GenerateError::Cancelled),
@@ -858,6 +852,9 @@ struct Seat<'a, M: Model> {
     cancel: &'a AtomicBool,
     /// How many tokens the KV cache had when the request started.
     held: usize,
+    /// How many tokens the model did not read for this request. Other requests may read some
+    /// of them while this one waits.
+    cached: usize,
     /// Later requests can use the text.
     intact: bool,
 }
@@ -957,7 +954,7 @@ where
     /// Lets the model go on with these tokens of the text when it is the turn of this
     /// request. The call gets those that no other request has read.
     fn turn<T>(
-        &self,
+        &mut self,
         state: &mut M::State,
         ids: &[u32],
         call: impl FnOnce(&mut M, &mut M::State, &[u32]) -> Result<T, ModelError>,
@@ -965,6 +962,7 @@ where
         let end = state.cursor() + ids.len();
         let (tiles, read) = self.room(end)?;
         let read = read.min(end);
+        self.cached += read - state.cursor();
         state.resume(&tiles, read);
         let ids = &ids[ids.len() - (end - read)..];
         let mut model = self.worker.lock_model()?;
@@ -1007,11 +1005,15 @@ where
         Ok(state)
     }
 
-    fn candidates(&self, state: &mut M::State, ids: &[u32]) -> Result<Vec<Candidate>, ModelError> {
+    fn candidates(
+        &mut self,
+        state: &mut M::State,
+        ids: &[u32],
+    ) -> Result<Vec<Candidate>, ModelError> {
         self.turn(state, ids, M::candidates)
     }
 
-    fn prefill(&self, state: &mut M::State, ids: &[u32]) -> Result<(), ModelError> {
+    fn prefill(&mut self, state: &mut M::State, ids: &[u32]) -> Result<(), ModelError> {
         self.turn(state, ids, |model, state, ids| match ids {
             [] => Ok(()),
             ids => model.prefill(state, ids),
@@ -1634,14 +1636,19 @@ fn a_request_skips_what_another_has_read_in_the_meantime() {
     let worker = Worker::new(ScriptedModel::new(|_: &[u32], _| vec![1]));
     let cancel = AtomicBool::new(false);
     let prompt = [7; 3000];
-    let mut seat = worker.seat(&prompt, (3000, 1), &cancel);
-    let mut state = seat.start().unwrap();
+    let mut seat = worker.seat(&prompt[1..], (3000, 1), &cancel);
+    let state = seat.start().unwrap();
     // The other one goes first.
     lock(&worker.requests).advance(seat.id, &[], Duration::from_secs(60));
     assert_eq!(worker.cached(&[7; 2000], 1), 0);
-    seat.prefill(&mut state, &prompt[..512]).unwrap();
-    assert_eq!(state.cursor(), 512);
-    assert_eq!(lock(&worker.model).read, 2000);
+    let input = Input {
+        started: Instant::now(),
+        prompt: &prompt,
+        reply: Reply::new(&Sampling::GREEDY),
+    };
+    let result = generate_timed(&mut seat, state, input, 1, &[], &mut |_| true);
+    assert_eq!(lock(&worker.model).read, 2000 + 3000 - 1984);
+    assert_eq!(result.unwrap().1.cached_prompt_tokens, 1984);
 }
 
 #[test]
