@@ -1766,10 +1766,10 @@ again, and so did an agent whose instructions had left the KV cache. With
 `serve --prefix-cache --disk-cache 4G`, the worker keeps the KV cache of
 instructions on disk, too.
 
-**What.** Instructions are the first message of a prompt: the system prompt, the
-tools and the effort. Agents often add the folder, the date and files such as
-`AGENTS.md`. Questions, replies and the files that an agent reads later stay in
-memory.
+**What.** Instructions are the system messages at the start of a prompt. The first one
+has the system prompt, the tools and the effort. Agents often add the folder, the date
+and files such as `AGENTS.md`. Questions, replies and the files that an agent reads
+later stay in memory.
 
 **Files.** Each file holds 256 tokens for all layers of the model and its draft
 model, which are 18 MiB. Its name is a hash of the build, the model and all tokens
