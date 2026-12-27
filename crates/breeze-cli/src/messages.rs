@@ -2,10 +2,13 @@
 
 use crate::api::{
     ApiError, ChatRequest, RequestMessage, ResponseToolCall, fields_of, flag, invalid, number,
-    positive, read_body, take,
+    positive, push_json_string, read_body, take,
 };
+#[cfg(test)]
+use crate::api::{CompletionDiagnostics, Usage};
 use crate::json::{JsonValue, OrderedJson};
 use crate::muse_tools::Function;
+use crate::serve::{Completion, OutputEvent, Protocol};
 
 /// Claude Code knows these words and then sends the texts before the question. There, the
 /// cache has them for the next conversations.
@@ -174,6 +177,7 @@ pub fn parse_messages_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         max_tokens: positive(&fields, "max_tokens")?,
         stream: flag(&fields, "stream", false)?,
         token_limit_field: "max_tokens",
+        may_fill_context: true,
         temperature: number(&fields, "temperature", 1.0)?,
         top_p: number(&fields, "top_p", 1.0)?,
         reasoning_effort: effort.map(String::from),
@@ -182,6 +186,188 @@ pub fn parse_messages_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         parallel_tool_calls: single != Some(&JsonValue::Bool(true)),
         diagnostics: false,
     })
+}
+
+/// The route `/v1/messages`.
+pub struct Messages {
+    id: u64,
+    model: String,
+    begun: bool,
+    /// The kind of the block that goes on.
+    open: Option<&'static str>,
+    index: usize,
+}
+
+fn quoted(text: &str) -> String {
+    let mut output = String::new();
+    push_json_string(text, &mut output);
+    output
+}
+
+fn event(kind: &str, fields: &str) -> String {
+    format!("event: {kind}\ndata: {{\"type\":\"{kind}\"{fields}}}\n\n")
+}
+
+fn stop_reason(completion: &Completion) -> &'static str {
+    match completion.finish_reason.as_str() {
+        "tool_calls" => r#""tool_use""#,
+        "length" => r#""max_tokens""#,
+        _ => r#""end_turn""#,
+    }
+}
+
+fn usage(completion: &Completion) -> String {
+    let diagnostics = completion.diagnostics.as_ref();
+    let cached = diagnostics.map_or(0, |diagnostics| diagnostics.cached_prompt_tokens);
+    let new = completion.usage.prompt_tokens - cached;
+    let written = completion.usage.completion_tokens;
+    format!(
+        r#"{{"input_tokens":{new},"cache_creation_input_tokens":0,"cache_read_input_tokens":{cached},"output_tokens":{written}}}"#
+    )
+}
+
+impl Messages {
+    fn message(&self, content: &str, stop_reason: &str, usage: &str) -> String {
+        format!(
+            r#"{{"id":"msg_{}","type":"message","role":"assistant","model":{},"content":[{content}],"stop_reason":{stop_reason},"stop_sequence":null,"usage":{usage}}}"#,
+            self.id,
+            quoted(&self.model)
+        )
+    }
+
+    fn begin(&mut self) -> String {
+        if self.begun {
+            return String::new();
+        }
+        self.begun = true;
+        let message = self.message("", "null", r#"{"input_tokens":0,"output_tokens":0}"#);
+        event("message_start", &format!(r#","message":{message}"#))
+    }
+
+    fn close(&mut self) -> String {
+        if self.open.take().is_none() {
+            return String::new();
+        }
+        let index = self.index;
+        self.index += 1;
+        event("content_block_stop", &format!(r#","index":{index}"#))
+    }
+
+    /// Goes on with a block of this kind, or else begins one with the fields.
+    fn block(&mut self, kind: &'static str, fields: &str) -> String {
+        if self.open == Some(kind) {
+            return String::new();
+        }
+        let closed = self.close();
+        self.open = Some(kind);
+        let index = self.index;
+        let block = format!(r#","index":{index},"content_block":{{"type":"{kind}"{fields}}}"#);
+        closed + &event("content_block_start", &block)
+    }
+
+    fn delta(&self, kind: &str, field: &str, text: &str) -> String {
+        let (index, text) = (self.index, quoted(text));
+        let delta = format!(r#","index":{index},"delta":{{"type":"{kind}","{field}":{text}}}"#);
+        event("content_block_delta", &delta)
+    }
+}
+
+impl Protocol for Messages {
+    fn parse(body: &[u8], _: &str) -> Result<ChatRequest, ApiError> {
+        parse_messages_request(body)
+    }
+
+    fn new(id: u64, request: &ChatRequest) -> Self {
+        Self {
+            id,
+            model: String::from(&request.model),
+            begun: false,
+            open: None,
+            index: 0,
+        }
+    }
+
+    fn next(&mut self, part: &OutputEvent) -> String {
+        let mut output = self.begin();
+        match part {
+            OutputEvent::Reasoning(text) => {
+                output += &self.block("thinking", r#","thinking":"","signature":"""#);
+                output += &self.delta("thinking_delta", "thinking", text);
+            }
+            OutputEvent::Content(text) => {
+                output += &self.block("text", r#","text":"""#);
+                output += &self.delta("text_delta", "text", text);
+            }
+            OutputEvent::ToolCall(call) => {
+                let (id, name) = (quoted(&call.id), quoted(&call.name));
+                let fields = format!(r#","id":{id},"name":{name},"input":{{}}"#);
+                output += &self.block("tool_use", &fields);
+                output += &self.delta("input_json_delta", "partial_json", &call.arguments);
+                // The client may run this call while the model writes the next one.
+                output += &self.close();
+            }
+        }
+        output
+    }
+
+    fn end(&mut self, completion: &Completion) -> String {
+        let (stop_reason, usage) = (stop_reason(completion), usage(completion));
+        let delta = format!(
+            r#","delta":{{"stop_reason":{stop_reason},"stop_sequence":null}},"usage":{usage}"#
+        );
+        let events = [event("message_delta", &delta), event("message_stop", "")];
+        self.begin() + &self.close() + &events.concat()
+    }
+
+    fn error(error: &ApiError) -> String {
+        let kind = match error.status {
+            400 => "invalid_request_error",
+            429 => "rate_limit_error",
+            503 => "overloaded_error",
+            _ => "api_error",
+        };
+        let field = error.param.as_ref().map(|param| format!("{param}: "));
+        let message = quoted(&(field.unwrap_or_default() + &error.message));
+        format!(r#"{{"type":"error","error":{{"type":"{kind}","message":{message}}}}}"#)
+    }
+
+    fn failure(error: &ApiError) -> String {
+        format!("event: error\ndata: {}\n\n", Self::error(error))
+    }
+
+    fn whole(self, parts: Vec<OutputEvent>, completion: Completion) -> String {
+        let mut blocks = Vec::new();
+        for part in parts {
+            match (blocks.last_mut(), part) {
+                (Some(OutputEvent::Reasoning(text)), OutputEvent::Reasoning(more))
+                | (Some(OutputEvent::Content(text)), OutputEvent::Content(more)) => {
+                    text.push_str(&more);
+                }
+                (_, part) => blocks.push(part),
+            }
+        }
+        let render = |block: &OutputEvent| match block {
+            OutputEvent::Reasoning(text) => format!(
+                r#"{{"type":"thinking","thinking":{},"signature":""}}"#,
+                quoted(text)
+            ),
+            OutputEvent::Content(text) => {
+                format!(r#"{{"type":"text","text":{}}}"#, quoted(text))
+            }
+            OutputEvent::ToolCall(call) => format!(
+                r#"{{"type":"tool_use","id":{},"name":{},"input":{}}}"#,
+                quoted(&call.id),
+                quoted(&call.name),
+                call.arguments
+            ),
+        };
+        let content: Vec<String> = blocks.iter().map(render).collect();
+        self.message(
+            &content.join(","),
+            stop_reason(&completion),
+            &usage(&completion),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -371,4 +557,117 @@ fn requests_that_the_model_cannot_follow_are_refused() {
     }
     assert_eq!(parse_messages_request(b"{").unwrap_err().status, 400);
     assert_eq!(parse_messages_request(b"[]").unwrap_err().status, 400);
+}
+
+#[cfg(test)]
+fn parts() -> Vec<OutputEvent> {
+    let text = String::from;
+    let call = |id| ResponseToolCall {
+        id: text(id),
+        name: text("now"),
+        arguments: text(r#"{"b": "\""}"#),
+    };
+    vec![
+        OutputEvent::Reasoning(text("c")),
+        OutputEvent::Reasoning(text("d")),
+        OutputEvent::Content(text("e\n")),
+        OutputEvent::ToolCall(call("1")),
+        OutputEvent::ToolCall(call("2")),
+    ]
+}
+
+#[cfg(test)]
+fn completion(finish_reason: &str) -> Completion {
+    Completion {
+        usage: Usage {
+            prompt_tokens: 100,
+            completion_tokens: 9,
+            total_tokens: 109,
+        },
+        finish_reason: String::from(finish_reason),
+        diagnostics: Some(CompletionDiagnostics {
+            cached_prompt_tokens: 64,
+            prompt_ids: Vec::new(),
+            output_ids: Vec::new(),
+            prefill_ns: 0,
+            ttft_ns: None,
+            decode_ns: 0,
+            total_ns: 0,
+        }),
+    }
+}
+
+#[test]
+fn each_text_and_each_call_is_a_block_of_the_stream() {
+    let mut reply = Messages::new(7, &read(QUESTION, "").unwrap());
+    let mut stream: String = parts().iter().map(|part| reply.next(part)).collect();
+    stream.push_str(&reply.end(&completion("tool_calls")));
+    let events: Vec<(&str, &str)> = stream
+        .split_terminator("\n\n")
+        .map(|event| event.split_once("\ndata: ").unwrap())
+        .collect();
+    let usage = r#""usage":{"input_tokens":36,"cache_creation_input_tokens":0,"cache_read_input_tokens":64,"output_tokens":9}"#;
+    let end = format!(
+        r#"{{"type":"message_delta","delta":{{"stop_reason":"tool_use","stop_sequence":null}},{usage}}}"#
+    );
+    let expected = [
+        r#"{"type":"message_start","message":{"id":"msg_7","type":"message","role":"assistant","model":"any","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"c"}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"d"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"e\n"}}"#,
+        r#"{"type":"content_block_stop","index":1}"#,
+        r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"1","name":"now","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"b\": \"\\\"\"}"}}"#,
+        r#"{"type":"content_block_stop","index":2}"#,
+        r#"{"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"2","name":"now","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"b\": \"\\\"\"}"}}"#,
+        r#"{"type":"content_block_stop","index":3}"#,
+        &end,
+        r#"{"type":"message_stop"}"#,
+    ];
+    assert_eq!(events.len(), expected.len());
+    for ((name, data), expected) in events.into_iter().zip(expected) {
+        assert_eq!(data, expected);
+        let kind = name.strip_prefix("event: ").unwrap();
+        assert!(data.starts_with(&format!(r#"{{"type":"{kind}""#)), "{name}");
+    }
+}
+
+#[test]
+fn a_reply_that_is_not_streamed_has_the_same_blocks() {
+    for (finish, stop) in [
+        ("tool_calls", "tool_use"),
+        ("length", "max_tokens"),
+        ("stop", "end_turn"),
+    ] {
+        let reply = Messages::new(7, &read(QUESTION, "").unwrap());
+        let expected = [
+            r#"{"id":"msg_7","type":"message","role":"assistant","model":"any","content":["#,
+            r#"{"type":"thinking","thinking":"cd","signature":""},"#,
+            r#"{"type":"text","text":"e\n"},"#,
+            r#"{"type":"tool_use","id":"1","name":"now","input":{"b": "\""}},"#,
+            r#"{"type":"tool_use","id":"2","name":"now","input":{"b": "\""}}],"#,
+            &format!(r#""stop_reason":"{stop}","stop_sequence":null,"#),
+            r#""usage":{"input_tokens":36,"cache_creation_input_tokens":0,"cache_read_input_tokens":64,"output_tokens":9}}"#,
+        ];
+        assert_eq!(reply.whole(parts(), completion(finish)), expected.concat());
+    }
+}
+
+#[test]
+fn errors_have_the_names_that_clients_of_the_messages_api_know() {
+    for (status, kind) in [
+        (400, "invalid_request_error"),
+        (429, "rate_limit_error"),
+        (500, "api_error"),
+        (503, "overloaded_error"),
+    ] {
+        let error = ApiError::new(status, "", "b").with_param("a");
+        let expected =
+            format!(r#"{{"type":"error","error":{{"type":"{kind}","message":"a: b"}}}}"#);
+        assert_eq!(Messages::error(&error), expected);
+    }
 }

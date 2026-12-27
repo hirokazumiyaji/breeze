@@ -7,7 +7,8 @@ use crate::json::{JsonValue, OrderedJson};
 use crate::muse_tools::Function;
 use crate::sampling::Sampling;
 
-pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Agents send pictures and whole files. The original Messages API has the same limit.
+pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_QUEUE: usize = 8;
 
@@ -221,6 +222,8 @@ pub struct ChatRequest {
     pub max_tokens: Option<usize>,
     pub stream: bool,
     pub token_limit_field: &'static str,
+    /// Whether the reply may end before `max_tokens` because the context is full.
+    pub may_fill_context: bool,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub reasoning_effort: Option<String>,
@@ -742,6 +745,7 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
         max_tokens,
         stream,
         token_limit_field,
+        may_fill_context: false,
         temperature,
         top_p,
         reasoning_effort,
@@ -764,14 +768,17 @@ pub fn response_ok(body: &str, content_type: &str) -> Vec<u8> {
 }
 
 pub fn response_error(error: &ApiError) -> Vec<u8> {
-    let body = error.render();
+    response_failed(error.status, &error.render())
+}
+
+pub(crate) fn response_failed(status: u16, body: &str) -> Vec<u8> {
     let mut output = String::new();
     output.push_str("HTTP/1.1 ");
-    output.push_str(&error.status.to_string());
+    output.push_str(&status.to_string());
     output.push_str(" Error\r\nContent-Type: application/json\r\nContent-Length: ");
     output.push_str(&body.len().to_string());
     output.push_str("\r\nConnection: close\r\n\r\n");
-    output.push_str(&body);
+    output.push_str(body);
     output.into_bytes()
 }
 
