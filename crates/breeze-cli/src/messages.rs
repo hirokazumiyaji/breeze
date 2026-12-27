@@ -112,8 +112,9 @@ fn take_notes(instructions: &mut String) -> Option<String> {
 /// what the next one has, too, moves from the question to the instructions.
 fn share_reminders(texts: &mut Vec<String>, messages: &mut Vec<RequestMessage>) {
     let place = |text: &String| {
-        let text = text.strip_prefix(REMINDER[0])?.strip_suffix(REMINDER[1])?;
-        SHARED.iter().position(|start| text.starts_with(start))
+        let (text, behind) = text.strip_prefix(REMINDER[0])?.split_once(REMINDER[1])?;
+        let is_shared = |start: &&str| behind.is_empty() && text.starts_with(*start);
+        SHARED.iter().position(is_shared)
     };
     let all = texts.drain(..);
     let (mut shared, own): (Vec<_>, _) = all.partition(|text| place(text).is_some());
@@ -580,16 +581,19 @@ fn reminders_behind_a_summary_join_the_instructions_too() {
 }
 
 #[test]
-fn a_question_stays_a_question_behind_a_reminder_in_the_same_text() {
-    let text = "<system-reminder>\n# Environment\n</system-reminder>\n\nb";
-    let message = format!(r#"{{"role":"user","content":{}}}"#, quoted(text));
-    assert_eq!(
-        read(&message, r#","system":"a""#).unwrap().messages,
-        [
-            RequestMessage::new("system", "a"),
-            RequestMessage::new("user", text)
-        ]
-    );
+fn a_question_stays_a_question_next_to_reminders_in_the_same_text() {
+    let before = "<system-reminder>\n# Environment\n</system-reminder>\n\nb";
+    let around = format!("{before}\n<system-reminder>\nc\n</system-reminder>");
+    for text in [before, &around] {
+        let message = format!(r#"{{"role":"user","content":{}}}"#, quoted(text));
+        assert_eq!(
+            read(&message, r#","system":"a""#).unwrap().messages,
+            [
+                RequestMessage::new("system", "a"),
+                RequestMessage::new("user", text)
+            ]
+        );
+    }
 }
 
 #[test]
