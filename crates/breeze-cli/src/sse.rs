@@ -3,6 +3,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::api::{ApiError, ChatRequest, ChatResponse, parse_chat_request, push_json_string};
+#[cfg(test)]
+use crate::api::{CompletionDiagnostics, Usage};
 use crate::json::JsonValue;
 use crate::serve::{Completion, OutputEvent, Protocol};
 
@@ -17,6 +19,11 @@ pub struct SseSummary {
     pub errors: usize,
     pub done_count: usize,
     pub events: usize,
+}
+
+/// An event with a name, which its data repeats.
+pub(crate) fn event(kind: &str, fields: &str) -> String {
+    format!("event: {kind}\ndata: {{\"type\":\"{kind}\"{fields}}}\n\n")
 }
 
 /// The route `/v1/chat/completions`.
@@ -244,4 +251,40 @@ pub fn collect_sse(reply: &str) -> Result<SseSummary, SseError> {
         }
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+pub(crate) fn completion(finish_reason: &str) -> Completion {
+    Completion {
+        usage: Usage {
+            prompt_tokens: 100,
+            completion_tokens: 9,
+            total_tokens: 109,
+        },
+        finish_reason: String::from(finish_reason),
+        diagnostics: Some(CompletionDiagnostics {
+            cached_prompt_tokens: 64,
+            prompt_ids: Vec::new(),
+            output_ids: Vec::new(),
+            prefill_ns: 0,
+            ttft_ns: None,
+            decode_ns: 0,
+            total_ns: 0,
+        }),
+    }
+}
+
+/// Checks the data of the events in a stream, and that each has the name of its type.
+#[cfg(test)]
+pub(crate) fn assert_events(stream: &str, expected: &[&str]) {
+    let events = stream.split_terminator("\n\n");
+    let events: Vec<_> = events
+        .map(|event| event.split_once("\ndata: ").unwrap())
+        .collect();
+    assert_eq!(events.len(), expected.len(), "{stream}");
+    for ((name, data), expected) in events.into_iter().zip(expected) {
+        assert_eq!(data, *expected);
+        let kind = name.strip_prefix("event: ").unwrap();
+        assert!(data.starts_with(&format!(r#"{{"type":"{kind}""#)), "{name}");
+    }
 }
