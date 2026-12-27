@@ -10,6 +10,8 @@ use std::path::Path;
 
 use tokenizers::{DecodeOptions, EncodeOptions};
 
+#[cfg(feature = "serve")]
+use crate::muse_tools::render_call_start;
 use crate::muse_tools::{Function, escape_header, render_call, render_functions, render_result};
 use crate::tokenizer::{Message, Role, TokenId, TokenizerError};
 
@@ -71,6 +73,16 @@ impl MuseTokenizer {
             .first()
             .ok_or_else(|| MuseTokenizerError::Encode(String::from("empty encoding")))?;
         Ok(encoding.ids().iter().map(|id| TokenId::new(*id)).collect())
+    }
+
+    /// The header of a call and the beginning of its text.
+    #[cfg(feature = "serve")]
+    pub(crate) fn encode_call(&self, name: &str) -> Result<[Vec<u32>; 2], MuseTokenizerError> {
+        let header = format!(" to={}<|message|>", escape_header(name));
+        let ids = |text: &str| -> Result<Vec<u32>, MuseTokenizerError> {
+            Ok(self.encode(text)?.iter().map(|id| id.value()).collect())
+        };
+        Ok([ids(&header)?, ids(&render_call_start(name))?])
     }
 
     /// Decode token IDs to UTF-8 text using the model's byte-level decoder.
@@ -400,7 +412,8 @@ pub(crate) fn reply_tokenizer() -> MuseTokenizer {
         "version":"1.0",
         "added_tokens":[
             {"id":10,"content":" to=now","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
-            {"id":11,"content":"<atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
+            {"id":11,"content":"<atem:function_calls>\n<atem:invoke name=\"now\">\n","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
+            {"id":12,"content":"</atem:invoke>\n</atem:function_calls>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
             {"id":200007,"content":"<|eom|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
             {"id":200008,"content":"<|eot|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
             {"id":200022,"content":"<|start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
@@ -410,7 +423,7 @@ pub(crate) fn reply_tokenizer() -> MuseTokenizer {
         "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
         "model":{"type":"BPE","vocab":{
             "a":0,"ã":1,"ģ":2,"Ĥ":3,"aã":4,"assistant":5,"Ġto=self":6,"Ġto=commentary":7,"Ġto=user":8,"5":9,
-            " to=now":10,"<atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls>":11,
+            " to=now":10,"<atem:function_calls>\n<atem:invoke name=\"now\">\n":11,"</atem:invoke>\n</atem:function_calls>":12,
             "<|eom|>":200007,"<|eot|>":200008,"<|start|>":200022,"<|message|>":200023
         },"merges":[]}
     }"#,

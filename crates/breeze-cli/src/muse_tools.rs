@@ -120,6 +120,12 @@ fn escape_attribute(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// How the text of a call begins.
+pub(crate) fn render_call_start(name: &str) -> String {
+    let name = escape_attribute(name);
+    format!("<atem:function_calls>\n<atem:invoke name=\"{name}\">\n")
+}
+
 pub(crate) fn render_call(call: &ToolCall) -> String {
     let mut parameters = String::new();
     for (key, value) in call.arguments() {
@@ -131,10 +137,8 @@ pub(crate) fn render_call(call: &ToolCall) -> String {
             escape_content(&text)
         ));
     }
-    format!(
-        "<atem:function_calls>\n<atem:invoke name=\"{}\">\n{parameters}</atem:invoke>\n</atem:function_calls>",
-        escape_attribute(call.name())
-    )
+    let start = render_call_start(call.name());
+    format!("{start}{parameters}</atem:invoke>\n</atem:function_calls>")
 }
 
 pub(crate) fn render_result(name: &str, result: &str) -> String {

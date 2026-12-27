@@ -23,9 +23,9 @@ use crate::generate::{FinishReason, GenerateError, StateCursor, Worker};
 use crate::muse_backend::{is_muse_model, load_muse};
 use crate::muse_gguf::recommended_sampling;
 use crate::muse_tokenizer::{MuseTokenizer, ReasoningEffort, ReplyText};
-use crate::muse_tools::{escape_header, read_arguments};
+use crate::muse_tools::read_arguments;
 use crate::options::parse_size;
-use crate::sampling::Sampling;
+use crate::sampling::{Reply, Sampling};
 use crate::sse::{
     render_content_chunk, render_diagnostics_chunk, render_reasoning_chunk, render_tool_chunk,
 };
@@ -869,7 +869,7 @@ impl ChatBackend for WorkerBackend {
             &prompt,
             max_tokens,
             &stops,
-            &request.sampling(&Sampling::GREEDY),
+            Reply::new(&request.sampling(&Sampling::GREEDY)),
             cancel,
             &mut |token| {
                 let mut delta = String::new();
@@ -1000,10 +1000,13 @@ where
             .map_err(invalid_request)?;
         let mut prompt: Vec<u32> = encoded.iter().map(|token| token.value()).collect();
         if let Some(name) = &request.tool_choice {
-            let header = format!(" to={}<|message|>", escape_header(name));
-            let header = self.tokenizer.encode(&header).map_err(invalid_request)?;
-            prompt.extend(header.iter().map(|token| token.value()));
+            let call = self.tokenizer.encode_call(name).map_err(invalid_request)?;
+            prompt.extend(call.into_iter().flatten());
         }
+        let tools = request.tools.iter();
+        let starts = tools.map(|tool| self.tokenizer.encode_call(tool.name()));
+        let starts = starts.collect::<Result<_, _>>().map_err(invalid_request)?;
+        let reply = Reply::with_calls(&request.sampling(&self.sampling), starts);
         let max_tokens = request
             .max_tokens
             .unwrap_or_else(|| self.worker.longest_reply(&prompt));
@@ -1016,7 +1019,7 @@ where
             &self.tokenizer,
             &prompt,
             max_tokens,
-            &request.sampling(&self.sampling),
+            reply,
             cancel,
             |text| {
                 emit(match text {
@@ -1579,10 +1582,12 @@ fn tool_reply(
     Ok((completion, content, calls))
 }
 
-/// Tells the client that it looks up "a" and calls the function twice.
+/// Tells the client that it looks up "a" and calls the function twice. The second call would
+/// begin with the token that ended its header.
 #[cfg(test)]
-const CALLS: [u32; 15] = [
-    7, 200_023, 0, 200_007, 200_022, 5, 10, 200_023, 11, 200_007, 200_022, 5, 10, 200_023, 11,
+const CALLS: [u32; 17] = [
+    7, 200_023, 0, 200_007, 200_022, 5, 10, 200_023, 11, 12, 200_007, 200_022, 5, 10, 200_023,
+    200_023, 12,
 ];
 
 #[test]
@@ -1600,8 +1605,8 @@ fn muse_calls_the_tools_of_the_client() {
     let prompt = completion.diagnostics.unwrap().prompt_ids;
     assert!(
         prompt
-            .windows(4)
-            .any(|ids| ids == [10, 200_023, 11, 200_008])
+            .windows(5)
+            .any(|ids| ids == [10, 200_023, 11, 12, 200_008])
     );
 }
 
@@ -1610,22 +1615,26 @@ fn a_reply_that_is_cut_or_calls_nothing_ends_without_calls() {
     let (completion, content, calls) = tool_reply(r#","max_tokens":9"#, &CALLS).unwrap();
     assert_eq!((content.as_str(), calls.len()), ("a", 0));
     assert_eq!(completion.finish_reason, "length");
-    let (completion, content, calls) = tool_reply("", &[10, 200_023, 0]).unwrap();
-    assert_eq!((content.as_str(), calls.len()), ("a", 0));
+    let (completion, content, calls) = tool_reply("", &[10, 200_023, 11, 0]).unwrap();
+    assert!(
+        content.ends_with("\n<atem:invoke name=\"now\">\na"),
+        "{content}"
+    );
+    assert_eq!(calls.len(), 0);
     assert_eq!(completion.finish_reason, "stop");
 }
 
 #[test]
 fn a_reply_starts_inside_the_call_that_the_client_chose() {
     let choice = r#","tool_choice":{"type":"function","function":{"name":"now"}}"#;
-    let (completion, _, calls) = tool_reply(choice, &[11]).unwrap();
+    let (completion, _, calls) = tool_reply(choice, &[12]).unwrap();
     assert_eq!((calls.len(), calls[0].name.as_str()), (1, "now"));
     assert!(
         completion
             .diagnostics
             .unwrap()
             .prompt_ids
-            .ends_with(&[10, 200_023])
+            .ends_with(&[10, 200_023, 11])
     );
 }
 
