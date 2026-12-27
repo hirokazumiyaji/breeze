@@ -131,9 +131,22 @@ pub(crate) fn render_call_start(name: &str) -> String {
     format!("<atem:function_calls>\n<atem:invoke name=\"{name}\">\n")
 }
 
-pub(crate) fn render_call(call: &ToolCall) -> String {
+/// The id of a call ends with the number of arguments that the model wrote. Clients may add
+/// defaults, but only the same text matches the reply in the cache.
+pub(crate) fn render_call(call: &ToolCall, functions: &[Function]) -> String {
+    let written = call.id().and_then(|id| id.rsplit('_').next()?.parse().ok());
+    let schemas = properties(functions, call.name());
+    let is_default = |(key, value): &(String, OrderedJson)| {
+        schemas.and_then(|schemas| schemas.get(key)?.get("default")) == Some(value)
+    };
+    let defaults = call.arguments().iter().filter(|pair| is_default(pair));
+    let added = written == Some(call.arguments().len() - defaults.count());
     let mut parameters = String::new();
-    for (key, value) in call.arguments() {
+    for pair in call.arguments() {
+        if added && is_default(pair) {
+            continue;
+        }
+        let (key, value) = pair;
         let mut text = String::new();
         render_as_text(value, &mut text);
         parameters.push_str(&format!(
@@ -153,23 +166,29 @@ pub(crate) fn render_result(name: &str, result: &str) -> String {
     )
 }
 
-/// Read the body of a call to a function as the JSON object of its arguments.
+/// What the schema of a function says about its arguments.
+fn properties<'a>(
+    functions: impl IntoIterator<Item = &'a Function>,
+    name: &str,
+) -> Option<&'a OrderedJson> {
+    let function = functions.into_iter().find(|function| function.name == name);
+    function?.parameters.get("properties")
+}
+
+/// Read the body of a call to a function as the JSON object of its arguments and count them.
 pub fn read_arguments<'a>(
     functions: impl IntoIterator<Item = &'a Function>,
     name: &str,
     body: &str,
-) -> Option<String> {
+) -> Option<(String, usize)> {
     let (_, rest) = body.split_once("<atem:invoke name=\"")?;
     let (_, rest) = rest.split_once("\">")?;
     let (rest, _) = rest.rsplit_once("</atem:invoke>")?;
     let parameters = rest.trim();
     if parameters.is_empty() {
-        return Some(String::from("{}"));
+        return Some((String::from("{}"), 0));
     }
-    let properties = functions
-        .into_iter()
-        .find(|function| function.name == name)
-        .and_then(|function| function.parameters.get("properties"));
+    let properties = properties(functions, name);
     let mut arguments = String::new();
     for parameter in parameters
         .strip_prefix("<atem:parameter name=\"")?
@@ -189,8 +208,10 @@ pub fn read_arguments<'a>(
     }
     arguments.push('}');
     // The client sends the call back, and repeated names would be refused then.
-    OrderedJson::parse(&arguments).ok()?;
-    Some(arguments)
+    match OrderedJson::parse(&arguments) {
+        Ok(OrderedJson::Object(pairs)) => Some((arguments, pairs.len())),
+        _ => None,
+    }
 }
 
 /// The model writes strings without quotes, so only the schema tells the
@@ -224,13 +245,13 @@ fn allows(schema: &OrderedJson, kind: &str) -> bool {
 }
 
 #[cfg(test)]
-fn arguments(body: &str) -> Option<String> {
+fn functions() -> [Function; 2] {
     let schema = r#"{"type":"object","properties":{
         "path":{"type":"string"},
         "text":{"type":"string"},
-        "count":{"type":"integer"},
+        "count":{"type":"integer","default":0},
         "ratio":{"type":"number"},
-        "all":{"type":"boolean"},
+        "all":{"type":"boolean","default":false},
         "tags":{"type":"array"},
         "owner":{"type":["string","null"]},
         "group":{"type":["string","null"]},
@@ -240,11 +261,16 @@ fn arguments(body: &str) -> Option<String> {
     let Ok(OrderedJson::Object(parameters)) = OrderedJson::parse(schema) else {
         panic!("the schema is an object");
     };
-    let functions = [
+    [
         Function::new("now", "", Vec::new()),
         Function::new("edit", "", parameters),
-    ];
-    read_arguments(&functions, "edit", body)
+    ]
+}
+
+#[cfg(test)]
+fn arguments(body: &str) -> Option<String> {
+    let (arguments, _) = read_arguments(&functions(), "edit", body)?;
+    Some(arguments)
 }
 
 /// A client sends the call back, and its text must match the reply in the cache.
@@ -273,9 +299,29 @@ c </atem:parameter>
         r#"{"path": "007", "text": " \"a\" <b>\n\nc ", "count": 7, "ratio": 0.5, "all": true, "tags": ["a", {"b": 1}], "owner": null, "group": "12", "note": "12", "limit": 12, "undeclared": 12}"#
     );
     assert_eq!(
-        render_call(&ToolCall::new("edit", &arguments).unwrap()),
+        render_call(&ToolCall::new("edit", &arguments).unwrap(), &functions()),
         body
     );
+}
+
+/// Claude Code adds the defaults that the model left out.
+#[test]
+fn a_default_that_the_client_added_is_left_out() {
+    let render = |id: &str, arguments: &str| {
+        let call = ToolCall::new("edit", arguments).unwrap().with_id(id);
+        render_call(&call, &functions())
+    };
+    let written = render("call_5_1_1", r#"{"path": "a"}"#);
+    let (added, other) = (
+        r#"{"all": false, "path": "a"}"#,
+        r#"{"all": true, "path": "a"}"#,
+    );
+    assert_eq!(render("call_5_1_1", added), written);
+    assert_ne!(render("call_5_1_1", other), written);
+    assert_ne!(render("call_5_1_2", added), written);
+    assert_ne!(render("toolu_5a", added), written);
+    let one_of_two = r#"{"all": false, "path": "a", "count": 0}"#;
+    assert!(render("call_5_1_2", one_of_two).contains("name=\"all\""));
 }
 
 #[test]

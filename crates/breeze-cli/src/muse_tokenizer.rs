@@ -259,7 +259,7 @@ pub fn render_chat(
                     let header = format!("assistant to={}", escape_header(call.name()));
                     let last = index + 1 == calls.len();
                     let end = if last { "<|eot|>" } else { "<|eom|>" };
-                    push_message(&mut output, &header, &render_call(call), end);
+                    push_message(&mut output, &header, &render_call(call, tools), end);
                 }
             }
             Role::Tool => {
