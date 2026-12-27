@@ -43,6 +43,8 @@ For tools with Qwen, support one function call per reply. Compile each name and 
 
 No grammar constrains the arguments that Muse writes. It has its own format for calls and writes several per reply if it wants to. The header of a call names the function, and the text repeats that name. Do not let the model choose this beginning of the text, because it sometimes gets it wrong. Convert each value by the type that the parameter schema declares and leave the check of the arguments to the client. Return a call that does not follow the format as text. Clients may add the default of a parameter that the model left out, as Claude Code does with `replace_all`. So let the ID of a call end with the number of arguments that the model wrote. If just as many come back that differ from their default, leave the others out, because only the text that the model wrote matches the cache.
 
+Give Muse all texts as they are, and encode them without looking for special tokens. The official chat template adds a space to `<|`, `<image>` and `<video>` instead, so that nobody can write special tokens. A coding agent then reads something else than the file has, fails to edit such lines or writes the space into the file.
+
 ## CLI surface
 
 Resolve model arguments as local directories. Examples assume those directories exist in the working directory. All commands below are planned interfaces.

@@ -1,7 +1,6 @@
 //! The tool call format of Muse Glimmer 1.5.
 
 use crate::json::{OrderedJson, render_string};
-use crate::muse_tokenizer::escape_content;
 use crate::tokenizer::{ToolCall, render_as_text};
 
 const CALL_FORMAT: &str = r#"In this environment you have access to a set of tools you can use to answer the user's question.
@@ -109,11 +108,11 @@ pub(crate) fn render_functions(functions: &[Function]) -> String {
         .iter()
         .map(|function| function.render() + "\n")
         .collect();
-    format!("{CALL_FORMAT}{}{CALL_EXAMPLES}", escape_content(&lines))
+    format!("{CALL_FORMAT}{lines}{CALL_EXAMPLES}")
 }
 
 pub(crate) fn escape_header(text: &str) -> String {
-    escape_content(text).replace(['\r', '\n'], " ")
+    text.replace(['\r', '\n'], " ")
 }
 
 fn escape_attribute(text: &str) -> String {
@@ -152,7 +151,7 @@ pub(crate) fn render_call(call: &ToolCall, functions: &[Function]) -> String {
         parameters.push_str(&format!(
             "<atem:parameter name=\"{}\">{}</atem:parameter>\n",
             escape_attribute(key),
-            escape_content(&text)
+            text
         ));
     }
     let start = render_call_start(call.name());

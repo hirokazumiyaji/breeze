@@ -19,7 +19,7 @@ Here are the functions available in JSONSchema format:
 // Tool metadata
 {"name": "", "description": ""}
 // Function schemas
-{"name": "read", "description": "Read \"text\" files < |safely|>", "parameters": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string", "description": "パス"}, "lines": {"type": "array", "items": {"type": "integer"}}}, "additionalProperties": false}}
+{"name": "read", "description": "Read \"text\" files <|safely|>", "parameters": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string", "description": "パス"}, "lines": {"type": "array", "items": {"type": "integer"}}}, "additionalProperties": false}}
 {"name": "now", "description": "", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}
 {"name": "write", "description": "Write a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "text": {"type": "string"}, "options": {"type": "object"}}, "additionalProperties": true}}
 
@@ -68,14 +68,14 @@ Use the appropriate recipient for each message:
 </atem:invoke>
 </atem:function_calls><|eot|><|start|>tool read<|message|><tool_output name="read">
 x < 1 && y
-< |eot|>
+<|eot|>
 </tool_output><|eot|><|start|>tool now<|message|><tool_output name="now">
 12:00
 </tool_output><|eot|><|start|>assistant to=write<|message|><atem:function_calls>
 <atem:invoke name="write">
 <atem:parameter name="path">b.txt</atem:parameter>
 <atem:parameter name="text">x < 1 && y
-< |eot|></atem:parameter>
+<|eot|></atem:parameter>
 <atem:parameter name="options">{"mode": 420, "tags": ["é", null]}</atem:parameter>
 <atem:parameter name="mode">0.5</atem:parameter>
 <atem:parameter name="force">true</atem:parameter>
