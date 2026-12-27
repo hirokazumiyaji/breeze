@@ -300,6 +300,57 @@ fn reasoning_is_reported_apart_from_the_content() {
 }
 
 #[test]
+fn the_responses_api_has_its_own_replies_and_errors() {
+    let server = start(
+        Box::new(MockBackend::new("ok")),
+        ServerConfig::tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+    )
+    .expect("server");
+    let address = server.tcp_addr().expect("addr");
+    let reply = |stream: bool, input: &str| {
+        let body = format!(r#"{{"model":"any","stream":{stream},"input":{input}}}"#);
+        let request = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (headers, body) = split_response(&read_response_tcp(address, &request));
+        (status(&headers), String::from_utf8(body).expect("utf8"))
+    };
+    let (code, whole) = reply(false, r#""reason""#);
+    let output = r#""output":[{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"plan"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]"#;
+    assert!(code == 200 && whole.contains(output), "{code} {whole}");
+    let (code, events) = reply(true, r#""reason""#);
+    assert_eq!(code, 200);
+    assert!(
+        events.starts_with("event: response.output_item.added\n"),
+        "{events}"
+    );
+    let (_, end) = events
+        .split_once("event: response.completed\n")
+        .expect("end");
+    assert!(end.contains(output), "{events}");
+    let pressure = ApiError::new(503, "service_unavailable", "pressure").render();
+    for stream in [false, true] {
+        let (code, error) = reply(stream, r#""fail503""#);
+        assert_eq!((code, &error), (503, &pressure));
+    }
+    let (code, error) = reply(true, "[]");
+    assert!(
+        code == 400 && error.contains(r#""param":"input""#),
+        "{error}"
+    );
+    let (code, events) = reply(true, r#""streamfail""#);
+    let (_, end) = events
+        .split_once("event: response.failed\n")
+        .expect("failure");
+    assert!(
+        code == 200 && end.contains("mid-stream failure"),
+        "{events}"
+    );
+    server.shutdown();
+}
+
+#[test]
 fn the_messages_api_has_its_own_replies_and_errors() {
     let server = start(
         Box::new(MockBackend::new("ok")),
