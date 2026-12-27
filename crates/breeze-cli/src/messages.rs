@@ -14,6 +14,24 @@ use crate::serve::{Completion, OutputEvent, Protocol};
 /// cache has them for the next conversations.
 const LATER_INSTRUCTIONS: &str = "Unexpected role \"system\". The Messages API accepts a top-level `system` parameter, not \"system\" as an input message role.";
 
+const REMINDER: [&str; 2] = ["<system-reminder>\n", "\n</system-reminder>"];
+
+/// How those reminders of Claude Code begin that the next conversation in a folder has, too.
+/// What changes more often comes later.
+const SHARED: [&str; 11] = [
+    "You are powered by the model",
+    "Available agent types",
+    "The following skills are available",
+    "The following deferred tools are now available",
+    "# MCP Server Instructions",
+    "Codebase and user instructions",
+    "# Memory",
+    "# Environment",
+    "Attribution for git commits",
+    "Auto-memory is shown below",
+    "SessionStart hook additional context",
+];
+
 const PARAGRAPH: &str = "\n\n";
 
 /// A part of a message.
@@ -81,6 +99,32 @@ fn read_texts(content: OrderedJson, later_tools: &[Function]) -> Option<Vec<Stri
     blocks.into_iter().map(text).collect()
 }
 
+/// Takes out the section that names the folder for notes on the project, as a reminder.
+fn take_notes(instructions: &mut String) -> Option<String> {
+    let start = instructions.find("\n# Memory\n")?;
+    let next = instructions[start + 1..].find("\n# ");
+    let end = next.map_or(instructions.len(), |next| start + 1 + next);
+    let notes: String = instructions.drain(start..end).collect();
+    Some([REMINDER[0], notes.trim(), REMINDER[1]].concat())
+}
+
+/// The cache only has what comes before the first difference to another conversation. So
+/// what the next one has, too, moves from the question to the instructions.
+fn share_reminders(texts: &mut Vec<String>, messages: &mut Vec<RequestMessage>) {
+    let place = |text: &String| {
+        let text = text.strip_prefix(REMINDER[0])?.strip_suffix(REMINDER[1])?;
+        SHARED.iter().position(|start| text.starts_with(start))
+    };
+    let all = texts.drain(..);
+    let (mut shared, own): (Vec<_>, _) = all.partition(|text| place(text).is_some());
+    *texts = own;
+    if !shared.is_empty() {
+        shared.extend(take_notes(&mut messages[0].content));
+        shared.sort_by_key(place);
+        messages.insert(1, RequestMessage::new("system", shared.join(PARAGRAPH)));
+    }
+}
+
 fn read_message(
     mut message: OrderedJson,
     later_tools: &[Function],
@@ -105,6 +149,11 @@ fn read_message(
                 ..RequestMessage::new("tool", text)
             }),
         }
+    }
+    // Once only, because later messages must not change the beginning of the conversation.
+    let systems = messages.iter().filter(|message| message.role == "system");
+    if role == "user" && systems.count() == 1 {
+        share_reminders(&mut texts, messages);
     }
     if role == "assistant" || !texts.is_empty() {
         messages.push(RequestMessage {
@@ -460,6 +509,86 @@ fn a_header_that_changes_does_not_hide_the_instructions_from_the_cache() {
             ]
         );
     }
+}
+
+#[test]
+fn reminders_that_the_next_conversation_has_too_join_the_instructions() {
+    let reminder = |text| format!("<system-reminder>\n{text}\n</system-reminder>");
+    let shared = [
+        "You are powered by the model muse.",
+        "Available agent types for the Agent tool",
+        "The following skills are available",
+        "The following deferred tools are now available",
+        "# MCP Server Instructions",
+        "Codebase and user instructions are shown below",
+        "# Memory\n\n/project/memory/",
+        "# Environment\n/project",
+        "Attribution for git commits",
+        "Auto-memory is shown below",
+        "SessionStart hook additional context: Use skills.",
+    ]
+    .map(reminder);
+    let own = [
+        "SessionStart:startup hook success: 10:01",
+        "Result of calling the Read tool",
+        "As you answer the user's questions, you can use\n# gitStatus",
+        "Today's date is 2026-12-27.",
+    ]
+    .map(reminder);
+    // Claude Code has another order, and the notes in its instructions.
+    let sent = [&own[..2], &shared[7..], &shared[..6], &own[2..]];
+    let sent = Vec::from_iter(sent.into_iter().flatten().map(String::as_str).chain(["a"]));
+    let block = |text: &&str| format!(r#"{{"type":"text","text":{}}}"#, quoted(text));
+    let blocks = Vec::from_iter(sent.iter().map(block)).join(",");
+    let message = format!(r#"{{"role":"user","content":[{blocks}]}}"#);
+    let answer = r#"{"role":"assistant","content":"d"}"#;
+    let system = r##","system":"b\n\n# Memory\n\n/project/memory/\n\n# Context\n\nc""##;
+    let parsed = read(&[&message, answer, &message].join(","), system).unwrap();
+    assert_eq!(
+        parsed.messages,
+        [
+            RequestMessage::new("system", "b\n\n# Context\n\nc"),
+            RequestMessage::new("system", shared.join("\n\n")),
+            RequestMessage::new("user", [&own.join("\n\n"), "a"].join("\n\n")),
+            RequestMessage::new("assistant", "d"),
+            RequestMessage::new("user", sent.join("\n\n")),
+        ]
+    );
+}
+
+/// Claude Code sums up a long conversation and goes on with the next question.
+#[test]
+fn reminders_behind_a_summary_join_the_instructions_too() {
+    let summary = r#"{"role":"user","content":"b"},{"role":"assistant","content":"c"}"#;
+    let environment = "<system-reminder>\n# Environment\n</system-reminder>";
+    let blocks = format!(
+        r#"[{{"type":"text","text":{}}},{{"type":"text","text":"d"}}]"#,
+        quoted(environment)
+    );
+    let message = format!(r#"{summary},{{"role":"user","content":{blocks}}}"#);
+    assert_eq!(
+        read(&message, r#","system":"a""#).unwrap().messages,
+        [
+            RequestMessage::new("system", "a"),
+            RequestMessage::new("system", environment),
+            RequestMessage::new("user", "b"),
+            RequestMessage::new("assistant", "c"),
+            RequestMessage::new("user", "d"),
+        ]
+    );
+}
+
+#[test]
+fn a_question_stays_a_question_behind_a_reminder_in_the_same_text() {
+    let text = "<system-reminder>\n# Environment\n</system-reminder>\n\nb";
+    let message = format!(r#"{{"role":"user","content":{}}}"#, quoted(text));
+    assert_eq!(
+        read(&message, r#","system":"a""#).unwrap().messages,
+        [
+            RequestMessage::new("system", "a"),
+            RequestMessage::new("user", text)
+        ]
+    );
 }
 
 #[test]
