@@ -215,6 +215,7 @@ pub fn parse_messages_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         (None | Some("auto"), _) => None,
         (Some("none"), _) => {
             tools.clear();
+            later_tools.clear();
             None
         }
         (Some("tool"), Some(name)) if tools.iter().any(|tool| tool.name() == name) => {
@@ -652,6 +653,14 @@ fn tools_and_the_choice_among_them_are_read() {
         assert_eq!(request.tool_choice.as_deref(), chosen, "{choice}");
         assert_eq!(request.parallel_tool_calls, parallel, "{choice}");
     }
+}
+
+#[test]
+fn a_request_without_tools_does_not_load_them_later() {
+    let fields = r#","tool_choice":{"type":"none"},"tools":[
+        {"name":"now","input_schema":{},"defer_loading":true}
+    ]"#;
+    assert_eq!(read(QUESTION, fields).unwrap().callable().count(), 0);
 }
 
 #[test]

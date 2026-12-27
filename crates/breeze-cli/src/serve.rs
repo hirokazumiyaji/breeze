@@ -982,6 +982,10 @@ where
                     ReplyText::Call { .. } if calls > 0 && !request.parallel_tool_calls => {
                         return true;
                     }
+                    // The model may repeat a call from earlier in the conversation.
+                    ReplyText::Call { body, .. } if request.callable().next().is_none() => {
+                        OutputEvent::Content(body)
+                    }
                     ReplyText::Call { name, body } => {
                         match read_arguments(request.callable(), &name, &body) {
                             Some((arguments, count)) => {
@@ -1602,6 +1606,15 @@ fn a_reply_that_is_cut_or_calls_nothing_ends_without_calls() {
         content.ends_with("\n<atem:invoke name=\"now\">\na"),
         "{content}"
     );
+    assert_eq!(calls.len(), 0);
+    assert_eq!(completion.finish_reason, "stop");
+}
+
+#[test]
+fn a_call_without_any_tools_is_sent_as_text() {
+    let reply = tool_reply(r#","tool_choice":"none""#, &[10, 200_023, 11, 12]);
+    let (completion, content, calls) = reply.unwrap();
+    assert!(content.contains("<atem:invoke name=\"now\">"), "{content}");
     assert_eq!(calls.len(), 0);
     assert_eq!(completion.finish_reason, "stop");
 }
