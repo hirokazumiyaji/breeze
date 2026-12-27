@@ -106,6 +106,32 @@ The very [first answer](docs/results/muse_glimmer_model.md#claude-code) began af
 
 Pictures and web search do not work. Anthropic [does not support](https://code.claude.com/docs/en/llm-gateway) Claude Code with models of others, so an update may break this. It worked with version 2.1.358.
 
+### Codex
+
+`serve` also answers the [Responses API](docs/design/serving.md#responses-api), so Codex can work with Muse, too. Start the server in the same way as [for Claude Code](#claude-code). Save these settings as `~/.codex/breeze.config.toml`, and start `codex -p breeze` in the folder of your project. Sessions without this option stay as they are.
+
+```toml
+model = "muse"
+model_provider = "breeze"
+model_context_window = 120000
+model_reasoning_effort = "medium"
+
+[model_providers.breeze]
+name = "Breeze"
+base_url = "http://127.0.0.1:8080/v1"
+
+[model_providers.breeze.capabilities]
+remote_compaction = "v2"
+```
+
+Codex warns that it does not know the model. This does no harm. To see how Muse reasons, add `show_raw_agent_reasoning = true` at the top.
+
+When 90% of `model_context_window` are full, Codex asks for a summary to go on with. With the last setting, Muse can write it without reading everything again. At 107,000 tokens, this took [42 instead of 598 seconds](docs/results/muse_glimmer_model.md#codex). If the conversation and its summary do not fit into the context of the server, Codex cannot go on. Several commands at once can print a lot. So keep `model_context_window` about 11,000 tokens smaller than the context of the server.
+
+The very first answer began after 43 seconds. Later sessions began to answer after 0.6 seconds in the same folder and after 2.5 in another one. When the server had been started again, they took 1.5 and 2.5 seconds. With 120 skills, three MCP servers and long rules, the first answer began after 151 seconds and later ones after 0.5 to 2.6. A small change to a Python module with its tests took about 80 seconds.
+
+Pictures, web search and answers with a JSON schema do not work. It worked with version 0.179.0.
+
 ## Implementation rules
 
 - Keep domain logic and model math in `no_std` crates. Isolate files, threads, networking and GPU access in host adapters.

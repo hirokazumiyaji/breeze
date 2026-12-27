@@ -2196,6 +2196,104 @@ the auto mode for permissions, which is the default on the screen, the original 
 actions before they run. Without this check, Claude Code stopped at the first one with a
 notice. With the settings in the README, it asks for permission instead and then goes on.
 
+### Codex
+
+`serve` also answers the [Responses API](../design/serving.md#responses-api), so Codex can
+use Muse, too. Version 0.179.0 worked with the settings
+[in the README](../../README.md#codex) on 2026-12-28, on AC power and next to other programs.
+For the measurements, it ran in a sandbox and did not ask before commands.
+
+**First words.** Codex sends about 8,200 tokens of instructions and tools with `codex exec`,
+10,500 on the screen with its usual permissions, and more with extensions. Sessions on the screen
+with a short question, one after the other:
+
+| Session | Processed (tokens) | First words (s) | With extensions: processed | First words (s) |
+| --- | ---: | ---: | ---: | ---: |
+| First one | 10,549 | 43.3 | 33,813 | 151.0 |
+| Same folder | 53 | 0.6 | 21 | 0.5 |
+| Another folder | 501 | 2.5 | 469 | 2.6 |
+| Same folder, after a restart of the server | 53 | 1.5 | 21 | 1.7 |
+| New folder, after a restart | 501 | 2.5 | 469 | 2.6 |
+
+The extensions are made up: 120 skills, three MCP servers with 40 tools each, an `AGENTS.md` of
+11,000 characters for all projects and one of 2,000 for this project. Before the server
+[changed the order](../design/serving.md#responses-api) of these texts, another folder took 10.4 s
+and the same one 11.9 s after a restart, even without the rules for this project. The first
+folder takes 0.7 GiB on the disk without extensions and 2.3 GiB with them, and each further one
+36 MiB. A new version of `serve` does not use what an earlier one left there, so its first
+session takes as long as the very first one.
+
+**Rules.** Rules in another place might count less. So the versions before and after this change
+gave 100 answers each to five questions behind the same recorded beginning with extensions. Five
+rules stood among the others in `AGENTS.md`: the language, the last line of an answer, the command
+for the tests, `rg` for searches and no commit to `main`. Before the change, 96 answers followed
+them, and after it all 100. Both versions always named the folder, the date, the command for the
+tests and a skill when a question asked for them.
+
+**Tasks.** Codex did the tasks that [Claude Code](#claude-code) did, both with the effort
+`medium`. Alone, the change to `configparser.py` took 82 s, and 93 to 115 s with Claude Code.
+The new function in `textwrap.py` took 79 s. The task with two subagents took 225 s. In each
+row of this table, four tasks ran at the same time:
+
+| Four tasks | Program | All ready after (s) | Written (tokens) | Hidden tests |
+| --- | --- | ---: | ---: | --- |
+| Two new functions, two bug fixes | Codex | 473 | 14,641 | all passed |
+| | Claude Code | 495 | 17,737 | all passed |
+| Four times the harder bug fix | Codex | 367 | 11,859 | 4 of 4 fixes |
+| | Claude Code, three runs | 403 | 13,152 | 8 of 12 fixes |
+| Four modules from specifications | Codex | 761 | 54,409 | 274 of 276 cases |
+| | Claude Code | 683 | 52,332 | 270 of 276 cases |
+
+These runs of Codex used the version before the new order of the instructions. With the new
+one, the first row took 461 s, and all tests passed again.
+
+Muse changed files with `apply_patch` in a shell command 23 times, and no patch failed. Codex
+sent all 345 items of the replies back as they were. After the first request of a session, Muse
+read a median of 36 tokens again. In three of 171 requests, it read 1,771 to 3,285 tokens of
+its own text again, probably because it had split a word in another way than the tokenizer.
+
+**Summaries.** Codex asks for a summary when a conversation fills 90% of the context. Its usual
+way leaves out the tools, so the prompt begins in another way, and Muse reads everything again.
+With `remote_compaction = "v2"`, Codex adds the request for a summary at the end instead. Both
+ways, one session each, with a context of 40,000 tokens in the settings while Codex read four
+modules and wrote an overview:
+
+| `remote_compaction` | Read for the summary (tokens) | First words (s) | Summary ready (s) | Session (s) |
+| --- | ---: | ---: | ---: | ---: |
+| not set | 29,090 | 137 | 183 | 438 |
+| `"v2"` | 2,566 | 13 | 62 | 373 |
+
+With the settings in the README, Codex read four large modules, 12,974 lines in all. At 107,532
+tokens it asked for a summary. Muse read 140 new tokens for it, and the summary was ready after
+42 s. The next command read on where the last one had ended, and the session was ready after
+791 s. The same conversation in the usual form took 598 s for the summary alone.
+
+Codex counts the tokens of the last reply and estimates what the commands have printed since
+then, up to about 10,000 characters for each command. If the request for the summary does not fit
+into the context of the server, Codex tries the same again with each new question and cannot go
+on. Its usual way leaves out the oldest items until the rest fits. So the settings in the README
+leave room for about seven long outputs at once. Muse called three tools at once at most in 375
+steps, and what they printed had up to 6,057 tokens.
+
+The server begins these summaries as a text to the user. So Muse neither reasons nor calls a
+tool, which would end the session with an error. Four such summaries named the same files,
+commands and open points as those with reasoning.
+
+**Instructions of tool servers.** Codex sends them as the description of a group of tools, and
+Muse has no such groups. The server puts them before the description of the first tool. A server
+for notes demanded that Muse reads the note `rules` before all others. Muse did so in 5 of 5
+replies, and in 0 of 5 without this text.
+
+**Going on.** After Esc in the middle of the reasoning, the next question used the cache for all
+but 89 tokens. `codex resume` read 56 of 14,328 tokens again. A `/compact` by hand was ready after
+7 s, and Muse still knew a word that it had to remember. `codex review` found the fault that was
+put into `textwrap.py`, with the right reason, after 58 s.
+
+**Not working.** Muse is told that a picture was left out. The web search runs on the servers of
+the original service. Codex asks for the title of a conversation with a JSON schema, which the
+server refuses, and then shows the question instead. It does not know the model and warns about
+that, and it only shows the reasoning with `show_raw_agent_reasoning = true`.
+
 ## Historical measurements and limits
 
 - This is the portable text-only model core plus tokenizer, loader and
