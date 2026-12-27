@@ -60,15 +60,18 @@ impl MuseTokenizer {
         Ok(Self { inner })
     }
 
-    fn options() -> EncodeOptions {
-        EncodeOptions::default().with_add_special_tokens(false)
-    }
-
     /// Encode text, recognizing Muse added special tokens without adding BOS.
     pub fn encode(&self, text: &str) -> Result<Vec<TokenId>, MuseTokenizerError> {
+        self.encode_with(text, false)
+    }
+
+    fn encode_with(&self, text: &str, plain: bool) -> Result<Vec<TokenId>, MuseTokenizerError> {
+        let options = EncodeOptions::default()
+            .with_add_special_tokens(false)
+            .with_encode_special_tokens(plain);
         let encodings = self
             .inner
-            .encode(text, &Self::options())
+            .encode(text, &options)
             .wait()
             .map_err(|error| MuseTokenizerError::Encode(error.to_string()))?;
         let encoding = encodings
@@ -80,11 +83,25 @@ impl MuseTokenizer {
     /// The header of a call and the beginning of its text.
     #[cfg(feature = "serve")]
     pub(crate) fn encode_call(&self, name: &str) -> Result<[Vec<u32>; 2], MuseTokenizerError> {
-        let header = format!(" to={}<|message|>", escape_header(name));
-        let ids = |text: &str| -> Result<Vec<u32>, MuseTokenizerError> {
-            Ok(self.encode(text)?.iter().map(|id| id.value()).collect())
+        let header = format!(" to={}", escape_header(name));
+        let header = [Piece::Text(header), Piece::Special("<|message|>")];
+        let start = [Piece::Text(render_call_start(name))];
+        let ids = |pieces: &[Piece]| -> Result<Vec<u32>, MuseTokenizerError> {
+            let ids = self.encode_pieces(pieces)?;
+            Ok(ids.iter().map(|id| id.value()).collect())
         };
-        Ok([ids(&header)?, ids(&render_call_start(name))?])
+        Ok([ids(&header)?, ids(&start)?])
+    }
+
+    fn encode_pieces(&self, pieces: &[Piece]) -> Result<Vec<TokenId>, MuseTokenizerError> {
+        let mut ids = Vec::new();
+        for piece in pieces {
+            ids.extend(match piece {
+                Piece::Special(token) => self.encode_with(token, false)?,
+                Piece::Text(text) => self.encode_with(text, true)?,
+            });
+        }
+        Ok(ids)
     }
 
     /// Decode token IDs to UTF-8 text using the model's byte-level decoder.
@@ -108,21 +125,22 @@ impl MuseTokenizer {
         current_date: Option<&str>,
         reasoning_effort: &ReasoningEffort,
     ) -> Result<Vec<TokenId>, MuseTokenizerError> {
-        let rendered = render_chat(
+        self.encode_pieces(&render_chat(
             messages,
             tools,
             add_generation_prompt,
             current_date,
             reasoning_effort,
-        )?;
-        self.encode(&rendered)
+        )?)
     }
 }
 
-pub(crate) fn escape_content(text: &str) -> String {
-    text.replace("<|", "< |")
-        .replace("<image>", "< image>")
-        .replace("<video>", "< video>")
+/// A piece of a prompt. The official chat template adds a space to every `<|` in a text, so
+/// that nobody can write special tokens. Then an agent could not change such a line of a file.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Piece {
+    Special(&'static str),
+    Text(String),
 }
 
 /// How long the model reasons before it answers. The official chat template
@@ -157,10 +175,19 @@ fn message_text(message: &Message) -> Result<String, MuseTokenizerError> {
     Ok(parts.join(""))
 }
 
-fn push_message(output: &mut String, header: &str, body: &str, end: &str) {
-    for text in ["<|start|>", header, "<|message|>", body, end] {
-        output.push_str(text);
-    }
+fn push_message(
+    output: &mut Vec<Piece>,
+    header: impl Into<String>,
+    body: impl Into<String>,
+    end: &'static str,
+) {
+    output.extend([
+        Piece::Special("<|start|>"),
+        Piece::Text(header.into()),
+        Piece::Special("<|message|>"),
+        Piece::Text(body.into()),
+        Piece::Special(end),
+    ]);
 }
 
 /// Render Muse Glimmer 1.5's chat template without images and video.
@@ -170,21 +197,20 @@ pub fn render_chat(
     add_generation_prompt: bool,
     current_date: Option<&str>,
     reasoning_effort: &ReasoningEffort,
-) -> Result<String, MuseTokenizerError> {
+) -> Result<Vec<Piece>, MuseTokenizerError> {
     let strength = match reasoning_effort {
         ReasoningEffort::Low => 8,
         ReasoningEffort::Medium => 32,
         ReasoningEffort::High => 256,
         ReasoningEffort::Xhigh => 512,
     };
-    let mut output = String::from("<|begin_of_text|>");
+    let mut output = vec![Piece::Special("<|begin_of_text|>")];
     let mut rest = messages;
     let mut instructions: Option<String> = None;
     if let Some(first) = messages.first()
         && matches!(first.role_ref(), Role::System | Role::Developer)
     {
-        let mut text = escape_content(&message_text(first)?);
-        text = text
+        let text = message_text(first)?
             .replace("Reasoning effort", "Reasoning strength")
             .replace("Reasoning Effort", "Reasoning Strength")
             .replace("reasoning effort", "reasoning strength")
@@ -228,38 +254,33 @@ pub fn render_chat(
 - \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n\
 # Valid recipients: \"self\", \"commentary\"{tool_recipient}, \"user\"."
     ));
-    push_message(&mut output, "system", &system_parts.join("\n\n"), "<|eot|>");
+    push_message(&mut output, "system", system_parts.join("\n\n"), "<|eot|>");
     for (index, message) in rest.iter().enumerate() {
-        let body = escape_content(&message_text(message)?);
+        let body = message_text(message)?;
         match message.role_ref() {
-            Role::System => push_message(&mut output, "system", &body, "<|eot|>"),
-            Role::Developer => push_message(&mut output, "developer", &body, "<|eot|>"),
-            Role::User => push_message(&mut output, "user", &body, "<|eot|>"),
+            Role::System => push_message(&mut output, "system", body, "<|eot|>"),
+            Role::Developer => push_message(&mut output, "developer", body, "<|eot|>"),
+            Role::User => push_message(&mut output, "user", body, "<|eot|>"),
             Role::Assistant => {
                 let reasoning = message.reasoning_text();
                 if let Some(text) = reasoning
                     && !text.is_empty()
                 {
-                    push_message(
-                        &mut output,
-                        "assistant to=self",
-                        &escape_content(text),
-                        "<|eom|>",
-                    );
+                    push_message(&mut output, "assistant to=self", text, "<|eom|>");
                 }
                 let calls = message.tool_calls();
                 if calls.is_empty() {
                     if !body.is_empty() || reasoning.is_none() {
-                        push_message(&mut output, "assistant to=user", &body, "<|eot|>");
+                        push_message(&mut output, "assistant to=user", body, "<|eot|>");
                     }
                 } else if !body.is_empty() {
-                    push_message(&mut output, "assistant to=commentary", &body, "<|eom|>");
+                    push_message(&mut output, "assistant to=commentary", body, "<|eom|>");
                 }
                 for (index, call) in calls.iter().enumerate() {
                     let header = format!("assistant to={}", escape_header(call.name()));
                     let last = index + 1 == calls.len();
                     let end = if last { "<|eot|>" } else { "<|eom|>" };
-                    push_message(&mut output, &header, &render_call(call, tools), end);
+                    push_message(&mut output, header, render_call(call, tools), end);
                 }
             }
             Role::Tool => {
@@ -274,17 +295,14 @@ pub fn render_chat(
                         ))
                     })?;
                 let header = format!("tool {}", escape_header(call.name()));
-                push_message(
-                    &mut output,
-                    &header,
-                    &render_result(call.name(), &body),
-                    "<|eot|>",
-                );
+                let body = render_result(call.name(), &body);
+                push_message(&mut output, header, body, "<|eot|>");
             }
         }
     }
     if add_generation_prompt {
-        output.push_str("<|start|>assistant");
+        output.push(Piece::Special("<|start|>"));
+        output.push(Piece::Text(String::from("assistant")));
     }
     Ok(output)
 }

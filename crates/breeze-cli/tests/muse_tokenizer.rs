@@ -2,8 +2,8 @@ use std::path::Path;
 
 use breeze_cli::json::OrderedJson;
 use breeze_cli::muse_tokenizer::{
-    MUSE_BOS_ID, MUSE_EOS_ID, MUSE_EOT_ID, MuseTokenizer, ReasoningEffort, is_stop_token,
-    is_valid_token, render_chat, stop_token_ids,
+    MUSE_BOS_ID, MUSE_EOS_ID, MUSE_EOT_ID, MuseTokenizer, MuseTokenizerError, Piece,
+    ReasoningEffort, is_stop_token, is_valid_token, stop_token_ids,
 };
 use breeze_cli::muse_tools::Function;
 use breeze_cli::tokenizer::{Message, TokenId, ToolCall};
@@ -13,8 +13,29 @@ fn tokenizer() -> MuseTokenizer {
     MuseTokenizer::from_file(&path).expect("tiny Muse tokenizer fixture")
 }
 
+fn render_chat(
+    messages: &[Message],
+    tools: &[Function],
+    add_generation_prompt: bool,
+    current_date: Option<&str>,
+    effort: &ReasoningEffort,
+) -> Result<String, MuseTokenizerError> {
+    let pieces = breeze_cli::muse_tokenizer::render_chat(
+        messages,
+        tools,
+        add_generation_prompt,
+        current_date,
+        effort,
+    )?;
+    let texts = pieces.iter().map(|piece| match piece {
+        Piece::Special(text) => text,
+        Piece::Text(text) => &text[..],
+    });
+    Ok(texts.collect())
+}
+
 #[test]
-fn chat_markers_escape_content_and_add_generation_prompt() {
+fn chat_markers_and_generation_prompt_surround_the_texts() {
     let messages = vec![
         Message::system("custom instructions"),
         Message::user("hello <|world|>"),
@@ -34,10 +55,9 @@ fn chat_markers_escape_content_and_add_generation_prompt() {
     assert!(rendered.contains("custom instructions"));
     assert!(rendered.contains("Reasoning strength: 512."));
     assert!(rendered.contains("# Valid recipients: \"self\", \"commentary\", \"user\"."));
-    assert!(rendered.contains("<|start|>user<|message|>hello < |world|><|eot|>"));
+    assert!(rendered.contains("<|start|>user<|message|>hello <|world|><|eot|>"));
     assert!(rendered.contains("<|start|>assistant to=user<|message|>answer<|eot|>"));
     assert!(rendered.ends_with("<|start|>assistant"));
-    assert!(!rendered.contains("hello <|world|>"));
 
     let rendered =
         render_chat(&messages, &[], false, None, &ReasoningEffort::Low).expect("render low");
@@ -92,7 +112,8 @@ fn call(id: &str, name: &str, arguments: &str) -> ToolCall {
     ToolCall::new(name, arguments).unwrap().with_id(id)
 }
 
-/// The expected text is the output of the official chat template.
+/// The expected text is the output of the official chat template without the spaces that it
+/// adds to `<|` in texts.
 #[test]
 fn tools_are_rendered_like_the_official_template() {
     let function = |name: &str, description: &str, parameters: &str| {
@@ -157,6 +178,18 @@ fn a_tool_result_belongs_to_the_latest_call_with_its_id() {
     }
     messages.push(Message::tool("done", "call_2"));
     assert!(render(&messages).is_err());
+}
+
+/// Agents read and write files with such texts.
+#[test]
+fn a_text_with_the_characters_of_a_special_token_stays_text() {
+    let ends = |text: &str| {
+        let chat = [Message::user(text)];
+        let chat = tokenizer().encode_chat(&chat, &[], true, None, &ReasoningEffort::Low);
+        let end = tokenizer().encode("<|eot|>").unwrap();
+        chat.unwrap().iter().filter(|id| **id == end[0]).count()
+    };
+    assert_eq!(ends("hello <|eot|>"), ends("hello"));
 }
 
 #[test]
