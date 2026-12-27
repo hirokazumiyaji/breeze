@@ -91,19 +91,24 @@ impl Function {
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
+
+    pub(crate) fn render(&self) -> String {
+        let mut output = String::from("{\"name\": ");
+        render_string(&self.name, &mut output);
+        output.push_str(", \"description\": ");
+        render_string(&self.description, &mut output);
+        output.push_str(", \"parameters\": ");
+        self.parameters.render_json(&mut output);
+        output.push('}');
+        output
+    }
 }
 
 pub(crate) fn render_functions(functions: &[Function]) -> String {
-    let mut lines = String::new();
-    for function in functions {
-        lines.push_str("{\"name\": ");
-        render_string(&function.name, &mut lines);
-        lines.push_str(", \"description\": ");
-        render_string(&function.description, &mut lines);
-        lines.push_str(", \"parameters\": ");
-        function.parameters.render_json(&mut lines);
-        lines.push_str("}\n");
-    }
+    let lines: String = functions
+        .iter()
+        .map(|function| function.render() + "\n")
+        .collect();
     format!("{CALL_FORMAT}{}{CALL_EXAMPLES}", escape_content(&lines))
 }
 
@@ -149,7 +154,11 @@ pub(crate) fn render_result(name: &str, result: &str) -> String {
 }
 
 /// Read the body of a call to a function as the JSON object of its arguments.
-pub fn read_arguments(functions: &[Function], name: &str, body: &str) -> Option<String> {
+pub fn read_arguments<'a>(
+    functions: impl IntoIterator<Item = &'a Function>,
+    name: &str,
+    body: &str,
+) -> Option<String> {
     let (_, rest) = body.split_once("<atem:invoke name=\"")?;
     let (_, rest) = rest.split_once("\">")?;
     let (rest, _) = rest.rsplit_once("</atem:invoke>")?;
@@ -158,7 +167,7 @@ pub fn read_arguments(functions: &[Function], name: &str, body: &str) -> Option<
         return Some(String::from("{}"));
     }
     let properties = functions
-        .iter()
+        .into_iter()
         .find(|function| function.name == name)
         .and_then(|function| function.parameters.get("properties"));
     let mut arguments = String::new();

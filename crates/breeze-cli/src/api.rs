@@ -228,6 +228,8 @@ pub struct ChatRequest {
     pub top_p: Option<f32>,
     pub reasoning_effort: Option<String>,
     pub tools: Vec<Function>,
+    /// Tools that the prompt does not list, because the client may load them later.
+    pub later_tools: Vec<Function>,
     /// The function that the reply must call.
     pub tool_choice: Option<String>,
     pub parallel_tool_calls: bool,
@@ -241,6 +243,11 @@ impl ChatRequest {
             temperature: self.temperature.unwrap_or(default.temperature),
             top_p: self.top_p.unwrap_or(default.top_p),
         }
+    }
+
+    /// The tools that the model may call.
+    pub(crate) fn callable(&self) -> impl Iterator<Item = &Function> {
+        self.tools.iter().chain(&self.later_tools)
     }
 }
 
@@ -750,6 +757,7 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
         top_p,
         reasoning_effort,
         tools,
+        later_tools: Vec::new(),
         tool_choice,
         parallel_tool_calls,
         diagnostics,

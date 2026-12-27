@@ -31,7 +31,7 @@ fn take_text(object: &mut OrderedJson, name: &str) -> Option<String> {
     }
 }
 
-fn read_block(mut block: OrderedJson) -> Option<Block> {
+fn read_block(mut block: OrderedJson, later_tools: &[Function]) -> Option<Block> {
     let kind = take_text(&mut block, "type")?;
     Some(match kind.as_str() {
         "text" => Block::Text(take_text(&mut block, "text")?),
@@ -47,33 +47,43 @@ fn read_block(mut block: OrderedJson) -> Option<Block> {
         }
         "tool_result" => Block::Result {
             text: match take(&mut block, "content") {
-                Some(content) => read_texts(content)?.join(PARAGRAPH),
+                Some(content) => read_texts(content, later_tools)?.join(PARAGRAPH),
                 None => String::new(),
             },
             call: take_text(&mut block, "tool_use_id")?,
         },
+        "tool_reference" => {
+            let name = take_text(&mut block, "tool_name")?;
+            let tool = later_tools.iter().find(|tool| tool.name() == name)?;
+            Block::Text(format!("<function>{}</function>", tool.render()))
+        }
         _ => Block::Text(format!("[{kind} left out: the model reads text only]")),
     })
 }
 
-fn read_blocks(content: OrderedJson) -> Option<Vec<Block>> {
+fn read_blocks(content: OrderedJson, later_tools: &[Function]) -> Option<Vec<Block>> {
     match content {
         OrderedJson::String(text) => Some(vec![Block::Text(text)]),
-        OrderedJson::Array(blocks) => blocks.into_iter().map(read_block).collect(),
+        OrderedJson::Array(blocks) => {
+            let read = |block| read_block(block, later_tools);
+            blocks.into_iter().map(read).collect()
+        }
         _ => None,
     }
 }
 
-fn read_texts(content: OrderedJson) -> Option<Vec<String>> {
+fn read_texts(content: OrderedJson, later_tools: &[Function]) -> Option<Vec<String>> {
     let text = |block| match block {
         Block::Text(text) => Some(text),
         _ => None,
     };
-    read_blocks(content)?.into_iter().map(text).collect()
+    let blocks = read_blocks(content, later_tools)?;
+    blocks.into_iter().map(text).collect()
 }
 
 fn read_message(
     mut message: OrderedJson,
+    later_tools: &[Function],
     messages: &mut Vec<RequestMessage>,
 ) -> Result<(), ApiError> {
     let role = match take_text(&mut message, "role") {
@@ -81,7 +91,8 @@ fn read_message(
         Some(role) if role == "system" => return Err(invalid("messages", LATER_INSTRUCTIONS)),
         _ => return Err(invalid("messages", "role must be user or assistant")),
     };
-    let blocks = take(&mut message, "content").and_then(read_blocks);
+    let content = take(&mut message, "content");
+    let blocks = content.and_then(|content| read_blocks(content, later_tools));
     let blocks = blocks.ok_or_else(|| invalid("messages", "content must be text or blocks"))?;
     let (mut texts, mut thoughts, mut tool_calls) = (Vec::new(), Vec::new(), Vec::new());
     for block in blocks {
@@ -118,9 +129,22 @@ fn read_tool(mut tool: OrderedJson) -> Option<Function> {
 /// has others. So unknown fields are no mistake here.
 pub fn parse_messages_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
     let mut parsed = read_body(body)?;
+    let incomplete = || invalid("tools", "a tool needs a name and an input_schema");
+    let (mut tools, mut later_tools) = (Vec::new(), Vec::new());
+    match take(&mut parsed, "tools") {
+        None => {}
+        Some(OrderedJson::Array(items)) => {
+            for mut tool in items {
+                let later = take(&mut tool, "defer_loading") == Some(OrderedJson::Bool(true));
+                let list = if later { &mut later_tools } else { &mut tools };
+                list.push(read_tool(tool).ok_or_else(incomplete)?);
+            }
+        }
+        Some(_) => return Err(incomplete()),
+    }
     let mut messages = Vec::new();
     if let Some(system) = take(&mut parsed, "system") {
-        let texts = read_texts(system);
+        let texts = read_texts(system, &[]);
         let mut texts = texts.ok_or_else(|| invalid("system", "system must be text"))?;
         // Claude Code begins with a header that differs in each conversation. The cache only
         // helps texts that begin in the same way.
@@ -130,18 +154,11 @@ pub fn parse_messages_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
     match take(&mut parsed, "messages") {
         Some(OrderedJson::Array(items)) if !items.is_empty() => {
             for item in items {
-                read_message(item, &mut messages)?;
+                read_message(item, &later_tools, &mut messages)?;
             }
         }
         _ => return Err(invalid("messages", "messages are required")),
     }
-    let tools = match take(&mut parsed, "tools") {
-        None => Some(Vec::new()),
-        Some(OrderedJson::Array(tools)) => tools.into_iter().map(read_tool).collect(),
-        Some(_) => None,
-    };
-    let mut tools =
-        tools.ok_or_else(|| invalid("tools", "a tool needs a name and an input_schema"))?;
     let fields = fields_of(parsed)?;
     let member = |field: &str, name: &str| fields.get(field)?.as_object()?.get(name);
     let text = |field, name| member(field, name).and_then(JsonValue::as_str);
@@ -182,6 +199,7 @@ pub fn parse_messages_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         top_p: number(&fields, "top_p", 1.0)?,
         reasoning_effort: effort.map(String::from),
         tools,
+        later_tools,
         tool_choice,
         parallel_tool_calls: single != Some(&JsonValue::Bool(true)),
         diagnostics: false,
@@ -505,6 +523,31 @@ fn tools_and_the_choice_among_them_are_read() {
         assert_eq!(request.tool_choice.as_deref(), chosen, "{choice}");
         assert_eq!(request.parallel_tool_calls, parallel, "{choice}");
     }
+}
+
+#[test]
+fn a_tool_that_loads_later_is_described_where_the_client_loads_it() {
+    let tools = r#","tools":[
+        {"name":"find","input_schema":{}},
+        {"name":"now","description":"b","input_schema":{"type":"object"},"defer_loading":true},
+        {"name":"other","input_schema":{},"defer_loading":true}
+    ]"#;
+    let load = |name: &str| {
+        let result = format!(r#"[{{"type":"tool_reference","tool_name":"{name}"}}]"#);
+        let block = format!(r#"{{"type":"tool_result","tool_use_id":"1","content":{result}}}"#);
+        read(&format!(r#"{{"role":"user","content":[{block}]}}"#), tools)
+    };
+    let request = load("now").unwrap();
+    let names = |tools: &[Function]| -> Vec<String> {
+        tools.iter().map(|tool| String::from(tool.name())).collect()
+    };
+    assert_eq!(names(&request.tools), ["find"]);
+    assert_eq!(names(&request.later_tools), ["now", "other"]);
+    assert_eq!(
+        request.messages[0].content,
+        r#"<function>{"name": "now", "description": "b", "parameters": {"type": "object", "additionalProperties": false}}</function>"#
+    );
+    assert_eq!(load("none").unwrap_err().param.as_deref(), Some("messages"));
 }
 
 #[test]

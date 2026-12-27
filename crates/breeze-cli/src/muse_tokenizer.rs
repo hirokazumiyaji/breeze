@@ -414,6 +414,7 @@ pub(crate) fn reply_tokenizer() -> MuseTokenizer {
             {"id":10,"content":" to=now","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
             {"id":11,"content":"<atem:function_calls>\n<atem:invoke name=\"now\">\n","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
             {"id":12,"content":"</atem:invoke>\n</atem:function_calls>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
+            {"id":13,"content":"<atem:parameter name=\"at\">7</atem:parameter>\n</atem:invoke>\n</atem:function_calls>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
             {"id":200007,"content":"<|eom|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
             {"id":200008,"content":"<|eot|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
             {"id":200022,"content":"<|start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
@@ -424,6 +425,7 @@ pub(crate) fn reply_tokenizer() -> MuseTokenizer {
         "model":{"type":"BPE","vocab":{
             "a":0,"ã":1,"ģ":2,"Ĥ":3,"aã":4,"assistant":5,"Ġto=self":6,"Ġto=commentary":7,"Ġto=user":8,"5":9,
             " to=now":10,"<atem:function_calls>\n<atem:invoke name=\"now\">\n":11,"</atem:invoke>\n</atem:function_calls>":12,
+            "<atem:parameter name=\"at\">7</atem:parameter>\n</atem:invoke>\n</atem:function_calls>":13,
             "<|eom|>":200007,"<|eot|>":200008,"<|start|>":200022,"<|message|>":200023
         },"merges":[]}
     }"#,
