@@ -1768,8 +1768,9 @@ instructions on disk, too.
 
 **What.** Instructions are the system messages at the start of a prompt. The first one
 has the system prompt, the tools and the effort. Agents often add the folder, the date
-and files such as `AGENTS.md`. Questions, replies and the files that an agent reads
-later stay in memory.
+and files such as `AGENTS.md`. A second one from [Claude Code](#claude-code) also has the
+index of its notes and what hooks add as context. Questions, replies and the files that an
+agent reads later stay in memory.
 
 **Files.** Each file holds 256 tokens for all layers of the model and its draft
 model, which are 18 MiB. Its name is a hash of the build, the model and all tokens
@@ -2046,30 +2047,45 @@ and the settings [in the README](../../README.md#claude-code) on 2026-12-27, on 
 and next to other programs. For the measurements, it ran in a sandbox and did not ask before
 commands.
 
-**First words.** Claude Code sends about 12,200 tokens of instructions and tools. The
-instructions name a folder for notes on the project, so another folder shares only their
-beginning.
+**First words.** Claude Code sends about 12,200 tokens of instructions, tools and reminders,
+and more with extensions. A conversation can use the cache up to its first difference to an
+earlier one. The instructions name a folder for notes on the project before the tools come,
+and the output of hooks stands before the other reminders. So the server now
+[moves](../design/serving.md#messages-api) what lasts behind the tools and keeps it on disk,
+too. Sessions with a short question before and after this change:
 
-| Session with a short question | Prompt processed (tokens) | First words (s) | Whole session (s) |
-| --- | ---: | ---: | ---: |
-| First one | 12,256 | 53.2 | 56 |
-| Same folder | 35 | 0.6 | 13 |
-| Same folder, after a restart of the server | 2,527 | 13.5 | 17 |
-| Another folder | 11,376 | 50.0 | 64 |
+| Session | Processed (tokens) | First words (s) | With extensions: processed | First words (s) |
+| --- | ---: | ---: | ---: | ---: |
+| First one | 12,252 → 12,266 | 51.1 → 53.0 | 19,103 → 19,116 | 84.4 → 81.0 |
+| Same folder | 28 → 42 | 0.5 → 0.6 | 9,311 → 1,324 | 42.8 → 6.2 |
+| Another folder | 11,355 → 937 | 47.8 → 4.7 | 18,207 → 2,861 | 79.5 → 12.6 |
+| Same folder, after a restart of the server | 2,524 → 490 | 11.2 → 5.5 | 9,375 → 1,452 | 44.7 → 8.4 |
+| New folder, after a restart | 11,484 → 1,003 | 47.6 → 7.8 | 18,334 → 2,989 | 78.1 → 14.8 |
 
-The instructions of a folder take 0.8 GiB on the disk, so a limit of 4 GiB holds those of
-five folders. Without the notes (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`), a session in another
-folder processed 2,477 tokens, and its first words came after 11.1 s. With
-`CLAUDE_CODE_SIMPLE=1`, Claude Code has three tools and short instructions. All of them have
-1,527 tokens, and the first words came after 6.5 s.
+The extensions are made up: 120 skills, 12 agents, three MCP servers with 40 tools each, a
+`CLAUDE.md` of 11,000 characters and four hooks. One hook prints 6,400 characters with the
+time, so each conversation has to process them again. The first folder takes 0.8 GiB on the
+disk without extensions and 1.2 GiB with them. Each further one adds 36 and 108 MiB instead
+of 0.6 GiB. On the screen with extensions, the first question after `/clear` processed 1,459
+tokens and the one after `/compact` 2,429 of 21,373. With `CLAUDE_CODE_SIMPLE=1`, Claude Code
+has three tools and short instructions. All of them have 1,527 tokens, and the first words
+came after 6.5 s.
+
+**Answers.** A reminder farther from the question might count less. So both versions gave 90
+answers each to seven questions behind the same recorded beginning with extensions. The
+project had rules in its `CLAUDE.md`, and both versions followed them equally often: they ran
+the tests with `make checks` in 28 of 30 replies, searched with `rg` instead of `grep` in 10
+of 10 and answered in Japanese in 19 of 20. Both always named the folder, the branch, the
+date and the time in the output of the hook, and found the skill or the later tool that the
+question asked for.
 
 **Tasks.** Claude Code did the tasks that OpenCode did [above](#several-requests-at-once).
-Alone, the change to `configparser.py` took 165, 181 and 217 s, and 203, 371 and 373 s with
-OpenCode. The task with two subagents took 373 and 402 s, and 427 and 495 s with OpenCode.
-Some of these runs used earlier versions of `serve`. Three tasks at the same time were ready
-after 304, 351 and 698 s: the question about `configparser.py`, the new function in
-`textwrap.py` and the Markdown table in `calendar.py`. The tests that Claude Code wrote pass,
-and the answers are right.
+Alone, the change to `configparser.py` took 165, 175, 181 and 217 s, and 203, 371 and 373 s
+with OpenCode. The task with two subagents took 364, 373 and 402 s, and 427 and 495 s with
+OpenCode. Some of these runs used earlier versions of `serve`. Three tasks at the same time
+were ready after 304, 351 and 698 s: the question about `configparser.py`, the new function
+in `textwrap.py` and the Markdown table in `calendar.py`. The tests that Claude Code wrote
+pass, and the answers are right.
 
 **Beginning of a call.** Muse writes a header with the name of the tool, and then a text that
 begins with the same name in a fixed form. It sometimes went on with the first parameter too
