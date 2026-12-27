@@ -12,10 +12,11 @@ use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
+use crate::api::parse_chat_request;
 use crate::api::{
-    ApiError, ChatRequest, ChatResponse, CompletionDiagnostics, MAX_QUEUE, Request,
-    ResponseToolCall, Usage, parse_chat_request, parse_request, response_error, response_ok,
-    response_stream_headers,
+    ApiError, ChatRequest, CompletionDiagnostics, MAX_QUEUE, Request, ResponseToolCall, Usage,
+    parse_request, response_error, response_ok, response_stream_headers,
 };
 use crate::backend::LoadedModel;
 use crate::disk_cache::DiskCache;
@@ -26,9 +27,7 @@ use crate::muse_tokenizer::{MuseTokenizer, ReasoningEffort, ReplyText};
 use crate::muse_tools::read_arguments;
 use crate::options::parse_size;
 use crate::sampling::{Reply, Sampling};
-use crate::sse::{
-    render_content_chunk, render_diagnostics_chunk, render_reasoning_chunk, render_tool_chunk,
-};
+use crate::sse::ChatCompletions;
 use crate::tokenizer::{Message, TokenId, ToolCall, Utf8Decoder, encode_chat, stop_token_ids};
 use breeze_models::Model;
 
@@ -63,6 +62,20 @@ pub struct Completion {
     pub usage: Usage,
     pub finish_reason: String,
     pub diagnostics: Option<CompletionDiagnostics>,
+}
+
+/// What the requests and replies of a route look like.
+pub trait Protocol: Sized {
+    fn parse(body: &[u8], model: &str) -> Result<ChatRequest, ApiError>;
+    fn new(id: u64, request: &ChatRequest) -> Self;
+    /// A part of a streamed reply.
+    fn next(&mut self, event: &OutputEvent) -> String;
+    /// The end of a streamed reply.
+    fn end(&mut self, completion: &Completion) -> String;
+    /// The end of a streamed reply that failed.
+    fn failure(error: &ApiError) -> String;
+    /// A reply that is not streamed.
+    fn whole(self, events: Vec<OutputEvent>, completion: Completion) -> String;
 }
 
 /// Answers the requests of several threads.
@@ -114,9 +127,8 @@ impl ServeWorker {
         !self.broken.load(Ordering::SeqCst)
     }
 
-    pub fn next_id(&self) -> String {
-        let value = self.next_id.fetch_add(1, Ordering::SeqCst);
-        format!("chatcmpl-{value}")
+    pub fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::SeqCst)
     }
 
     pub fn admit(&self) -> Result<Permit<'_>, ApiError> {
@@ -383,7 +395,7 @@ fn handle_connection<S: Sync>(
 
 fn answer<S: Write>(
     request: &Request,
-    mut stream: S,
+    stream: S,
     events: &Mutex<Option<EventStream<S>>>,
     worker: &ServeWorker,
     tcp: bool,
@@ -396,15 +408,11 @@ fn answer<S: Write>(
                 "invalid_request_error",
                 "cross-origin requests are not allowed",
             );
-            let _ = stream.write_all(&response_error(&error));
-            let _ = stream.flush();
-            return;
+            return respond(stream, &response_error(&error));
         }
         if tcp && name == "host" && !host_is_loopback(value) {
             let error = ApiError::new(400, "invalid_request_error", "Host must be loopback");
-            let _ = stream.write_all(&response_error(&error));
-            let _ = stream.flush();
-            return;
+            return respond(stream, &response_error(&error));
         }
     }
     if request.method == "POST"
@@ -422,163 +430,87 @@ fn answer<S: Write>(
             "invalid_request_error",
             "Content-Type must be application/json",
         );
-        let _ = stream.write_all(&response_error(&error));
-        let _ = stream.flush();
-        return;
+        return respond(stream, &response_error(&error));
     }
     if request.method == "GET" && request.path == "/health" {
         if worker.shutdown.load(Ordering::SeqCst) || !worker.healthy() {
             let error = ApiError::new(503, "service_unavailable", "server is unhealthy");
-            let _ = stream.write_all(&response_error(&error));
-            let _ = stream.flush();
-            return;
+            return respond(stream, &response_error(&error));
         }
-        let _ = stream.write_all(&response_ok("{\"status\":\"ok\"}", "application/json"));
-        let _ = stream.flush();
-        return;
+        return respond(
+            stream,
+            &response_ok("{\"status\":\"ok\"}", "application/json"),
+        );
     }
     if request.method == "GET" && request.path == "/v1/models" {
         let mut body = String::from("{\"object\":\"list\",\"data\":[{\"id\":");
         crate::api::push_json_string(worker.model_id(), &mut body);
         body.push_str(",\"object\":\"model\"}]}");
-        let _ = stream.write_all(&response_ok(&body, "application/json"));
-        let _ = stream.flush();
-        return;
+        return respond(stream, &response_ok(&body, "application/json"));
     }
     if request.method != "POST" || request.path != "/v1/chat/completions" {
         let error = ApiError::new(404, "not_found", "route not found");
-        let _ = stream.write_all(&response_error(&error));
-        let _ = stream.flush();
-        return;
+        return respond(stream, &response_error(&error));
     }
-    let chat = match parse_chat_request(&request.body, worker.model_id()) {
-        Ok(chat) => chat,
-        Err(error) => {
-            let _ = stream.write_all(&response_error(&error));
-            let _ = stream.flush();
-            return;
-        }
+    reply::<ChatCompletions, S>(request, stream, events, worker, cancel);
+}
+
+fn respond(mut stream: impl Write, response: &[u8]) {
+    let _ = stream.write_all(response);
+    let _ = stream.flush();
+}
+
+/// Runs a request and writes the reply.
+fn reply<P: Protocol, S: Write>(
+    request: &Request,
+    stream: S,
+    events: &Mutex<Option<EventStream<S>>>,
+    worker: &ServeWorker,
+    cancel: &AtomicBool,
+) {
+    let parsed = P::parse(&request.body, worker.model_id());
+    let (chat, permit) = match parsed.and_then(|chat| Ok((chat, worker.admit()?))) {
+        Ok(admitted) => admitted,
+        Err(error) => return respond(stream, &response_error(&error)),
     };
-    let id = worker.next_id();
-    let created = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    if chat.stream {
-        let permit = match worker.admit() {
-            Ok(permit) => permit,
-            Err(error) => {
-                let _ = stream.write_all(&response_error(&error));
-                let _ = stream.flush();
-                return;
-            }
-        };
-        *lock(events) = Some(EventStream {
-            stream,
-            headers_sent: false,
-        });
-        let mut first = true;
-        let mut tool_index = 0_usize;
+    let mut protocol = P::new(worker.next_id(), &chat);
+    if !chat.stream {
+        let mut parts = Vec::new();
         let result = permit.run(&chat, cancel, &mut |event| {
-            let model = chat.model.as_str();
-            let frame = match event {
-                OutputEvent::Reasoning(text) => {
-                    render_reasoning_chunk(&id, created, model, &text, first)
-                }
-                OutputEvent::Content(text) => {
-                    render_content_chunk(&id, created, model, &text, first, None, None)
-                }
-                OutputEvent::ToolCall(tool) => {
-                    let frame = render_tool_chunk(&id, created, model, tool_index, &tool, first);
-                    tool_index += 1;
-                    frame
-                }
-            };
-            first = false;
-            let mut events = lock(events);
-            let listens = events.as_mut().is_some_and(|events| events.send(&frame));
-            if !listens {
-                cancel.store(true, Ordering::SeqCst);
-            }
-            listens
-        });
-        let Some(mut events) = lock(events).take() else {
-            return;
-        };
-        match result {
-            Ok(completion) => {
-                let mut end = render_content_chunk(
-                    &id,
-                    created,
-                    chat.model.as_str(),
-                    "",
-                    first,
-                    Some(&completion.finish_reason),
-                    Some(&completion.usage),
-                );
-                if chat.diagnostics
-                    && let Some(diagnostics) = &completion.diagnostics
-                {
-                    end.push_str(&render_diagnostics_chunk(diagnostics));
-                }
-                end.push_str("data: [DONE]\n\n");
-                events.send(&end);
-            }
-            Err(_) if cancel.load(Ordering::SeqCst) => {}
-            Err(error) if events.headers_sent => {
-                events.send(&format!("data: {}\n\n", error.render()));
-            }
-            Err(error) => {
-                let _ = events.stream.write_all(&response_error(&error));
-                let _ = events.stream.flush();
-            }
-        }
-    } else {
-        let permit = match worker.admit() {
-            Ok(permit) => permit,
-            Err(error) => {
-                let _ = stream.write_all(&response_error(&error));
-                let _ = stream.flush();
-                return;
-            }
-        };
-        let mut content = String::new();
-        let mut reasoning_content = String::new();
-        let mut tool_calls = Vec::new();
-        let result = permit.run(&chat, cancel, &mut |event| {
-            match event {
-                OutputEvent::Reasoning(text) => reasoning_content.push_str(&text),
-                OutputEvent::Content(text) => content.push_str(&text),
-                OutputEvent::ToolCall(tool) => tool_calls.push(tool),
-            }
+            parts.push(event);
             true
         });
-        match result {
-            Ok(completion) => {
-                let diagnostics = if chat.diagnostics {
-                    completion.diagnostics
-                } else {
-                    None
-                };
-                let response = ChatResponse {
-                    id,
-                    created,
-                    model: chat.model,
-                    content,
-                    reasoning_content,
-                    tool_calls,
-                    finish_reason: completion.finish_reason,
-                    usage: completion.usage,
-                    diagnostics,
-                };
-                let _ = stream.write_all(&response_ok(&response.render(), "application/json"));
-                let _ = stream.flush();
-            }
-            Err(error) => {
-                let _ = stream.write_all(&response_error(&error));
-                let _ = stream.flush();
-            }
+        let response = match result {
+            Ok(completion) => response_ok(&protocol.whole(parts, completion), "application/json"),
+            Err(error) => response_error(&error),
+        };
+        return respond(stream, &response);
+    }
+    *lock(events) = Some(EventStream {
+        stream,
+        headers_sent: false,
+    });
+    let result = permit.run(&chat, cancel, &mut |event| {
+        let part = protocol.next(&event);
+        let mut events = lock(events);
+        let listens = events.as_mut().is_some_and(|events| events.send(&part));
+        if !listens {
+            cancel.store(true, Ordering::SeqCst);
         }
+        listens
+    });
+    let Some(mut events) = lock(events).take() else {
+        return;
+    };
+    match result {
+        Ok(completion) => {
+            events.send(&protocol.end(&completion));
+        }
+        Err(_) if cancel.load(Ordering::SeqCst) => {}
+        Err(error) if events.headers_sent => {
+            events.send(&P::failure(&error));
+        }
+        Err(error) => respond(events.stream, &response_error(&error)),
     }
 }
 
