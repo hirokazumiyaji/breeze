@@ -12,7 +12,7 @@ use breeze_models::Model;
 
 use crate::convert::{Sha256, hex};
 use crate::generate::PROMPT_TILE;
-use crate::muse_tokenizer::MUSE_EOT_ID;
+use crate::muse_tokenizer::{MUSE_EOT_ID, MUSE_START_ID, MUSE_SYSTEM_ID};
 
 /// Tokens per file.
 const BLOCK: usize = 256;
@@ -26,9 +26,13 @@ pub struct DiskCache {
     identity: [u8; 32],
 }
 
-/// The whole blocks of the first message of a prompt.
+/// The whole blocks of the system messages at the start of a prompt.
 fn instructions(prompt: &[u32]) -> &[[u32; BLOCK]] {
-    let end = prompt.iter().position(|id| *id == MUSE_EOT_ID);
+    let system = [MUSE_START_ID, MUSE_SYSTEM_ID];
+    let end = prompt
+        .iter()
+        .enumerate()
+        .position(|(index, id)| *id == MUSE_EOT_ID && !prompt[index + 1..].starts_with(&system));
     prompt[..end.unwrap_or(0)].as_chunks().0
 }
 
@@ -157,6 +161,7 @@ mod tests {
     use crate::generate::{
         GenerateError, INVALID, LEAVES, ScriptedModel, Worker, random_conversations,
     };
+    use crate::muse_tokenizer::MUSE_MESSAGE_ID;
 
     const BYTES: u64 = BLOCK as u64 * 4;
 
@@ -224,6 +229,25 @@ mod tests {
             fs::metadata(folder.join("cache")).unwrap().mode() & 0o777,
             0o700
         );
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn system_messages_after_the_first_are_instructions_too() {
+        let folder = folder("messages");
+        let message = |role, text| {
+            let header = [MUSE_START_ID, role, MUSE_MESSAGE_ID];
+            [&header[..], &[text; 600], &[MUSE_EOT_ID]].concat()
+        };
+        let instructions = [1, 2].map(|text| message(MUSE_SYSTEM_ID, text));
+        for (question, hit) in [(5, 0), (6, 1024)] {
+            let mut prompt = instructions.concat();
+            // Later ones belong to the conversation.
+            for role in [1, MUSE_SYSTEM_ID, 1] {
+                prompt.extend(message(role, question));
+            }
+            assert_eq!(ask(&start(&folder, 100), &prompt), hit);
+        }
         fs::remove_dir_all(folder).unwrap();
     }
 
