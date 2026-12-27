@@ -31,6 +31,8 @@ pub mod muse_tokenizer;
 pub mod muse_tools;
 pub mod options;
 mod requests;
+#[cfg(feature = "serve")]
+pub mod responses;
 pub mod run;
 pub mod sampling;
 #[cfg(feature = "serve")]
