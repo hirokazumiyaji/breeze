@@ -967,6 +967,10 @@ where
             let call = self.tokenizer.encode_call(name).map_err(invalid_request)?;
             prompt.extend(call.into_iter().flatten());
         }
+        if request.summary {
+            let header = self.tokenizer.encode_header("user");
+            prompt.extend(header.map_err(invalid_request)?);
+        }
         let tools = request.callable();
         let starts = tools.map(|tool| self.tokenizer.encode_call(tool.name()));
         let starts = starts.collect::<Result<_, _>>().map_err(invalid_request)?;
@@ -1665,6 +1669,27 @@ fn a_reply_starts_inside_the_call_that_the_client_chose() {
             .prompt_ids
             .ends_with(&[10, 200_023, 11])
     );
+}
+
+/// Codex would lose the conversation if it got something else.
+#[test]
+fn a_summary_can_only_be_a_text() {
+    let body = br#"{"model":"any","input":[{"type":"compaction_trigger"}],
+        "tools":[{"type":"function","name":"now","parameters":{}}]}"#;
+    let request = crate::responses::parse_responses_request(body).unwrap();
+    let backend = MuseBackend::new_loaded(
+        crate::generate::ScriptedModel::new(|_: &[u32], _| vec![0]),
+        crate::muse_tokenizer::reply_tokenizer(),
+        String::from("muse"),
+    );
+    let mut texts = Vec::new();
+    let completion = backend.generate(&request, &AtomicBool::new(false), &mut |event| {
+        texts.push(event);
+        true
+    });
+    assert!(matches!(&texts[..], [OutputEvent::Content(text)] if text == "a"));
+    let prompt = completion.unwrap().diagnostics.unwrap().prompt_ids;
+    assert!(prompt.ends_with(&[8, 200_023]));
 }
 
 #[test]

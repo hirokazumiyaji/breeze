@@ -238,6 +238,8 @@ pub struct ChatRequest {
     pub later_tools: Vec<Function>,
     /// The function that the reply must call.
     pub tool_choice: Option<String>,
+    /// The reply replaces the conversation, so it has to be a text and nothing else.
+    pub summary: bool,
     pub parallel_tool_calls: bool,
     pub diagnostics: bool,
 }
@@ -780,6 +782,7 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
         tools,
         later_tools: Vec::new(),
         tool_choice,
+        summary: false,
         parallel_tool_calls,
         diagnostics,
     })
