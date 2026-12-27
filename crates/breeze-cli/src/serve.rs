@@ -984,10 +984,10 @@ where
                     }
                     ReplyText::Call { name, body } => {
                         match read_arguments(request.callable(), &name, &body) {
-                            Some(arguments) => {
+                            Some((arguments, count)) => {
                                 calls += 1;
                                 OutputEvent::ToolCall(ResponseToolCall {
-                                    id: format!("call_{started:x}_{calls}"),
+                                    id: format!("call_{started:x}_{calls}_{count}"),
                                     name,
                                     arguments,
                                 })
@@ -1581,7 +1581,7 @@ fn muse_calls_the_tools_of_the_client() {
         assert_eq!((call.name.as_str(), call.arguments.as_str()), ("now", "{}"));
     }
     assert_eq!(calls.len(), 2);
-    assert_ne!(calls[0].id, calls[1].id);
+    assert!(calls[0].id.ends_with("_1_0") && calls[1].id.ends_with("_2_0"));
     let (_, _, calls) = tool_reply(r#","parallel_tool_calls":false"#, &CALLS).unwrap();
     assert_eq!(calls.len(), 1);
     let prompt = completion.diagnostics.unwrap().prompt_ids;
@@ -1634,12 +1634,16 @@ fn a_call_of_a_tool_that_was_loaded_later_has_the_declared_types() {
     let mut calls = Vec::new();
     let completion = backend.generate(&request, &AtomicBool::new(false), &mut |event| {
         if let OutputEvent::ToolCall(call) = event {
-            calls.push(call.arguments);
+            calls.push(call);
         }
         true
     });
     assert_eq!(completion.unwrap().finish_reason, "tool_calls");
-    assert_eq!(calls, [r#"{"at": "7"}"#]);
+    assert_eq!(
+        (calls.len(), calls[0].arguments.as_str()),
+        (1, r#"{"at": "7"}"#)
+    );
+    assert!(calls[0].id.ends_with("_1_1"));
 }
 
 #[test]
