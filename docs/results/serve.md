@@ -6,7 +6,7 @@
 - `api.rs`: standard-library HTTP/1.1 framing parser (one reviewed parser),
   rejecting conflicting Content-Length values, unsupported/ambiguous
   Transfer-Encoding, malformed headers/request lines,
-  header/body limits (16 KiB/1 MiB), and JSON request validation (model id,
+  header/body limits (16 KiB/32 MiB), and JSON request validation (model id,
   messages/roles/content, max_tokens conflict, `temperature` from 0 to 2, `top_p`
   from 0 to 1, only n=1, stream boolean, allowed top-level/message fields only). Typed API errors map to
   400/404/413/429/499/500/503; completion envelope includes choices, terminal text,
