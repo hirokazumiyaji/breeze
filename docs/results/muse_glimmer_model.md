@@ -1577,7 +1577,10 @@ Breeze takes 1.9 seconds longer with the file in the page cache.
 that run on the GPU to Q4_K, the only format of the fast kernels.
 
 **Rejected.** Replays showed no gain from blocks of 16 tokens, trees of guesses or
-a learned choice between copies and the model.
+a learned choice between copies and the model. Agents read files with line numbers,
+which end a copy of several lines. In 264 recorded replies, copies from the same files
+without the numbers would save 1.8% of the checks, but only without the draft model. It
+already guesses these lines well.
 
 ### Reasoning effort
 
