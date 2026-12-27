@@ -66,17 +66,20 @@ A chat with `run` leaves the reasoning out. With `--prefix-cache`, it processes 
 
 ### Claude Code
 
-`serve` also answers the [Messages API](docs/design/serving.md#messages-api), so Claude Code can work with Muse. Its instructions have about 12,000 tokens and its tasks grow long. So give the server a large context, and let it keep instructions on disk:
+`serve` also answers the [Messages API](docs/design/serving.md#messages-api), so Claude Code can work with Muse. Its instructions have about 12,000 tokens and its tasks grow long. So stop a server that is still running, start one with a large context, and let it keep instructions on disk:
 
 ```sh
 cargo run --release --locked -p breeze-cli --features serve -- serve "$model" \
   --context 131072 --prefix-cache --disk-cache 4G
 ```
 
+The server takes about 28 GB of memory. With 65536 here and in the settings below, it takes 24 GB, but Claude Code has to sum up long tasks more often.
+
 Save these settings as `~/breeze.json`, and start `claude --settings ~/breeze.json` in the folder of your project. Sessions without this option stay as they are.
 
 ```json
 {
+  "effortLevel": "medium",
   "permissions": { "disableAutoMode": "disable" },
   "env": {
     "ANTHROPIC_BASE_URL": "http://127.0.0.1:8080",
@@ -87,14 +90,19 @@ Save these settings as `~/breeze.json`, and start `claude --settings ~/breeze.js
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "muse",
     "ANTHROPIC_DEFAULT_FABLE_MODEL": "muse",
     "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "131072",
+    "CLAUDE_STREAM_IDLE_TIMEOUT_MS": "1800000",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
   }
 }
 ```
 
-The auto mode for permissions needs a safety check that only the original service offers. The settings turn it off, so Claude Code asks you before it runs a command or changes a file. The server accepts any token and any name for the model. But the name must not begin with `claude-`, or Claude Code ignores the size of the context.
+The settings turn off the auto mode for permissions, because it needs a safety check that Breeze does not offer. Your own rules for permissions still apply. The server accepts any token and any name for the model. But if Claude Code knows the name, it ignores the size of the context.
 
-The very [first answer](docs/results/muse_glimmer_model.md#claude-code) began after about 50 seconds, because Muse has to read the instructions. Later sessions began to answer after 0.6 seconds in the same folder and after 5 in another one. When the server had been started again, both took 5 to 8 seconds. With 120 skills, 12 agents, three MCP servers and four hooks, the first answer began after 81 seconds and later ones after 6 to 15. A small change to a Python module with its tests took about three minutes.
+With the effort `medium`, Muse reasons less than with `high`, the default of Claude Code. [Our tasks](docs/results/muse_glimmer_model.md#claude-code) were ready at least a quarter sooner, and the results were nearly as good. Add `--effort low` to the command to be faster still, but expect more wrong details. If you change the effort during a conversation, Muse reads all of it again.
+
+Several sessions can share the server. A reply may then pause for more than ten minutes, and Claude Code would give up. With the idle timeout in the settings, it waits for 30 minutes.
+
+The very [first answer](docs/results/muse_glimmer_model.md#claude-code) began after about 50 seconds, because Muse has to read the instructions. Later sessions began to answer after 0.6 seconds in the same folder and after 5 in another one. When the server had been started again, both took 5 to 8 seconds. With 120 skills, 12 agents, three MCP servers and four hooks, the first answer began after 81 seconds and later ones after 6 to 15. A small change to a Python module with its tests took about two minutes.
 
 Pictures and web search do not work. Anthropic [does not support](https://code.claude.com/docs/en/llm-gateway) Claude Code with models of others, so an update may break this. It worked with version 2.1.358.
 

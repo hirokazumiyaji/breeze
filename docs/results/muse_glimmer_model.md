@@ -1577,7 +1577,10 @@ Breeze takes 1.9 seconds longer with the file in the page cache.
 that run on the GPU to Q4_K, the only format of the fast kernels.
 
 **Rejected.** Replays showed no gain from blocks of 16 tokens, trees of guesses or
-a learned choice between copies and the model.
+a learned choice between copies and the model. Agents read files with line numbers,
+which end a copy of several lines. In 264 recorded replies, copies from the same files
+without the numbers would save 1.8% of the checks, but only without the draft model. It
+already guesses these lines well.
 
 ### Reasoning effort
 
@@ -2086,6 +2089,83 @@ OpenCode. Some of these runs used earlier versions of `serve`. Three tasks at th
 were ready after 304, 351 and 698 s: the question about `configparser.py`, the new function
 in `textwrap.py` and the Markdown table in `calendar.py`. The tests that Claude Code wrote
 pass, and the answers are right.
+
+**Effort.** Without a setting, Claude Code asks for the effort `high`. Muse reasons less with
+`medium` and much less with `low`. In each row, four tasks ran at the same time, and those that
+were not ready after 25 minutes were stopped. Tests that Claude Code did not see judged the
+results:
+
+| Four tasks | Effort | All ready after (s) | Written (tokens) | Hidden tests |
+| --- | --- | ---: | ---: | --- |
+| Two new functions, two bug fixes | `high` | 708 | 29,428 | all passed |
+| | `medium` | 495 | 17,737 | all passed |
+| | `low` | 457 | 11,591 | all passed |
+| Four times the harder bug fix | `high` | 594 | 24,134 | 4 of 4 fixes |
+| | `medium`, three runs | 403 | 13,152 | 8 of 12 fixes |
+| | `low`, two runs | 307 | 8,060 | 8 of 8 fixes |
+| Four modules from specifications | `high` | 2 of 4 in 1,500 | 106,578 | 181 of 181 cases, one module missing |
+| | `medium` | 683 | 52,332 | 270 of 276 cases |
+| | `low` | 410 | 29,623 | 274 of 276 cases |
+| Four harder tasks | `high` | 2 of 4 in 1,500 | 84,998 | 465 of 465 cases, one module missing |
+| | `medium` | 1,105 | 50,349 | 766 of 767 cases |
+| | `low` | 516 | 31,024 | 766 of 767 cases |
+| Two of these modules, twice each | `medium` | 3 of 4 in 1,500 | 85,775 | 766 of 770 cases |
+| | `low` | 797 | 53,846 | 695 of 770 cases |
+
+The modules are cron expressions, version ranges of npm, unified diffs and the rules of
+`.gitignore`. The harder tasks are a matcher for regular expressions, the shortest path that
+two patterns have in common, a function that was far too slow, and two faults of a
+spreadsheet. The version ranges and the matcher ran again. With `high`, one reply reached the
+limit of 32,000 tokens, and one session only tried out Git until it was stopped.
+
+An earlier round used the build before the changes to edits below. The first group was ready
+after 779 s with `high` and after 580 s with `medium`, and all tests passed. The third group
+was ready after 1,353 and 778 s, with 273 and 276 of 276 cases.
+
+Random inputs tell `medium` and `low` apart. Compared with npm, `medium` got 1,489 to 1,500 of
+1,500 version ranges right in four runs, and `low` 1,457 to 1,491 in three. Compared with the
+`re` module of Python, `medium` got 1,496 to 1,498 of 1,500 regular expressions right in three
+runs, and `low` 1,143, 1,490 and 1,498. Codex also ranked the results of the first and the
+third group without knowing the effort. For `high`, it got the modules of the earlier round.
+The average ranks were 1.5 for `high`, 1.8 for `medium` and 2.4 for `low`, where 1 is the best.
+
+So the README recommends `medium` as a compromise. Its weak point is the harder bug fix. Over
+all rounds, it was complete in 10 of 14 tries with `medium`, in 6 of 6 with `high` and in 9 of
+9 with `low`. Alone, the change to `configparser.py` took 93 to 115 s in five runs with
+`medium`.
+
+**Limits for results.** Claude Code can give Muse less to read, but the README does not
+recommend it. With `BASH_MAX_OUTPUT_LENGTH=10000`, a test log of 18,000 characters went into a
+file, and four bug fixes with `low` were ready after 245 instead of 296 and 318 s. But if a
+command fails, this limit cuts off the end of its output, where the summary of the tests
+stands. With at most 6,000 tokens for each read of a file, two groups of tasks were ready 10
+and 14% sooner, but the harder bug fix stayed incomplete in both.
+
+**Edits.** Two things made Muse read its own text again. Claude Code adds `replace_all: false`
+to many edits when it sends them back, and `serve` now leaves such defaults out. The official
+chat template adds a space to `<|`, `<image>` and `<video>` in texts, so that nobody can write
+special tokens. `serve` now leaves the texts as they are and does not look for special tokens
+in them. In later requests of these tasks, Muse read 31,760 of 214,588 tokens again before the
+two changes and 2,845 of 148,210 after them. What is left comes from words that Muse splits in
+another way than the tokenizer.
+
+The space also damaged files. Claude Code failed three times to change a line with `<video>`
+and then wrote `< video controls>`. Three small changes to files with such texts took 57
+requests before and 25 after the change. Five edits failed before and none after it.
+
+**Waiting.** Claude Code stops waiting for a reply when nothing new has come for five minutes.
+The comments that the server sends every five seconds add five more. It then asked once more
+without a stream, and gave up for good after another five minutes. This can happen while
+several sessions share the server, or when Muse has to read a full context at once, which
+takes about ten minutes. With `CLAUDE_STREAM_IDLE_TIMEOUT_MS=1800000`, Claude Code waited for
+a reply that came after 11 minutes.
+
+**Long contexts.** Breeze and llama.cpp (build 13496) read the same recorded conversation,
+which grew from 12,286 to 41,052 tokens. At 315 of 320 places, both gave the same token the
+highest probability. The mean negative log-likelihood of the recorded text was 1.889 and 1.890.
+With 40,960 positions, the attention for eight tokens reached 65 and 70% of the GPU's peak rate
+in two runs, and matrix instructions alone reach about 70%. Reading the keys once for several
+heads did not help and was up to 2.4 times slower.
 
 **Beginning of a call.** Muse writes a header with the name of the tool, and then a text that
 begins with the same name in a fixed form. It sometimes went on with the first parameter too
