@@ -1620,6 +1620,13 @@ fn a_call_without_any_tools_is_sent_as_text() {
 }
 
 #[test]
+fn a_reply_that_ends_at_its_limit_keeps_a_complete_call() {
+    let (completion, _, calls) = tool_reply(r#","max_tokens":11"#, &CALLS).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(completion.finish_reason, "length");
+}
+
+#[test]
 fn a_reply_starts_inside_the_call_that_the_client_chose() {
     let choice = r#","tool_choice":{"type":"function","function":{"name":"now"}}"#;
     let (completion, _, calls) = tool_reply(choice, &[12]).unwrap();

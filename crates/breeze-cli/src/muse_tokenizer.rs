@@ -323,7 +323,7 @@ impl<'a> ReplyDecoder<'a> {
 
     pub(crate) fn step(&mut self, id: u32) -> Result<Option<ReplyText>, MuseTokenizerError> {
         match id {
-            MUSE_START_ID => self.finish(true),
+            MUSE_EOM_ID | MUSE_START_ID => self.finish(true),
             MUSE_MESSAGE_ID => {
                 let header = self.tokenizer.decode_ids(&take(&mut self.pending))?;
                 let recipient = header.rsplit_once(" to=").map_or("user", |(_, name)| name);
