@@ -776,7 +776,7 @@ where
             && let Some(disk) = &self.disk
             && let Err(error) = seat.save(disk)
         {
-            eprintln!("cannot keep instructions on disk: {error}");
+            eprintln!("cannot keep the conversation on disk: {error}");
         }
         if let Ok(transition) = decide(&session, Command::Cancel) {
             session = transition.into_next();
@@ -982,7 +982,7 @@ where
         self.worker.changed.notify_all();
     }
 
-    /// Keeps the instructions that the model has read on disk.
+    /// Keeps on disk what the model has read.
     fn save(&self, disk: &DiskCache) -> std::io::Result<()> {
         let mut model = self.worker.lock_model().map_err(std::io::Error::other)?;
         let requests = lock(&self.worker.requests);
@@ -1708,8 +1708,8 @@ fn a_panic_ends_the_other_requests_with_an_error() {
 }
 
 /// Compares random requests of several clients with a model that reads everything.
-/// Returns how many went on with an earlier conversation, and how many found their
-/// instructions on disk after a restart.
+/// Returns how many went on with an earlier conversation, and how many found their text on
+/// disk after a restart.
 #[cfg(test)]
 pub(crate) fn random_conversations(
     clients: u32,

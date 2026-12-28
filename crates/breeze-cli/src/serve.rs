@@ -1135,7 +1135,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
                 index += 1;
                 let Some(Ok(limit)) = args.get(index).map(|value| parse_size(value)) else {
-                    eprintln!("--disk-cache requires a size such as 4G");
+                    eprintln!("--disk-cache requires a size such as 20G");
                     return 2;
                 };
                 disk_limit = Some(limit.as_u64());
@@ -1168,7 +1168,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 "Usage: breeze serve MODEL [--listen ADDR] [--uds PATH] [--disk-cache SIZE] [run options]"
             );
             println!(
-                "--disk-cache SIZE lets the instructions of agents survive a restart. It requires --prefix-cache."
+                "--disk-cache SIZE lets conversations survive a restart. It requires --prefix-cache."
             );
             println!(
                 "Unavailable in this build: --idle-evict, --offload-ple, --mtp-depth, --kv q8, tools with Qwen, real-model streaming cancellation"
@@ -1253,7 +1253,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 let disk = disk_limit.map(|limit| {
                     let directory = crate::muse_cache::cache_directory()
                         .ok_or_else(|| io::Error::other("HOME is not set"))?;
-                    DiskCache::new(directory.join("instructions"), &arguments.model, limit)
+                    DiskCache::new(directory.join("conversations"), &arguments.model, limit)
                 });
                 let disk = match disk.transpose() {
                     Ok(disk) => disk,
@@ -1371,6 +1371,15 @@ fn muse_reports_its_reasoning_and_reads_that_of_earlier_replies() {
     assert!(prompt.windows(5).any(|ids| ids == earlier));
 }
 
+#[cfg(test)]
+fn ask(backend: &dyn ChatBackend, messages: &str) -> CompletionDiagnostics {
+    let head = r#"{"model":"muse","breeze_diagnostics":true,"messages":"#;
+    let body = format!("{head}[{messages}]}}");
+    let request = parse_chat_request(body.as_bytes(), "muse").unwrap();
+    let completion = backend.generate(&request, &AtomicBool::new(false), &mut |_| true);
+    completion.unwrap().diagnostics.unwrap()
+}
+
 #[test]
 fn a_follow_up_finds_what_muse_split_unlike_the_tokenizer() {
     // Token 4 ends inside a character, so the tokenizer never chooses it.
@@ -1382,46 +1391,40 @@ fn a_follow_up_finds_what_muse_split_unlike_the_tokenizer() {
         crate::muse_tokenizer::reply_tokenizer(),
         String::from("muse"),
     );
-    let ask = |messages: &str| {
-        let head = r#"{"model":"muse","breeze_diagnostics":true,"messages":"#;
-        let body = format!("{head}[{messages}]}}");
-        let request = parse_chat_request(body.as_bytes(), "muse").unwrap();
-        let completion = backend.generate(&request, &AtomicBool::new(false), &mut |_| true);
-        completion.unwrap().diagnostics.unwrap()
-    };
     // The question is the same text as the reasoning, but it keeps the usual tokens.
     let question = r#"{"role":"user","content":"aあ"}"#;
-    let first = ask(question);
+    let first = ask(&backend, question);
     let answer = r#"{"role":"assistant","reasoning_content":"aあ","content":"aあa"}"#;
-    let second = ask(&format!("{question},{answer},{question}"));
+    let second = ask(&backend, &format!("{question},{answer},{question}"));
     let end = first.prompt_ids.len() + reply.len();
     assert_eq!(second.cached_prompt_tokens, end);
 }
 
 #[test]
-fn a_restarted_server_takes_instructions_from_the_disk() {
+fn a_restarted_server_takes_conversations_from_the_disk() {
     let name = format!("breeze-serve-disk-{}", std::process::id());
     let directory = std::env::temp_dir().join(name);
     let model_files = directory.join("model");
     fs::create_dir_all(&model_files).unwrap();
-    let system = "a".repeat(300);
-    for (question, hit) in [("a", 0), ("aa", 256)] {
-        let body = format!(
-            r#"{{"model":"muse","breeze_diagnostics":true,"messages":[
-                {{"role":"system","content":"{system}"}},
-                {{"role":"user","content":"{question}"}}
-            ]}}"#
+    let ids = [
+        &[6, 200_023, 0, 200_007, 200_022, 5, 8, 200_023][..],
+        &[0; 600],
+    ]
+    .concat();
+    let text = "a".repeat(600);
+    let question = r#"{"role":"user","content":"a"}"#;
+    let answer = format!(r#"{{"role":"assistant","reasoning_content":"a","content":"{text}"}}"#);
+    let follow_up = format!("{question},{answer},{question}");
+    for (messages, hit) in [(question, 0), (&follow_up, 512)] {
+        let disk = DiskCache::new(directory.join("conversations"), &model_files, 1 << 20);
+        let reply = |_: &[u32], _| Vec::from(&ids[..]);
+        let backend = MuseBackend::new_loaded(
+            crate::generate::ScriptedModel::new(reply),
+            crate::muse_tokenizer::reply_tokenizer(),
+            String::from("muse"),
         );
-        let request = parse_chat_request(body.as_bytes(), "muse").unwrap();
-        let disk = DiskCache::new(directory.join("instructions"), &model_files, 1 << 20);
-        let model = crate::generate::ScriptedModel::new(|_: &[u32], _| vec![0]);
-        let tokenizer = crate::muse_tokenizer::reply_tokenizer();
-        let backend = MuseBackend::new_loaded(model, tokenizer, String::from("muse"))
-            .with_disk_cache(Some(disk.unwrap()));
-        let completion = backend
-            .generate(&request, &AtomicBool::new(false), &mut |_| true)
-            .unwrap();
-        assert_eq!(completion.diagnostics.unwrap().cached_prompt_tokens, hit);
+        let backend = backend.with_disk_cache(Some(disk.unwrap()));
+        assert_eq!(ask(&backend, messages).cached_prompt_tokens, hit);
     }
     fs::remove_dir_all(directory).unwrap();
 }

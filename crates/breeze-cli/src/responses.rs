@@ -40,8 +40,7 @@ fn is_context(text: &str) -> bool {
 }
 
 /// The next conversation has these instructions, too, but may be in another folder. The cache
-/// only has what comes before the first difference, and the disk only has system messages. So
-/// what names the folder comes last.
+/// only has what comes before the first difference. So what names the folder comes last.
 fn share(text: String, messages: &mut Vec<RequestMessage>) {
     let last = ["<permissions instructions>", "<environment_context>"];
     let place = |text: &str| last.iter().position(|start| text.starts_with(start));
@@ -381,8 +380,7 @@ fn read(input: &str, fields: &str) -> Result<ChatRequest, ApiError> {
     parse_responses_request(body.as_bytes())
 }
 
-/// The disk only keeps system messages. Codex sends the lists of skills and permissions as
-/// the second message of the developer.
+/// Codex sends the lists of skills and permissions as the second message of the developer.
 #[test]
 fn instructions_before_the_question_are_system_messages() {
     let input = r#"[

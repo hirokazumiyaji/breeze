@@ -663,8 +663,8 @@ next prediction. For an exact match they reuse the whole prompt and recheck its
 prediction against the new stop list. A failed generation invalidates all reuse.
 A cancelled one [leaves what the model has read](#follow-up-questions), and one
 that does not fit into the context changes nothing. All requests to the same
-server share the worker, so enable this only for a single trusted user. Only
-[instructions](#instructions-on-disk) go to disk, and only on request.
+server share the worker, so enable this only for a single trusted user. The cache
+goes [to disk](#conversations-on-disk) only on request.
 Benchmarks remain independent. Usage counts the entire prompt, including
 the part reported as `cached_prompt_tokens` in `breeze_diagnostics`.
 
@@ -1784,32 +1784,54 @@ The same requests got the same answers from both builds, at the same speed: 1,02
 prompt tokens ran at 215 tokens/s before and 213 after in eight runs of `bench`
 each, taken in turns, with a spread of 202 to 226.
 
-### Instructions on disk
+### Conversations on disk
 
-The first session after each start of the server used to process all instructions
-again, and so did an agent whose instructions had left the KV cache. With
-`serve --prefix-cache --disk-cache 4G`, the worker keeps the KV cache of
-instructions on disk, too.
-
-**What.** Instructions are the system messages at the start of a prompt. The first one
-has the system prompt, the tools and the effort. Agents often add the folder, the date
-and files such as `AGENTS.md`. A second one from [Claude Code](#claude-code) also has the
-index of its notes and what hooks add as context. Questions, replies and the files that an
-agent reads later stay in memory.
+After each start, the server used to read everything again: the instructions of the first
+session, and all of a conversation that went on. The same happened to what had left the KV
+cache. With `serve --prefix-cache --disk-cache 20G`, the worker keeps the KV cache on disk,
+too.
 
 **Files.** Each file holds 256 tokens for all layers of the model and its draft
 model, which are 18 MiB. Its name is a hash of the build, the model and all tokens
-up to the end of the block. Sessions in two folders therefore share the files
-before the name of the folder, and no other build or model reads them. The files are
-in `~/Library/Caches/breeze/instructions`, which only the user can open.
+up to the end of the block. Conversations therefore share the files before their first
+difference, such as those with the tools, and no other build or model reads them. The files
+are in `~/Library/Caches/breeze/conversations`, which only the user can open.
 
-**When.** The worker writes after a request whose instructions were not in memory,
-and reads when the disk has more of them than the memory. Above the limit, the files
-that were not used for the longest time go first. The end of a prompt goes before its
-start. The worker deletes after it writes, so new instructions exceed the limit for a
-moment, by 0.9 GiB with OpenCode.
+**When.** After each request, the worker writes what the model has read and written in it.
+It reads the files when the disk has more of a prompt than the memory. Above the limit, the
+files that were not used for the longest time go first, and the end of a conversation goes
+before its start. The worker deletes after it writes, so a long prompt exceeds the limit
+for a moment.
 
-**OpenCode.** Four sessions per build asked about a small Python file on 2026-12-24,
+**Limit.** A thousand tokens take 74 MB. So 20 GiB have room for 290,000 tokens, such as ten
+conversations of 40,000 with the same instructions. The KV cache in memory takes 9 GiB with
+131,072 positions. With a limit below that, conversations can fit into the memory but not on
+the disk. They would replace each other there after every request, so the worker does not
+write again what is still in memory.
+
+**Going on.** On 2026-12-28, Claude Code and Codex explained a function in `configparser.py`.
+Then the server was started again, and `claude --continue` and `codex exec resume` asked one
+more question. Both builds got the same recorded requests, on AC power and next to other
+programs, with 131,072 positions:
+
+| Conversation | Prompt (tokens) | Processed before → after (tokens) | First words before → after (s) |
+| --- | ---: | ---: | ---: |
+| Claude Code | 20,364 | 8,588 → 140 | 40.0 → 3.7 |
+| Codex | 19,389 | 11,197 → 189 | 50.8 → 3.7 |
+
+Before the change, the disk only had the instructions. Now the files took 0.9 to 1.8 s to read.
+Most of the rest was the first pass of the model, because macOS does not keep its memory ready
+for the GPU after a pause of two seconds. The agents gave right answers with both builds.
+
+**In turns.** Three conversations of about 7,500 tokens each went on in turns in a cache with
+16,384 positions, which has room for two. Before, the model read about 5,700 tokens again for
+each question, and its first words came after 23.5 to 25.4 s. Now this takes 0.5 to 1.4 s.
+
+**Saving.** Each file takes 15 ms at the end of the reply. After 4,400 new tokens, the stream
+ended 0.24 to 0.27 s after the last word, and after a short question within 0.03 s.
+
+**New sessions.** At first, only the system messages at the start of a prompt went to disk.
+Four sessions of OpenCode per build asked about a small Python file on 2026-12-24,
 on AC power and next to other programs. The server was started again before each of
 them, with 32,768 positions. Titles used the low effort.
 
@@ -1821,25 +1843,12 @@ them, with 32,768 positions. Titles used the low effort.
 | Fourth, that folder | 12,891 → 87 | 64.4 → 0.8 | 80.0 → 9.9 |
 
 Both builds gave the same answers. Their prompts differ by four tokens because the
-names of the test folders do. The files of both folders took 1.2 GiB. Writing the
-first 12,800 tokens added 0.8 to 0.9 s to the end of the first reply, and reading
-them took 0.3 to 0.4 s.
+names of the test folders do.
 
-**Two folders in turns.** Requests of two such sessions, one per folder, ran in turns
-in one server. At each switch, the worker used to process 3,881 to 4,020 tokens again,
-and answers began after 19.1 to 20.7 s. Now it reads the tools from the disk. The
-remaining 233 to 372 tokens took 1.8 to 2.5 s, with the same predictions.
-
-**Limit.** A simulation drew sessions of one or two agents and subagents over 16
-days, with the date and the folder in the system prompt and two restarts a day. With
-32,768 positions, the worker had to process 43% to 80% of the tokens that it processes
-without the disk. A limit of 2 GiB was nearly as good as 4, and 1 GiB was worse with
-several agents. The worker wrote 0.3 to 1.6 GiB per day.
-
-**Other ways.** Whole conversations would take more space and leave more private text
-on the disk. The last window of the sliding layers is a third of the size, but it
-fits only prompts with the same date and folder. Commands to save and restore need
-clients that send them.
+**Other ways.** The sliding layers only need their last 2,048 positions. Files with just
+those would take less than half the space, but a conversation could only go on at its end, and
+sessions would not share their instructions. Commands to save and restore need clients that
+send them.
 
 ### Several requests at once
 
