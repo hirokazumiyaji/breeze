@@ -18,8 +18,6 @@ use crate::muse_tools::{Function, escape_header, render_call, render_functions, 
 use crate::tokenizer::{Message, Role, TokenId, TokenizerError};
 
 pub const MUSE_VOCAB_SIZE: u32 = 202_048;
-/// The word in the header of system messages.
-pub const MUSE_SYSTEM_ID: u32 = 15_651;
 pub const MUSE_BOS_ID: u32 = 200_000;
 pub const MUSE_EOS_ID: u32 = 200_001;
 pub const MUSE_EOM_ID: u32 = 200_007;

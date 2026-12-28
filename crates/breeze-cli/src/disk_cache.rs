@@ -1,5 +1,5 @@
-//! Keeps the instructions of agents on disk, so that a restart or a full KV cache
-//! does not make the model process them again.
+//! Keeps conversations on disk, so that a restart or a full KV cache does not make the
+//! model read them again.
 
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Write};
@@ -12,7 +12,6 @@ use breeze_models::Model;
 
 use crate::convert::{Sha256, hex};
 use crate::generate::PROMPT_TILE;
-use crate::muse_tokenizer::{MUSE_EOT_ID, MUSE_START_ID, MUSE_SYSTEM_ID};
 
 /// Tokens per file.
 const BLOCK: usize = 256;
@@ -24,16 +23,6 @@ pub struct DiskCache {
     limit: u64,
     /// Stands for this build and this model. Others compute other values.
     identity: [u8; 32],
-}
-
-/// The whole blocks of the system messages at the start of a prompt.
-fn instructions(prompt: &[u32]) -> &[[u32; BLOCK]] {
-    let system = [MUSE_START_ID, MUSE_SYSTEM_ID];
-    let end = prompt
-        .iter()
-        .enumerate()
-        .position(|(index, id)| *id == MUSE_EOT_ID && !prompt[index + 1..].starts_with(&system));
-    prompt[..end.unwrap_or(0)].as_chunks().0
 }
 
 impl DiskCache {
@@ -61,11 +50,11 @@ impl DiskCache {
         })
     }
 
-    /// One file for each block of the instructions. A name stands for all tokens up to
-    /// the end of its block, so prompts share the files before their first difference.
-    fn files(&self, prompt: &[u32]) -> Vec<PathBuf> {
+    /// One file for each whole block of a text. A name stands for all tokens up to the end
+    /// of its block, so texts share the files before their first difference.
+    fn files(&self, text: &[u32]) -> Vec<PathBuf> {
         let mut name = self.identity;
-        let paths = instructions(prompt).iter().map(|block| {
+        let paths = text.as_chunks::<BLOCK>().0.iter().map(|block| {
             let mut hasher = Sha256::new();
             hasher.update(&name);
             for id in block {
@@ -77,16 +66,16 @@ impl DiskCache {
         paths.collect()
     }
 
-    /// Adds instructions to the `held` tokens of a prompt that the KV cache has in
-    /// these tiles. Returns how many it has then.
+    /// Adds to the `held` tokens of a text that the KV cache has in these tiles what the
+    /// disk has of the rest. Returns how many it has then.
     pub(crate) fn load<M: Model>(
         &self,
         model: &mut M,
         tiles: &[u32],
         held: usize,
-        prompt: &[u32],
+        text: &[u32],
     ) -> usize {
-        let files = self.files(prompt);
+        let files = self.files(text);
         let blocks = files.iter().zip(tiles.chunks(TILES)).enumerate();
         for (block, (file, tiles)) in blocks.skip(held / BLOCK) {
             if !fs::read(file).is_ok_and(|saved| model.import_tiles(tiles, &saved).is_ok()) {
@@ -98,17 +87,23 @@ impl DiskCache {
         held.max(files.len() * BLOCK)
     }
 
-    /// Keeps the instructions of a prompt unless the KV cache had them before.
+    /// Keeps a text after a request that found `held` tokens of it in the KV cache.
     pub(crate) fn save<M: Model>(
         &self,
         model: &mut M,
         tiles: &[u32],
         held: usize,
-        prompt: &[u32],
+        text: &[u32],
     ) -> io::Result<()> {
-        let files = self.files(prompt);
+        let mut files = self.files(text);
         if held >= files.len() * BLOCK {
             return Ok(());
+        }
+        // Texts that fit into memory but not on the disk push each other out there. They
+        // would do so in each request if it wrote more than the model has just read.
+        let kept = files.iter().take_while(|file| file.exists()).count();
+        if kept < held / BLOCK {
+            files.truncate(kept);
         }
         let mut builder = DirBuilder::new();
         builder
@@ -161,7 +156,6 @@ mod tests {
     use crate::generate::{
         GenerateError, INVALID, LEAVES, ScriptedModel, Worker, random_conversations,
     };
-    use crate::muse_tokenizer::MUSE_MESSAGE_ID;
 
     const BYTES: u64 = BLOCK as u64 * 4;
 
@@ -201,96 +195,109 @@ mod tests {
         timings.cached_prompt_tokens
     }
 
-    /// Instructions that fill four blocks. The first two are the same in each place.
+    /// A text of five whole blocks. The first two are the same in each place, and two more
+    /// in each question there.
     fn prompt(agent: u32, place: u32, question: u32) -> Vec<u32> {
-        let parts = [
-            &[agent; 600][..],
-            &[place; 500],
-            &[MUSE_EOT_ID],
-            &[question; 300],
-        ];
-        parts.concat()
+        [&[agent; 600][..], &[place; 500], &[question; 300]].concat()
+    }
+
+    /// The names of the files.
+    fn names(folder: &Path) -> Vec<PathBuf> {
+        let files = fs::read_dir(folder.join("cache")).unwrap();
+        let mut names = Vec::from_iter(files.map(|file| file.unwrap().path()));
+        names.sort();
+        names
     }
 
     #[test]
-    fn instructions_survive_a_restart() {
+    fn conversations_survive_a_restart() {
         let folder = folder("restart");
+        let mut chat = prompt(9, 1, 5);
+        for hit in [0, 1280, 1536, 2048] {
+            assert_eq!(ask(&start(&folder, 100), &chat), hit);
+            chat.extend(reply(&chat, 0));
+            chat.extend([6; 300]);
+        }
+        // Nobody else can read them.
+        let cache = fs::metadata(folder.join("cache")).unwrap();
+        assert_eq!(cache.mode() & 0o777, 0o700);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn texts_share_the_files_before_their_first_difference() {
+        let folder = folder("share");
         for (place, question, hit) in [(1, 5, 0), (1, 6, 1024), (2, 5, 512), (2, 6, 1024)] {
             let server = start(&folder, 100);
             assert_eq!(ask(&server, &prompt(9, place, question)), hit);
         }
-        // Nothing else is on disk, and nobody else can read it.
-        let files = fs::read_dir(folder.join("cache")).unwrap();
-        let sizes: Vec<u64> = files
-            .map(|file| file.unwrap().metadata().unwrap().len())
-            .collect();
-        assert_eq!(sizes, [BYTES; 6]);
-        assert_eq!(
-            fs::metadata(folder.join("cache")).unwrap().mode() & 0o777,
-            0o700
-        );
+        assert_eq!(names(&folder).len(), 10);
         fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
-    fn system_messages_after_the_first_are_instructions_too() {
-        let folder = folder("messages");
-        let message = |role, text| {
-            let header = [MUSE_START_ID, role, MUSE_MESSAGE_ID];
-            [&header[..], &[text; 600], &[MUSE_EOT_ID]].concat()
-        };
-        let instructions = [1, 2].map(|text| message(MUSE_SYSTEM_ID, text));
-        for (question, hit) in [(5, 0), (6, 1024)] {
-            let mut prompt = instructions.concat();
-            // Later ones belong to the conversation.
-            for role in [1, MUSE_SYSTEM_ID, 1] {
-                prompt.extend(message(role, question));
-            }
-            assert_eq!(ask(&start(&folder, 100), &prompt), hit);
-        }
-        fs::remove_dir_all(folder).unwrap();
-    }
-
-    #[test]
-    fn instructions_return_after_others_took_their_place() {
+    fn texts_return_after_others_took_their_place() {
         let folder = folder("return");
         let server = start(&folder, 100);
         for (place, question, hit) in [(1, 5, 0), (2, 5, 576), (1, 6, 1088), (2, 6, 1088)] {
             assert_eq!(ask(&server, &prompt(9, place, question)), hit);
         }
         assert_eq!(ask(&server, &[3; 8000]), 0);
-        assert_eq!(ask(&server, &prompt(9, 1, 7)), 1024);
-        // The conversation itself goes on in memory. The disk is not needed for that.
-        fs::remove_dir_all(folder.join("cache")).unwrap();
-        let mut chat = prompt(9, 1, 7);
+        let mut chat = prompt(9, 1, 6);
         chat.extend(reply(&chat, 0));
-        chat.extend([4; 100]);
-        assert_eq!(ask(&server, &chat), 1420);
+        chat.extend([4; 50]);
+        assert_eq!(ask(&server, &chat), 1280);
+        // Then the conversation goes on in memory. The disk is not needed for that.
+        fs::remove_dir_all(folder.join("cache")).unwrap();
+        let end = chat.len() + 19;
+        chat.extend(reply(&chat, 0));
+        chat.extend([4; 9]);
+        assert_eq!(ask(&server, &chat), end);
         assert!(!folder.join("cache").exists());
         fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
-    fn the_least_recently_used_instructions_leave_the_disk() {
+    fn the_least_recently_used_texts_leave_the_disk() {
         for (test, blocks, sessions) in [
             (
                 "order",
-                8,
+                10,
                 &[(1, 0), (2, 0), (1, 1024), (3, 0), (1, 1024), (2, 0)][..],
             ),
-            // The start of a prompt stays longest, because the rest needs it.
-            ("part", 6, &[(1, 0), (2, 0), (1, 512), (2, 512)]),
+            // The start of a text stays longest, because the rest needs it.
+            ("part", 7, &[(1, 0), (2, 0), (1, 512), (2, 512)]),
             ("small", 2, &[(1, 0), (1, 512), (1, 512)]),
         ] {
             let folder = folder(test);
             for (question, (agent, hit)) in (5..).zip(sessions) {
                 let server = start(&folder, blocks);
                 assert_eq!(ask(&server, &prompt(*agent, 1, question)), *hit, "{test}");
-                let files = fs::read_dir(folder.join("cache")).unwrap().count();
-                assert!(files as u64 <= blocks);
+                assert!(names(&folder).len() as u64 <= blocks);
             }
             fs::remove_dir_all(folder).unwrap();
         }
+    }
+
+    /// Texts that fit into memory but not on the disk would write everything again and again.
+    #[test]
+    fn a_text_in_memory_does_not_write_again_what_others_pushed_out() {
+        let folder = folder("turns");
+        let server = start(&folder, 8);
+        let mut chats = [1, 2].map(|agent| prompt(agent, 1, 5));
+        for chat in &chats {
+            assert_eq!(ask(&server, chat), 0);
+        }
+        let files = names(&folder);
+        for _ in 0..3 {
+            let chat = &mut chats[0];
+            chat.extend(reply(chat, 0));
+            chat.extend([6; 300]);
+            assert!(ask(&server, chat) > 1400);
+            assert_eq!(names(&folder), files);
+        }
+        assert_eq!(ask(&start(&folder, 8), &chats[1]), 1280);
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -299,8 +306,8 @@ mod tests {
         ask(&start(&folder, 100), &prompt(9, 1, 5));
         let file = &disk(&folder, 100).files(&prompt(9, 1, 5))[1];
         fs::write(file, "damaged").unwrap();
-        for hit in [256, 1024] {
-            assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 6)), hit);
+        for hit in [256, 1280] {
+            assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 5)), hit);
         }
         fs::remove_dir_all(folder).unwrap();
     }
@@ -309,28 +316,29 @@ mod tests {
     fn another_model_does_not_use_them() {
         let folder = folder("model");
         let weights = folder.join("model/weights");
-        ask(&start(&folder, 100), &prompt(9, 1, 5));
+        let chat = prompt(9, 1, 5);
+        ask(&start(&folder, 100), &chat);
         // The Finder leaves a hidden file.
         fs::write(folder.join("model/.DS_Store"), "").unwrap();
-        assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 6)), 1024);
+        assert_eq!(ask(&start(&folder, 100), &chat), 1280);
         fs::write(&weights, "others").unwrap();
-        assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 6)), 0);
+        assert_eq!(ask(&start(&folder, 100), &chat), 0);
         let written = File::open(&weights).unwrap();
         written.set_modified(SystemTime::UNIX_EPOCH).unwrap();
-        assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 6)), 0);
+        assert_eq!(ask(&start(&folder, 100), &chat), 0);
         fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
-    fn only_instructions_that_the_model_has_read_go_to_disk() {
-        for (test, end, hit) in [("start", 512, 0), ("all", 1101, 1024)] {
+    fn only_what_the_model_has_read_goes_to_disk() {
+        for (test, end) in [("start", 512), ("more", 1024)] {
             let folder = folder(test);
             let cancel = Box::leak(Box::new(AtomicBool::new(false)));
             let server = start(&folder, 100);
             LEAVES.set(Some((end, cancel)));
             let result = server.run(&prompt(9, 1, 5), 20, &[], cancel);
             assert_eq!(result.err(), Some(GenerateError::Cancelled));
-            assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 6)), hit, "{test}");
+            assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 5)), end, "{test}");
             fs::remove_dir_all(folder).unwrap();
         }
         let folder = folder("error");

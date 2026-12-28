@@ -52,7 +52,7 @@ Muse reasons in private before it answers. `run` writes the reasoning to standar
 
 Choose how long Muse reasons with `--reasoning-effort low`, `medium`, `high` or `xhigh`, which is the default. A request to `serve` can set its own `reasoning_effort`. With `low`, the answer to [one coding request](docs/results/muse_glimmer_model.md#reasoning-effort) began after 45 instead of 585 tokens. The effort is part of the instructions at the start of the prompt, so `--prefix-cache` cannot reuse a prompt with another effort.
 
-Put stable instructions and source files first, then the changing question. With `--prefix-cache`, the worker goes on where an earlier prompt or its reply ended, even if you stopped that reply. Prompts that only begin in the same way share blocks of 64 tokens. The cache stays in memory within that worker, apart from [instructions](docs/results/muse_glimmer_model.md#instructions-on-disk) with `--disk-cache`. [Several conversations](docs/results/muse_glimmer_model.md#several-requests-at-once) share it, and keep a common beginning once. Together they have room for one context. Use it only for a trusted single-user session. At 32,768 positions, KV storage for this checkpoint grows from 0.50 to 1.63 GiB. Set `breeze_diagnostics` to `true` on a local chat request to see `cached_prompt_tokens`. The [long-context measurements](docs/results/muse_glimmer_model.md#long-coding-prompts) separate initial processing from reuse.
+Put stable instructions and source files first, then the changing question. With `--prefix-cache`, the worker goes on where an earlier prompt or its reply ended, even if you stopped that reply. Prompts that only begin in the same way share blocks of 64 tokens. The cache stays in the memory of that worker, unless `serve` also keeps it [on disk](docs/results/muse_glimmer_model.md#conversations-on-disk). [Several conversations](docs/results/muse_glimmer_model.md#several-requests-at-once) share it, and keep a common beginning once. Together they have room for one context. Use it only for a trusted single-user session. At 32,768 positions, KV storage for this checkpoint grows from 0.50 to 1.63 GiB. Set `breeze_diagnostics` to `true` on a local chat request to see `cached_prompt_tokens`. The [long-context measurements](docs/results/muse_glimmer_model.md#long-coding-prompts) separate initial processing from reuse.
 
 Clients of `serve` should send the `reasoning_content` of earlier replies back. A reply matches only with its reasoning, and [follow-up questions](docs/results/muse_glimmer_model.md#follow-up-questions) then started to answer after 0.2 to 0.5 instead of 1.5 to 7.4 seconds. A reused reply rounds differently from a fresh prompt, which can change predictions.
 
@@ -60,17 +60,17 @@ Coding agents can work with Muse through `serve`, which accepts their tools and 
 
 Up to nine requests [run at the same time](docs/results/muse_glimmer_model.md#several-requests-at-once) with `--prefix-cache`, so two agents or an agent with subagents can share one server. Short requests start within seconds while others read long prompts, and common instructions are processed once. Replies that are written at the same time share the work. Two of them got 70 instead of 43 tokens/s together, and eight 132 instead of 40. Give the server room for all of them, but tell each agent its own limit. For example, `--context 65536` for two agents with 32,768 each takes 2.3 GiB more. If the room is not enough, some agents wait until others are done.
 
-Add `--disk-cache 4G` to `serve --prefix-cache`, and the instructions [survive a restart](docs/results/muse_glimmer_model.md#instructions-on-disk) of the server. The first session after it then took 9 instead of 68 seconds. The files are in `~/Library/Caches/breeze/instructions`, which only you can open. They cover the system prompt, the tools and instructions such as `AGENTS.md` or `CLAUDE.md`, but not your questions, the files that the agent reads or its replies.
+Add `--disk-cache 20G` to `serve --prefix-cache`, and conversations [survive a restart](docs/results/muse_glimmer_model.md#conversations-on-disk) of the server. The next answer in a conversation of 20,000 tokens then began after 4 instead of 40 seconds, and a new session of an agent took 9 instead of 68. The files are in `~/Library/Caches/breeze/conversations`, which only you can open. They cover all of a conversation: the instructions, your questions, the files that the agent reads and its replies. A thousand tokens take 74 MB. Above the limit, the server deletes what was not used for the longest time. You can delete the folder yourself, too.
 
 A chat with `run` leaves the reasoning out. With `--prefix-cache`, it processes each answer right after printing it, while you read. The next reply then began after 0.5 to 0.6 instead of 1.7 to 11.8 seconds.
 
 ### Claude Code
 
-`serve` also answers the [Messages API](docs/design/serving.md#messages-api), so Claude Code can work with Muse. Its instructions have about 12,000 tokens and its tasks grow long. So stop a server that is still running, start one with a large context, and let it keep instructions on disk:
+`serve` also answers the [Messages API](docs/design/serving.md#messages-api), so Claude Code can work with Muse. Its instructions have about 12,000 tokens and its tasks grow long. So stop a server that is still running, start one with a large context, and let it keep conversations on disk:
 
 ```sh
 cargo run --release --locked -p breeze-cli --features serve -- serve "$model" \
-  --context 131072 --prefix-cache --disk-cache 4G
+  --context 131072 --prefix-cache --disk-cache 20G
 ```
 
 The server takes about 28 GB of memory. With 65536 here and in the settings below, it takes 24 GB, but Claude Code has to sum up long tasks more often.
@@ -102,7 +102,7 @@ With the effort `medium`, Muse reasons less than with `high`, the default of Cla
 
 Several sessions can share the server. A reply may then pause for more than ten minutes, and Claude Code would give up. With the idle timeout in the settings, it waits for 30 minutes.
 
-The very [first answer](docs/results/muse_glimmer_model.md#claude-code) began after about 50 seconds, because Muse has to read the instructions. Later sessions began to answer after 0.6 seconds in the same folder and after 5 in another one. When the server had been started again, both took 5 to 8 seconds. With 120 skills, 12 agents, three MCP servers and four hooks, the first answer began after 81 seconds and later ones after 6 to 15. A small change to a Python module with its tests took about two minutes.
+The very [first answer](docs/results/muse_glimmer_model.md#claude-code) began after about 50 seconds, because Muse has to read the instructions. Later sessions began to answer after 0.6 seconds in the same folder and after 5 in another one. When the server had been started again, both took 5 to 8 seconds, and `claude --continue` with 20,000 tokens 4 instead of 40. With 120 skills, 12 agents, three MCP servers and four hooks, the first answer began after 81 seconds and later ones after 6 to 15. A small change to a Python module with its tests took about two minutes.
 
 Pictures and web search do not work. Anthropic [does not support](https://code.claude.com/docs/en/llm-gateway) Claude Code with models of others, so an update may break this. It worked with version 2.1.358.
 
@@ -128,7 +128,7 @@ Codex warns that it does not know the model. This does no harm. To see how Muse 
 
 When 90% of `model_context_window` are full, Codex asks for a summary to go on with. With the last setting, Muse can write it without reading everything again. At 107,000 tokens, this took [42 instead of 598 seconds](docs/results/muse_glimmer_model.md#codex). If the conversation and its summary do not fit into the context of the server, Codex cannot go on. Several commands at once can print a lot. So keep `model_context_window` about 11,000 tokens smaller than the context of the server.
 
-The very first answer began after 43 seconds. Later sessions began to answer after 0.6 seconds in the same folder and after 2.5 in another one. When the server had been started again, they took 1.5 and 2.5 seconds. With 120 skills, three MCP servers and long rules, the first answer began after 151 seconds and later ones after 0.5 to 2.6. A small change to a Python module with its tests took about 80 seconds.
+The very first answer began after 43 seconds. Later sessions began to answer after 0.6 seconds in the same folder and after 2.5 in another one. When the server had been started again, they took 1.5 and 2.5 seconds, and `codex exec resume` with 19,000 tokens 4 instead of 51. With 120 skills, three MCP servers and long rules, the first answer began after 151 seconds and later ones after 0.5 to 2.6. A small change to a Python module with its tests took about 80 seconds.
 
 Pictures, web search and answers with a JSON schema do not work. It worked with version 0.179.0.
 
