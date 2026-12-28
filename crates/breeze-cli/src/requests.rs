@@ -24,6 +24,14 @@ pub(crate) struct Text {
     pub(crate) tiles: Vec<u32>,
 }
 
+impl Text {
+    /// The tokens that the cache still has. An earlier text may have lost its last tiles.
+    fn held(&self) -> &[u32] {
+        let room = self.tiles.len() * PROMPT_TILE;
+        &self.tokens[..self.tokens.len().min(room)]
+    }
+}
+
 /// What a running request does.
 #[derive(PartialEq)]
 enum Phase {
@@ -194,43 +202,51 @@ impl<R> Requests<R> {
     pub(crate) fn extend(&mut self, id: u64, prompt: &[u32], end: usize) -> bool {
         let text = self.text(id);
         let read = text.tokens.len();
-        let cached = self.cached(id, prompt);
+        let (cached, held) = self.cached(id, prompt);
         let mut tiles = Vec::from(&text.tiles[..]);
         let mut found = &[][..];
-        if cached.len() * PROMPT_TILE > read {
+        if held > read {
             // Others may use the tiles that this text has filled.
             tiles.truncate(read / PROMPT_TILE);
             tiles.extend_from_slice(&cached[read / PROMPT_TILE..]);
-            found = &prompt[read..cached.len() * PROMPT_TILE];
+            found = &prompt[read..held];
         }
         let end = end.max(prompt.len()).div_ceil(PROMPT_TILE);
         let end = end.min(self.running[&id].promised);
         let more = end.saturating_sub(tiles.len());
         let possible = self.all_can_end(id, &tiles, more);
-        let request = self.request(id);
-        request.paused = !possible;
+        self.request(id).paused = !possible;
         if possible {
-            request.text.tokens.extend_from_slice(found);
-            request.text.tiles = tiles;
+            // An earlier text loses its end if this one goes on inside its last tile. Then
+            // this one has everything that is left of it.
+            let last = tiles.last();
+            self.idle.retain(|text| text.tiles.last() != last);
+            self.resting.retain(|(_, text)| text.tiles.last() != last);
+            let text = &mut self.request(id).text;
+            text.tokens.extend_from_slice(found);
+            text.tiles = tiles;
             let more = self.empty(more);
             self.request(id).text.tiles.extend(more);
         }
         possible
     }
 
-    /// The tiles that hold most of the prompt.
-    fn cached(&self, id: u64, prompt: &[u32]) -> &[u32] {
+    /// The tiles that hold most of the prompt, and how many of its tokens. A tile that is
+    /// not full can only go on with one text, so running requests keep theirs.
+    fn cached(&self, id: u64, prompt: &[u32]) -> (&[u32], usize) {
         let others = self.running.iter().filter(|(other, _)| **other != id);
-        let others = others.map(|(_, other)| &other.text);
-        let texts = self.idle.iter().chain(self.resting()).chain(others);
-        let (prompt, _) = prompt.as_chunks::<PROMPT_TILE>();
-        let hits = texts.map(|text| {
-            let (tokens, _) = text.tokens.as_chunks::<PROMPT_TILE>();
-            let pairs = tokens.iter().zip(prompt);
+        let others = others.map(|(_, other)| (&other.text, false));
+        let earlier = self.idle.iter().chain(self.resting());
+        let texts = earlier.map(|text| (text, true)).chain(others);
+        let hits = texts.map(|(text, ended)| {
+            let pairs = text.held().iter().zip(prompt);
             let same = pairs.take_while(|(a, b)| a == b).count();
-            &text.tiles[..text.tiles.len().min(same)]
+            let whole = same / PROMPT_TILE;
+            let inside = ended && whole == text.tokens.len() / PROMPT_TILE;
+            let same = if inside { same } else { whole * PROMPT_TILE };
+            (&text.tiles[..same.div_ceil(PROMPT_TILE)], same)
         });
-        hits.max_by_key(|tiles| tiles.len()).unwrap_or_default()
+        hits.max_by_key(|(_, same)| *same).unwrap_or_default()
     }
 
     /// Whether every running request could still get what it was promised, one after
@@ -336,9 +352,7 @@ impl<R> Requests<R> {
         self.wake();
         match ended {
             Some(Running { mut text, .. }) if intact => {
-                let whole = text.tokens.len() / PROMPT_TILE;
-                text.tiles.truncate(whole);
-                text.tokens.truncate(whole * PROMPT_TILE);
+                text.tiles.truncate(text.tokens.len().div_ceil(PROMPT_TILE));
                 if self.running.is_empty() && self.resting.is_empty() {
                     self.release(text);
                 } else {
@@ -351,10 +365,8 @@ impl<R> Requests<R> {
 
     /// Lets others have the room of a text.
     fn release(&mut self, text: Text) {
-        self.idle.retain(|idle| {
-            let tokens = &idle.tokens[..idle.tiles.len() * PROMPT_TILE];
-            !text.tokens.starts_with(tokens)
-        });
+        self.idle
+            .retain(|idle| !text.tokens.starts_with(idle.held()));
         self.idle.push(text);
         self.wake();
     }
@@ -472,7 +484,45 @@ mod tests {
         for tiles in [2, 3, 3, 5] {
             run(&mut requests, &text(&[(1, tiles)]));
         }
+        for tokens in [330, 350] {
+            run(&mut requests, &vec![1; tokens]);
+        }
         assert_eq!(requests.idle.len(), 1);
+    }
+
+    #[test]
+    fn a_request_goes_on_where_a_text_ended() {
+        let mut requests = Requests::new(10);
+        let chat = Vec::from_iter(0..500);
+        for (end, cached) in [(100, 0), (101, 100), (300, 101), (400, 300)] {
+            assert_eq!(run(&mut requests, &chat[..end]), cached);
+        }
+        // This one differs inside the last tile and overwrites its end.
+        let other = [&chat[..390], &[7; 60]].concat();
+        assert_eq!(run(&mut requests, &other), 390);
+        assert_eq!(run(&mut requests, &chat), 384);
+    }
+
+    #[test]
+    fn only_one_request_goes_on_inside_a_tile() {
+        let chat = Vec::from_iter(0..200);
+        for rests in [false, true] {
+            let mut requests = Requests::new(20);
+            if rests {
+                requests.start(0, 0);
+            }
+            run(&mut requests, &chat[..100]);
+            assert_eq!(requests.resting.len(), usize::from(rests));
+            let ids = [150, 200].map(|end| {
+                let id = requests.start(end, 0);
+                assert!(requests.extend(id, &chat[..end], 0));
+                id
+            });
+            let [first, second] = ids.map(|id| requests.text(id));
+            assert_eq!([first.tokens.len(), second.tokens.len()], [100, 64]);
+            assert_eq!(first.tiles[0], second.tiles[0]);
+            assert_ne!(first.tiles[1], second.tiles[1]);
+        }
     }
 
     #[test]
@@ -729,8 +779,8 @@ mod tests {
         assert!(requests.extend(other, &[], 7 * PROMPT_TILE));
         // One of them has lost its end, and the rest is still there.
         let texts = [[1; 12 * PROMPT_TILE], [2; 12 * PROMPT_TILE]];
-        let cached = texts.map(|text| requests.cached(other, &text).len());
-        assert_eq!(cached, [11, 12]);
+        let cached = texts.map(|text| requests.cached(other, &text).1);
+        assert_eq!(cached, [11, 12].map(|tiles| tiles * PROMPT_TILE));
     }
 
     #[test]

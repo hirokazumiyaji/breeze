@@ -337,8 +337,9 @@ fn follow_ups_reuse_the_reply_that_they_repeat() {
     // The model never reads the last token of a reply that reaches its limit.
     // The token 5 stops the last reply after five others.
     for (prompt, limit, stops, edit, hit) in [
-        (&ids[..100], 92, &[][..], 192, 128),
+        (&ids[..100], 92, &[][..], 192, 191),
         (&ids[..100], 93, &[], 193, 192),
+        (&ids[..100], 92, &[], 150, 150),
         (&ids[..100], 93, &[], 191, 128),
         (&ids[..100], 93, &[], 127, 64),
         (&ids[..123], 14, &[5], 128, 128),
@@ -363,32 +364,35 @@ fn a_follow_up_to_a_cancelled_reply_matches_a_cold_run() {
     let cold = fixture_worker(false);
     let cancel = AtomicBool::new(false);
     let ids: Vec<_> = (0..100).map(|i| (i * 3 + i / 4) % 14).collect();
-    for (published, hit) in [(1, 64), (60, 128), (120, 192)] {
+    for published in [1, 60, 120] {
         let mut chat = [&ids[..]].concat();
         let result = cached.run_stream(&ids, 200, &[], &cancel, &mut |token| {
             chat.push(token);
             chat.len() < ids.len() + published
         });
         assert_eq!(result.err(), Some(GenerateError::Cancelled));
+        let end = chat.len();
         chat.extend([1, 2, 3]);
         let (out, timing) = cached
             .run_stream(&chat, 5, &[], &cancel, &mut |_| true)
             .unwrap();
-        assert_eq!(timing.cached_prompt_tokens, hit);
+        // The model has only read the last token if it had guessed it.
+        let hit = timing.cached_prompt_tokens;
+        assert!([end - 1, end].contains(&hit), "{hit} {end}");
         assert_eq!(out.tokens, cold.run(&chat, 5, &[], &cancel).unwrap().tokens);
     }
 }
 
 #[test]
-fn a_prompt_goes_on_after_the_tiles_that_were_read_ahead() {
+fn a_prompt_goes_on_after_the_text_that_was_read_ahead() {
     use std::sync::atomic::AtomicBool;
 
     let cancel = AtomicBool::new(false);
     let ids: Vec<_> = (0..256).map(|i| (i * 7 + i / 3) % 14).collect();
     let expected = fixture_worker(false).run(&ids, 5, &[], &cancel).unwrap();
-    for (prefix_cache, hit) in [(false, 0), (true, 192)] {
+    for (prefix_cache, hits) in [(false, [0, 0]), (true, [250, 192])] {
         let worker = fixture_worker(prefix_cache);
-        for end in [250, ids.len()] {
+        for (end, hit) in [250, ids.len()].into_iter().zip(hits) {
             worker.run(&ids[..100], 100, &[], &cancel).unwrap();
             worker.read_ahead(&ids[..end]).unwrap();
             let (out, timing) = worker
