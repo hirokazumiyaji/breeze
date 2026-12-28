@@ -8,7 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use breeze_models::Model;
+use breeze_models::{FULL, Model, SLIDING, Tile};
 
 use crate::convert::{Sha256, hex};
 use crate::generate::PROMPT_TILE;
@@ -71,14 +71,14 @@ impl DiskCache {
     pub(crate) fn load<M: Model>(
         &self,
         model: &mut M,
-        tiles: &[u32],
+        tiles: &[Tile],
         held: usize,
         text: &[u32],
     ) -> usize {
         let files = self.files(text);
         let blocks = files.iter().zip(tiles.chunks(TILES)).enumerate();
         for (block, (file, tiles)) in blocks.skip(held / BLOCK) {
-            if !fs::read(file).is_ok_and(|saved| model.import_tiles(tiles, &saved).is_ok()) {
+            if !fs::read(file).is_ok_and(|saved| restore(model, tiles, &saved).is_some()) {
                 // `save` replaces a damaged file.
                 let _ = fs::remove_file(file);
                 return held.max(block * BLOCK);
@@ -91,7 +91,7 @@ impl DiskCache {
     pub(crate) fn save<M: Model>(
         &self,
         model: &mut M,
-        tiles: &[u32],
+        tiles: &[Tile],
         held: usize,
         text: &[u32],
     ) -> io::Result<()> {
@@ -154,6 +154,17 @@ impl DiskCache {
     }
 }
 
+/// Returns nothing if the file is damaged.
+fn restore<M: Model>(model: &mut M, tiles: &[Tile], saved: &[u8]) -> Option<()> {
+    let full = tiles.len() * model.tile_sizes()[FULL];
+    let (full, sliding) = saved.split_at_checked(full)?;
+    for (layers, saved) in [(FULL, full), (SLIDING, sliding)] {
+        let tiles = Vec::from_iter(tiles.iter().map(|tile| tile[layers]));
+        model.import_tiles(layers, &tiles, saved).ok()?;
+    }
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
@@ -163,7 +174,7 @@ mod tests {
         GenerateError, INVALID, LEAVES, ScriptedModel, Worker, random_conversations,
     };
 
-    const BYTES: u64 = BLOCK as u64 * 4;
+    const BYTES: u64 = BLOCK as u64 * 8;
 
     type Server = Worker<ScriptedModel<fn(&[u32], usize) -> Vec<u32>>>;
 

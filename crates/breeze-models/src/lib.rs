@@ -60,6 +60,16 @@ fn needs_scan(block: &[f32], highest: f32) -> bool {
 /// The score of a token and the token.
 pub type Candidate = (f32, u32);
 
+/// Where the KV cache has a tile of a text: in the layers that see the whole text, and in
+/// those that only see its end.
+pub type Tile = [u32; 2];
+
+/// The full layers in a `Tile`.
+pub const FULL: usize = 0;
+
+/// The layers with a sliding window in a `Tile`.
+pub const SLIDING: usize = 1;
+
 /// How many candidates for the next token there are at most.
 pub const CANDIDATES: usize = 64;
 
@@ -203,13 +213,25 @@ pub trait Model {
         0
     }
 
-    /// Copy tiles of the KV cache out of the model.
-    fn export_tiles(&mut self, _tiles: &[u32]) -> Result<Vec<u8>, ModelError> {
+    /// How many bytes a tile has in the full layers and in the sliding ones.
+    fn tile_sizes(&self) -> [usize; 2] {
+        [0; 2]
+    }
+
+    /// Copy tiles of the KV cache out of the model. The full layers come first, with one
+    /// tile after the other.
+    fn export_tiles(&mut self, _tiles: &[Tile]) -> Result<Vec<u8>, ModelError> {
         Err(ModelError::Unsupported)
     }
 
-    /// Put back what `export_tiles` returned for as many tiles of the same model.
-    fn import_tiles(&mut self, _tiles: &[u32], _saved: &[u8]) -> Result<(), ModelError> {
+    /// Put back what `export_tiles` of the same model returned for as many tiles of these
+    /// layers.
+    fn import_tiles(
+        &mut self,
+        _layers: usize,
+        _tiles: &[u32],
+        _saved: &[u8],
+    ) -> Result<(), ModelError> {
         Err(ModelError::Unsupported)
     }
 

@@ -1,6 +1,7 @@
 //! DFlash2 draft model. It guesses several tokens in one pass from hidden states
 //! of the target, whose embeddings and output head it shares.
 
+use breeze_models::SLIDING;
 use breeze_models::muse_glimmer::config::MuseGlimmerConfig;
 use breeze_models::muse_glimmer::weights::MuseMatrix;
 
@@ -121,7 +122,7 @@ impl DraftGpu {
                     output,
                     params,
                     &shared.batch,
-                    &shared.tiles,
+                    &shared.tiles[SLIDING],
                 ];
                 bind_buffers(device, &pipelines.attn_layout, &buffers)
             };
@@ -141,6 +142,7 @@ impl DraftGpu {
                 kv_heads: DRAFT_KV_HEADS,
                 window: config.sliding_window().min(slots),
                 slots,
+                tiles: &shared.tiles[SLIDING],
                 theta: config.layer_rope_theta()[0],
             };
             let (cache, [qk, attention]) =
