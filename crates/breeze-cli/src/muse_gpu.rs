@@ -11,7 +11,7 @@ use std::time::Duration;
 use breeze_models::muse_glimmer::config::{LayerType, MuseGlimmerConfig};
 use breeze_models::muse_glimmer::weights::{MuseLayerWeights, MuseMatrix, MuseWeights};
 use breeze_models::{
-    CANDIDATES, Candidate, Checkpoint, FULL, Logits, Model, ModelError, SLIDING, Tile,
+    CANDIDATES, Candidate, Checkpoint, FULL, Logits, Model, ModelError, SLIDING, SharedCache, Tile,
 };
 
 use crate::backend::BackendError;
@@ -1813,12 +1813,11 @@ impl Model for MuseGpuModel {
         Ok(())
     }
 
-    fn cache_tiles(&self) -> usize {
-        if self.prefix_cache {
-            self.capacity.div_ceil(PROMPT_TILE)
-        } else {
-            0
-        }
+    fn shared_cache(&self) -> Option<SharedCache> {
+        self.prefix_cache.then(|| SharedCache {
+            tiles: [self.capacity.div_ceil(PROMPT_TILE); 2],
+            window: self.config.sliding_window(),
+        })
     }
 
     fn tile_sizes(&self) -> [usize; 2] {

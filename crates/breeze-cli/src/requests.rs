@@ -245,6 +245,31 @@ impl<R> Requests<R> {
         possible
     }
 
+    /// Lets a request start after what the cache and the disk have of its prompt. The disk
+    /// has the first `stored` tiles, and `load` fetches those that the full layers and the
+    /// sliding ones need. If it fails, the request can try again.
+    pub(crate) fn restore(
+        &mut self,
+        id: u64,
+        prompt: &[u32],
+        stored: usize,
+        load: impl FnOnce(&[Tile], &[Vec<usize>; 2]) -> bool,
+    ) -> bool {
+        if !self.extend(id, prompt, 0) {
+            return false;
+        }
+        let text = &mut self.request(id).text;
+        let read = text.tokens.len();
+        let end = read.max(stored * PROMPT_TILE);
+        text.tokens.extend_from_slice(&prompt[read..end]);
+        let missing = [(); 2].map(|()| Vec::from_iter(read / PROMPT_TILE..stored));
+        let loaded = load(&self.table(id), &missing);
+        if !loaded {
+            self.request(id).text = Text::default();
+        }
+        loaded
+    }
+
     /// The tiles that hold most of the prompt, and how many of its tokens. A tile that is
     /// not full can only go on with one text, so running requests keep theirs.
     fn cached(&self, id: u64, prompt: &[u32]) -> (&[u32], usize) {
@@ -511,6 +536,39 @@ mod tests {
         assert_eq!(run(&mut requests, &[1; 257]), 256);
         assert_eq!(run(&mut requests, &[1; 64]), 0);
         assert_eq!(run(&mut requests, &[9; 100]), 0);
+    }
+
+    #[test]
+    fn a_request_takes_from_the_disk_what_the_layers_do_not_have() {
+        for (parts, stored, read, missing) in [
+            (&[(1, 8), (2, 4)][..], 4, 8, 0..0),
+            (&[(1, 8), (2, 4)], 12, 12, 8..12),
+            (&[(3, 12)], 4, 4, 0..4),
+        ] {
+            let mut requests = Requests::new(40);
+            run(&mut requests, &text(&[(1, 12)]));
+            let prompt = text(parts);
+            let id = requests.start(prompt.len(), 0);
+            let expected = [(); 2].map(|()| Vec::from_iter(missing.start..missing.end));
+            let load = |tiles: &[Tile], missing: &[Vec<usize>; 2]| {
+                assert_eq!((tiles.len(), missing), (12, &expected), "{parts:?}");
+                true
+            };
+            assert!(requests.restore(id, &prompt, stored, load));
+            assert_eq!(requests.text(id).tokens, prompt[..read * PROMPT_TILE]);
+        }
+    }
+
+    #[test]
+    fn nobody_goes_on_with_what_did_not_come_from_the_disk() {
+        let mut requests = Requests::new(40);
+        let prompt = text(&[(1, 12)]);
+        for (stored, loaded, read) in [(8, false, 0), (0, true, 0), (8, true, 512)] {
+            let id = requests.start(prompt.len(), 0);
+            assert_eq!(requests.restore(id, &prompt, stored, |_, _| loaded), loaded);
+            assert_eq!(requests.text(id).tokens.len(), read);
+            requests.finish(id, true, Instant::now());
+        }
     }
 
     #[test]
