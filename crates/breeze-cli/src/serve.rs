@@ -27,6 +27,7 @@ use crate::muse_gguf::recommended_sampling;
 use crate::muse_tokenizer::{MuseTokenizer, ReasoningEffort, ReplyText};
 use crate::muse_tools::read_arguments;
 use crate::options::parse_size;
+use crate::responses::Responses;
 use crate::sampling::{Reply, Sampling};
 use crate::sse::ChatCompletions;
 use crate::tokenizer::{Message, TokenId, ToolCall, Utf8Decoder, encode_chat, stop_token_ids};
@@ -67,6 +68,8 @@ pub struct Completion {
 
 /// What the requests and replies of a route look like.
 pub trait Protocol: Sized {
+    /// Tells a silent client that its streamed reply is still to come.
+    const WAITING: &'static str = ": waiting\n\n";
     fn parse(body: &[u8], model: &str) -> Result<ChatRequest, ApiError>;
     fn new(id: u64, request: &ChatRequest) -> Self;
     /// A part of a streamed reply.
@@ -330,6 +333,7 @@ fn host_is_loopback(value: &str) -> bool {
 struct EventStream<S> {
     stream: S,
     headers_sent: bool,
+    waiting: &'static str,
 }
 
 impl<S: Write> EventStream<S> {
@@ -350,7 +354,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Returns when the client has closed the connection. Whenever it has been silent for as
-/// long as it may take to read a request, a streamed reply goes on with a comment,
+/// long as it may take to read a request, a streamed reply goes on with a sign of life,
 /// because many clients give up after five minutes without a word.
 fn wait_for_close<S: Write>(mut client: impl Read, events: &Mutex<Option<EventStream<S>>>) {
     while matches!(
@@ -358,7 +362,7 @@ fn wait_for_close<S: Write>(mut client: impl Read, events: &Mutex<Option<EventSt
         Err(error) if error.kind() == ErrorKind::WouldBlock
     ) && lock(events)
         .as_mut()
-        .is_none_or(|events| events.send(": waiting\n\n"))
+        .is_none_or(|events| events.send(events.waiting))
     {}
 }
 
@@ -442,6 +446,9 @@ fn answer<S: Write>(
         ("POST", "/v1/messages") => {
             reply::<Messages, S>(request, stream, events, worker, cancel);
         }
+        ("POST", "/v1/responses") => {
+            reply::<Responses, S>(request, stream, events, worker, cancel);
+        }
         _ => {
             let error = ApiError::new(404, "not_found", "route not found");
             respond(stream, &response_error(&error));
@@ -499,6 +506,7 @@ fn reply<P: Protocol, S: Write>(
     *lock(events) = Some(EventStream {
         stream,
         headers_sent: false,
+        waiting: P::WAITING,
     });
     let result = permit.run(&chat, cancel, &mut |event| {
         let part = protocol.next(&event);
@@ -1398,14 +1406,32 @@ fn only_a_streamed_reply_begins_before_its_first_token() {
         String::from("muse"),
     );
     let worker = ServeWorker::with_queue(Box::new(backend), 0);
-    for stream in [true, false] {
+    let messages = r#""messages":[{"role":"user","content":"a"}]"#;
+    // Codex does not count comments as a sign of life.
+    let event = "\nevent: response.in_progress\ndata: {\"type\":\"response.in_progress\"}\n\n";
+    for (route, input, stream, waiting, end) in [
+        (
+            "chat/completions",
+            messages,
+            true,
+            "\n: waiting\n\n",
+            "\ndata: [DONE]\n\n",
+        ),
+        ("chat/completions", messages, false, "waiting", "[DONE]"),
+        (
+            "responses",
+            r#""input":"a""#,
+            true,
+            event,
+            "\nevent: response.completed\n",
+        ),
+        ("responses", r#""input":"a""#, false, "in_progress", "event"),
+    ] {
         let (mut client, server) = UnixStream::pair().unwrap();
         let limit = Some(Duration::from_millis(5));
         server.set_read_timeout(limit).unwrap();
-        let body = format!(
-            r#"{{"model":"muse","stream":{stream},"messages":[{{"role":"user","content":"a"}}]}}"#
-        );
-        let head = "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json";
+        let body = format!(r#"{{"model":"muse","stream":{stream},{input}}}"#);
+        let head = format!("POST /v1/{route} HTTP/1.1\r\nContent-Type: application/json");
         let length = body.len();
         write!(client, "{head}\r\nContent-Length: {length}\r\n\r\n{body}").unwrap();
         handle_connection(&server, || server.shutdown(Shutdown::Both), &worker, false);
@@ -1413,8 +1439,8 @@ fn only_a_streamed_reply_begins_before_its_first_token() {
         let mut reply = String::new();
         client.read_to_string(&mut reply).unwrap();
         assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert_eq!(reply.contains("\n: waiting\n\n"), stream);
-        assert_eq!(reply.ends_with("\ndata: [DONE]\n\n"), stream);
+        assert_eq!(reply.contains(waiting), stream, "{reply}");
+        assert_eq!(reply.contains(end), stream, "{reply}");
     }
 }
 
@@ -1428,6 +1454,7 @@ fn a_client_that_does_not_read_has_left() {
     let events = Mutex::new(Some(EventStream {
         stream: &server,
         headers_sent: false,
+        waiting: ": waiting\n\n",
     }));
     thread::scope(|scope| {
         let waiting = scope.spawn(|| wait_for_close(&server, &events));

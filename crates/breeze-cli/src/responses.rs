@@ -3,11 +3,15 @@
 use std::mem;
 
 use crate::api::{
-    ApiError, ChatRequest, PARAGRAPH, RequestMessage, ResponseToolCall, fields_of, flag, invalid,
-    left_out, number, positive, read_body, take, take_text,
+    ApiError, ChatRequest, PARAGRAPH, RequestMessage, ResponseToolCall, Usage, fields_of, flag,
+    invalid, left_out, number, positive, quoted, read_body, take, take_text,
 };
 use crate::json::{JsonValue, OrderedJson};
 use crate::muse_tools::Function;
+use crate::serve::{Completion, OutputEvent, Protocol};
+use crate::sse::event;
+#[cfg(test)]
+use crate::sse::{assert_events, completion};
 
 fn read_text(content: OrderedJson) -> Option<String> {
     let parts = match content {
@@ -179,6 +183,145 @@ pub fn parse_responses_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         parallel_tool_calls: flag(&fields, "parallel_tool_calls", true)?,
         diagnostics: false,
     })
+}
+
+/// The route `/v1/responses`.
+pub struct Responses {
+    id: u64,
+    model: String,
+    /// The items that are complete.
+    items: Vec<String>,
+    /// The kind and the text of the item that goes on.
+    open: Option<(&'static str, String)>,
+}
+
+fn text_item(kind: &str, text: &str) -> String {
+    let item = match kind {
+        "reasoning_text" => r#""reasoning","summary":[]"#,
+        _ => r#""message","role":"assistant""#,
+    };
+    let text = quoted(text);
+    format!(r#"{{"type":{item},"content":[{{"type":"{kind}","text":{text}}}]}}"#)
+}
+
+fn call_item(call: &ResponseToolCall) -> String {
+    let (namespace, name) = match call.name.rsplit_once('.') {
+        Some((namespace, name)) => (format!(r#""namespace":{},"#, quoted(namespace)), name),
+        None => (String::new(), call.name.as_str()),
+    };
+    let (id, name, arguments) = (quoted(&call.id), quoted(name), quoted(&call.arguments));
+    format!(
+        r#"{{"type":"function_call","call_id":{id},{namespace}"name":{name},"arguments":{arguments}}}"#
+    )
+}
+
+impl Responses {
+    fn item_event(&self, kind: &str, item: &str) -> String {
+        let index = self.items.len();
+        event(kind, &format!(r#","output_index":{index},"item":{item}"#))
+    }
+
+    fn finish(&mut self, item: String) -> String {
+        let done = self.item_event("response.output_item.done", &item);
+        self.items.push(item);
+        done
+    }
+
+    fn close(&mut self) -> String {
+        match self.open.take() {
+            Some((kind, text)) => self.finish(text_item(kind, &text)),
+            None => String::new(),
+        }
+    }
+
+    /// Goes on with an item of this kind, or else begins one.
+    fn write(&mut self, kind: &'static str, text: &str) -> String {
+        let mut output = String::new();
+        if self.open.as_ref().is_none_or(|(open, _)| *open != kind) {
+            output += &self.close();
+            output += &self.item_event("response.output_item.added", &text_item(kind, ""));
+            self.open = Some((kind, String::new()));
+        }
+        if let Some((_, written)) = &mut self.open {
+            written.push_str(text);
+        }
+        let (index, text) = (self.items.len(), quoted(text));
+        let fields = format!(r#","output_index":{index},"content_index":0,"delta":{text}"#);
+        output + &event(&format!("response.{kind}.delta"), &fields)
+    }
+
+    /// Returns the status and all of the reply.
+    fn response(&self, completion: &Completion) -> (&'static str, String) {
+        let (status, details) = match completion.finish_reason.as_str() {
+            "length" => ("incomplete", r#"{"reason":"max_output_tokens"}"#),
+            _ => ("completed", "null"),
+        };
+        let (id, model, items) = (self.id, quoted(&self.model), self.items.join(","));
+        let diagnostics = completion.diagnostics.as_ref();
+        let cached = diagnostics.map_or(0, |diagnostics| diagnostics.cached_prompt_tokens);
+        let Usage {
+            prompt_tokens: read,
+            completion_tokens: written,
+            total_tokens: total,
+        } = completion.usage;
+        let response = format!(
+            r#"{{"id":"resp_{id}","object":"response","status":"{status}","incomplete_details":{details},"model":{model},"output":[{items}],"usage":{{"input_tokens":{read},"input_tokens_details":{{"cached_tokens":{cached}}},"output_tokens":{written},"total_tokens":{total}}}}}"#
+        );
+        (status, response)
+    }
+}
+
+impl Protocol for Responses {
+    /// Codex gives up after five minutes without an event, and comments do not count.
+    const WAITING: &'static str =
+        "event: response.in_progress\ndata: {\"type\":\"response.in_progress\"}\n\n";
+
+    fn parse(body: &[u8], _: &str) -> Result<ChatRequest, ApiError> {
+        parse_responses_request(body)
+    }
+
+    fn new(id: u64, request: &ChatRequest) -> Self {
+        Self {
+            id,
+            model: String::from(&request.model),
+            items: Vec::new(),
+            open: None,
+        }
+    }
+
+    fn next(&mut self, part: &OutputEvent) -> String {
+        match part {
+            OutputEvent::Reasoning(text) => self.write("reasoning_text", text),
+            OutputEvent::Content(text) => self.write("output_text", text),
+            OutputEvent::ToolCall(call) => self.close() + &self.finish(call_item(call)),
+        }
+    }
+
+    fn end(&mut self, completion: &Completion) -> String {
+        let close = self.close();
+        let (status, response) = self.response(completion);
+        let end = format!(r#","response":{response}"#);
+        close + &event(&format!("response.{status}"), &end)
+    }
+
+    fn error(error: &ApiError) -> String {
+        error.render()
+    }
+
+    fn failure(error: &ApiError) -> String {
+        let (code, message) = (quoted(error.code), quoted(&error.message));
+        let error = format!(r#"{{"code":{code},"message":{message}}}"#);
+        let response = format!(r#","response":{{"status":"failed","error":{error}}}"#);
+        event("response.failed", &response)
+    }
+
+    fn whole(mut self, parts: Vec<OutputEvent>, completion: Completion) -> String {
+        for part in &parts {
+            self.next(part);
+        }
+        self.close();
+        self.response(&completion).1
+    }
 }
 
 #[cfg(test)]
@@ -396,4 +539,106 @@ fn requests_that_the_model_cannot_follow_are_refused() {
         let error = parse_responses_request(body.as_bytes()).unwrap_err();
         assert_eq!(error.status, 400);
     }
+}
+
+#[cfg(test)]
+fn parts() -> Vec<OutputEvent> {
+    let text = String::from;
+    let call = |id, name| ResponseToolCall {
+        id: text(id),
+        name: text(name),
+        arguments: text(r#"{"f": 1}"#),
+    };
+    vec![
+        OutputEvent::Reasoning(text("b")),
+        OutputEvent::Reasoning(text("c")),
+        OutputEvent::Content(text("d\n")),
+        OutputEvent::Content(text("\"")),
+        OutputEvent::ToolCall(call("1", "now")),
+        OutputEvent::ToolCall(call("2", "e.add")),
+    ]
+}
+
+#[cfg(test)]
+const REASONING: &str =
+    r#"{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"bc"}]}"#;
+
+#[cfg(test)]
+const MESSAGE: &str =
+    r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"d\n\""}]}"#;
+
+#[cfg(test)]
+const CALLS: [&str; 2] = [
+    r#"{"type":"function_call","call_id":"1","name":"now","arguments":"{\"f\": 1}"}"#,
+    r#"{"type":"function_call","call_id":"2","namespace":"e","name":"add","arguments":"{\"f\": 1}"}"#,
+];
+
+#[cfg(test)]
+fn items() -> String {
+    [REASONING, MESSAGE, CALLS[0], CALLS[1]].join(",")
+}
+
+#[cfg(test)]
+fn done(index: usize, item: &str) -> String {
+    format!(r#"{{"type":"response.output_item.done","output_index":{index},"item":{item}}}"#)
+}
+
+#[cfg(test)]
+fn response(status: &str, details: &str, items: &str) -> String {
+    let usage = r#"{"input_tokens":100,"input_tokens_details":{"cached_tokens":64},"output_tokens":9,"total_tokens":109}"#;
+    format!(
+        r#"{{"id":"resp_7","object":"response","status":"{status}","incomplete_details":{details},"model":"any","output":[{items}],"usage":{usage}}}"#
+    )
+}
+
+#[test]
+fn each_text_and_each_call_is_an_item_of_the_stream() {
+    let mut reply = Responses::new(7, &read(r#""a""#, "").unwrap());
+    let mut stream: String = parts().iter().map(|part| reply.next(part)).collect();
+    stream.push_str(&reply.end(&completion("tool_calls")));
+    let expected = [
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":""}]}}"#,
+        r#"{"type":"response.reasoning_text.delta","output_index":0,"content_index":0,"delta":"b"}"#,
+        r#"{"type":"response.reasoning_text.delta","output_index":0,"content_index":0,"delta":"c"}"#,
+        &done(0, REASONING),
+        r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":""}]}}"#,
+        r#"{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"d\n"}"#,
+        r#"{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"\""}"#,
+        &done(1, MESSAGE),
+        &done(2, CALLS[0]),
+        &done(3, CALLS[1]),
+        &format!(
+            r#"{{"type":"response.completed","response":{}}}"#,
+            response("completed", "null", &items())
+        ),
+    ];
+    assert_events(&stream, &expected);
+}
+
+#[test]
+fn a_reply_that_is_not_streamed_has_the_same_items() {
+    let limit = r#"{"reason":"max_output_tokens"}"#;
+    for (finish, status, details) in [
+        ("stop", "completed", "null"),
+        ("length", "incomplete", limit),
+    ] {
+        let request = read(r#""a""#, "").unwrap();
+        let whole = Responses::new(7, &request).whole(parts(), completion(finish));
+        assert_eq!(whole, response(status, details, &items()));
+        let mut reply = Responses::new(7, &request);
+        parts().iter().for_each(|part| drop(reply.next(part)));
+        let end = reply.end(&completion(finish));
+        let expected = format!(r#"{{"type":"response.{status}","response":{whole}}}"#);
+        assert!(end.ends_with(&format!("event: response.{status}\ndata: {expected}\n\n")));
+    }
+}
+
+#[test]
+fn a_reply_that_fails_tells_codex_why() {
+    let error = ApiError::new(500, "internal_error", "b").with_param("a");
+    assert_eq!(Responses::error(&error), error.render());
+    assert_eq!(
+        Responses::failure(&error),
+        "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"internal_error\",\"message\":\"b\"}}}\n\n"
+    );
 }
