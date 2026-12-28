@@ -6,8 +6,9 @@
 //! explicitly and encoded as added tokens.
 
 use std::collections::VecDeque;
+use std::fs;
 use std::mem::{replace, take};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use tokenizers::{DecodeOptions, EncodeOptions};
@@ -65,6 +66,8 @@ pub struct MuseTokenizer {
     inner: tokenizers::Tokenizer,
     /// Texts that Muse has split in another way, the oldest first.
     own: Mutex<VecDeque<OwnText>>,
+    /// Has them for the next start: a line with the place and the tokens of each.
+    file: Option<PathBuf>,
 }
 
 impl MuseTokenizer {
@@ -79,6 +82,7 @@ impl MuseTokenizer {
         Self {
             inner,
             own: Mutex::default(),
+            file: None,
         }
     }
 
@@ -133,6 +137,25 @@ impl MuseTokenizer {
         Ok(ids)
     }
 
+    /// Goes on with the texts in this file.
+    #[cfg(feature = "serve")]
+    pub(crate) fn with_own_texts(mut self, file: PathBuf) -> Self {
+        let read = |line: &str| {
+            let numbers: Result<Vec<u32>, _> = line.split(' ').map(str::parse).collect();
+            let numbers = numbers.ok()?;
+            let (place, ids) = numbers.split_first()?;
+            Some(OwnText {
+                place: *place as usize,
+                text: self.decode_ids(ids).ok()?,
+                ids: Vec::from(ids),
+            })
+        };
+        let lines = fs::read_to_string(&file).unwrap_or_default();
+        self.own = Mutex::new(lines.lines().filter_map(read).collect());
+        self.file = Some(file);
+        self
+    }
+
     fn encode_text(&self, place: usize, text: &str) -> Result<Vec<TokenId>, MuseTokenizerError> {
         let same = |own: &&OwnText| own.place == place && own.text == text;
         if let Some(own) = self.own().iter().rev().find(same) {
@@ -147,6 +170,29 @@ impl MuseTokenizer {
             .expect("no thread fails while it holds them")
     }
 
+    fn keep(&self, text: OwnText) {
+        let mut own = self.own();
+        own.push_back(text);
+        if own.len() > OWN_TEXTS {
+            own.pop_front();
+        }
+        let Some(file) = &self.file else {
+            return;
+        };
+        let mut lines = String::new();
+        for OwnText { place, ids, .. } in own.iter() {
+            lines.push_str(&place.to_string());
+            for id in ids {
+                lines.push(' ');
+                lines.push_str(&id.to_string());
+            }
+            lines.push('\n');
+        }
+        if let Err(error) = fs::write(file, lines) {
+            eprintln!("cannot keep the tokens of Muse on disk: {error}");
+        }
+    }
+
     /// Keeps the tokens of the texts in a reply that the tokenizer would split in another way.
     /// The next prompt repeats the reply in the same place, and the KV cache only has the
     /// tokens of Muse.
@@ -159,15 +205,11 @@ impl MuseTokenizer {
             let text = self.decode_ids(ids)?;
             let usual = self.encode_text(place, &text)?;
             if !usual.iter().map(TokenId::value).eq(ids.iter().copied()) {
-                let mut own = self.own();
-                own.push_back(OwnText {
+                self.keep(OwnText {
                     place,
                     text,
                     ids: Vec::from(ids),
                 });
-                if own.len() > OWN_TEXTS {
-                    own.pop_front();
-                }
             }
             place += ids.len() + 1;
         }
@@ -575,6 +617,22 @@ fn a_text_keeps_the_tokens_that_muse_wrote_in_its_place() {
         tokenizer.remember(place, &own).unwrap();
     }
     assert_eq!([ids(20), ids(21)], [&usual[..], &own]);
+}
+
+#[cfg(feature = "serve")]
+#[test]
+fn texts_with_tokens_of_their_own_survive_a_restart() {
+    let name = format!("breeze-own-texts-{}", std::process::id());
+    let file = std::env::temp_dir().join(name);
+    let start = || reply_tokenizer().with_own_texts(PathBuf::from(&file));
+    let own = [4, 2, 3];
+    start().remember(9, &own).unwrap();
+    // A crash may leave a part of a line.
+    let lines = fs::read_to_string(&file).unwrap();
+    fs::write(&file, lines + "x 4\n\n20 4").unwrap();
+    let ids = start().encode_text(9, "aあ").unwrap();
+    assert!(ids.iter().map(TokenId::value).eq(own));
+    fs::remove_file(file).unwrap();
 }
 
 #[test]

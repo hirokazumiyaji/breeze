@@ -1830,6 +1830,12 @@ each question, and its first words came after 23.5 to 25.4 s. Now this takes 0.5
 **Saving.** Each file takes 15 ms at the end of the reply. After 4,400 new tokens, the stream
 ended 0.24 to 0.27 s after the last word, and after a short question within 0.03 s.
 
+**Unusual tokens.** Muse sometimes [splits a text in its own way](#follow-up-questions). The
+server keeps the tokens of the last 100 such texts in the same folder. In 13 conversations,
+Muse wrote tests for code with many quotes, and split one of the texts in its own way. After a
+restart, each conversation went on behind its last whole file. Without the list, Muse read 616
+instead of 104 tokens of this one, and its first words came after 3.2 instead of 0.8 s.
+
 **New sessions.** At first, only the system messages at the start of a prompt went to disk.
 Four sessions of OpenCode per build asked about a small Python file on 2026-12-24,
 on AC power and next to other programs. The server was started again before each of
