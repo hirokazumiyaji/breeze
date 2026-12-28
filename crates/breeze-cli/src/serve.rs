@@ -919,6 +919,9 @@ where
     }
 
     pub fn with_disk_cache(mut self, disk: Option<DiskCache>) -> Self {
+        if let Some(disk) = &disk {
+            self.tokenizer = self.tokenizer.with_own_texts(disk.own_texts());
+        }
         self.worker = self.worker.with_disk_cache(disk);
         self
     }
@@ -1406,26 +1409,36 @@ fn a_restarted_server_takes_conversations_from_the_disk() {
     let directory = std::env::temp_dir().join(name);
     let model_files = directory.join("model");
     fs::create_dir_all(&model_files).unwrap();
-    let ids = [
-        &[6, 200_023, 0, 200_007, 200_022, 5, 8, 200_023][..],
-        &[0; 600],
-    ]
-    .concat();
-    let text = "a".repeat(600);
-    let question = r#"{"role":"user","content":"a"}"#;
-    let answer = format!(r#"{{"role":"assistant","reasoning_content":"a","content":"{text}"}}"#);
-    let follow_up = format!("{question},{answer},{question}");
-    for (messages, hit) in [(question, 0), (&follow_up, 512)] {
+    // The first reply is shorter than a file, but Muse splits it unlike the tokenizer.
+    let reply = |prompt: &[u32], _| {
+        let first = !prompt.contains(&4);
+        let (reasoning, length) = if first {
+            (&[4, 2, 3][..], 1)
+        } else {
+            (&[0][..], 600)
+        };
+        let header = [200_007, 200_022, 5, 8, 200_023];
+        [&[6, 200_023], reasoning, &header, &vec![0; length]].concat()
+    };
+    let serve = || {
         let disk = DiskCache::new(directory.join("conversations"), &model_files, 1 << 20);
-        let reply = |_: &[u32], _| Vec::from(&ids[..]);
         let backend = MuseBackend::new_loaded(
             crate::generate::ScriptedModel::new(reply),
             crate::muse_tokenizer::reply_tokenizer(),
             String::from("muse"),
         );
-        let backend = backend.with_disk_cache(Some(disk.unwrap()));
-        assert_eq!(ask(&backend, messages).cached_prompt_tokens, hit);
-    }
+        backend.with_disk_cache(Some(disk.unwrap()))
+    };
+    let question = r#"{"role":"user","content":"a"}"#;
+    let first = r#"{"role":"assistant","reasoning_content":"aあ","content":"a"}"#;
+    let second = format!("{question},{first},{question}");
+    let text = "a".repeat(600);
+    let answer = format!(r#"{{"role":"assistant","reasoning_content":"a","content":"{text}"}}"#);
+    let third = format!("{second},{answer},{question}");
+    let backend = serve();
+    ask(&backend, question);
+    ask(&backend, &second);
+    assert_eq!(ask(&serve(), &third).cached_prompt_tokens, 512);
     fs::remove_dir_all(directory).unwrap();
 }
 

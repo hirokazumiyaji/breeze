@@ -95,6 +95,11 @@ impl DiskCache {
         held: usize,
         text: &[u32],
     ) -> io::Result<()> {
+        let mut builder = DirBuilder::new();
+        builder
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.directory)?;
         let mut files = self.files(text);
         if held >= files.len() * BLOCK {
             return Ok(());
@@ -105,11 +110,6 @@ impl DiskCache {
         if kept < held / BLOCK {
             files.truncate(kept);
         }
-        let mut builder = DirBuilder::new();
-        builder
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.directory)?;
         // A file is useless without those before it, so they count as used later.
         let blocks: Vec<_> = files.iter().zip(tiles.chunks(TILES)).collect();
         for (file, tiles) in blocks.into_iter().rev() {
@@ -127,6 +127,11 @@ impl DiskCache {
         self.trim()
     }
 
+    /// The file for texts that Muse has split unlike the tokenizer.
+    pub(crate) fn own_texts(&self) -> PathBuf {
+        self.directory.join("own-texts")
+    }
+
     /// Deletes the files that nobody has used for the longest time.
     fn trim(&self) -> io::Result<()> {
         let mut files = Vec::new();
@@ -135,6 +140,7 @@ impl DiskCache {
             let metadata = entry.metadata()?;
             files.push((metadata.modified()?, metadata.len(), entry.path()));
         }
+        files.retain(|(.., path)| *path != self.own_texts());
         files.sort();
         let mut total: u64 = files.iter().map(|(_, size, _)| size).sum();
         for (_, size, path) in files {
@@ -253,7 +259,7 @@ mod tests {
         chat.extend(reply(&chat, 0));
         chat.extend([4; 9]);
         assert_eq!(ask(&server, &chat), end);
-        assert!(!folder.join("cache").exists());
+        assert!(names(&folder).is_empty());
         fs::remove_dir_all(folder).unwrap();
     }
 
@@ -277,6 +283,18 @@ mod tests {
             }
             fs::remove_dir_all(folder).unwrap();
         }
+    }
+
+    #[test]
+    fn the_list_of_texts_with_tokens_of_their_own_stays() {
+        let folder = folder("list");
+        let list = disk(&folder, 2).own_texts();
+        fs::create_dir(folder.join("cache")).unwrap();
+        fs::write(&list, "9 4 2 3").unwrap();
+        ask(&start(&folder, 2), &prompt(9, 1, 5));
+        assert!(names(&folder).contains(&list));
+        assert_eq!(names(&folder).len(), 3);
+        fs::remove_dir_all(folder).unwrap();
     }
 
     /// Texts that fit into memory but not on the disk would write everything again and again.
