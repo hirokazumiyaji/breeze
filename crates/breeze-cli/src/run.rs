@@ -340,8 +340,8 @@ fn run_muse_model<M>(
     stderr: &mut dyn Write,
 ) -> Result<(), RunError>
 where
-    M: Model,
-    M::State: StateCursor,
+    M: Model + Send,
+    M::State: StateCursor + Send,
 {
     let worker = Worker::new(model);
     let cancel = AtomicBool::new(false);
@@ -401,8 +401,8 @@ where
     let mut line = String::new();
     loop {
         line.clear();
-        let read = stdin
-            .read_line(&mut line)
+        let read = worker
+            .ready_while(|| stdin.read_line(&mut line))
             .map_err(|error| RunError::Io(error.to_string()))?;
         if read == 0 {
             break;
@@ -611,6 +611,10 @@ pub fn run_cli(arguments: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufReader, Read};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
     use super::*;
     use crate::generate::ScriptedModel;
     use crate::muse_tokenizer::{REPLY, STRENGTH_512, reply_tokenizer};
@@ -634,9 +638,17 @@ mod tests {
     }
 
     fn run_script(
-        reply: impl FnMut(&[u32], usize) -> Vec<u32>,
+        reply: impl FnMut(&[u32], usize) -> Vec<u32> + Send,
         options: &[&str],
         input: &str,
+    ) -> (Output, String) {
+        run_model(ScriptedModel::new(reply), options, &mut input.as_bytes())
+    }
+
+    fn run_model(
+        model: ScriptedModel<impl FnMut(&[u32], usize) -> Vec<u32> + Send>,
+        options: &[&str],
+        input: &mut dyn BufRead,
     ) -> (Output, String) {
         let mut arguments = vec![String::from("model")];
         arguments.extend(options.iter().map(|option| String::from(*option)));
@@ -646,11 +658,11 @@ mod tests {
         let mut stdout = Output::default();
         let mut stderr = Vec::new();
         run_muse_model(
-            ScriptedModel::new(reply),
+            model,
             &reply_tokenizer(),
             &Sampling::GREEDY,
             &arguments,
-            &mut input.as_bytes(),
+            input,
             &mut stdout,
             &mut stderr,
         )
@@ -688,6 +700,27 @@ mod tests {
         };
         run_script(reply, &[], "a\na\n");
         assert!(unread[1] < 100, "{unread:?}");
+    }
+
+    /// Leaves the chat after the model has used its memory twice.
+    struct SlowUser(&'static AtomicUsize);
+
+    impl Read for SlowUser {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            let started = Instant::now();
+            while self.0.load(Ordering::SeqCst) < 2 {
+                assert!(started.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn muse_stays_ready_while_the_user_types() {
+        let model = ScriptedModel::new(|_: &[u32], _| REPLY.into());
+        let user = SlowUser(model.touches);
+        run_model(model, &[], &mut BufReader::new(user));
     }
 
     #[test]
