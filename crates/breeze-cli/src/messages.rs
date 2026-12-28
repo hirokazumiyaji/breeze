@@ -1,14 +1,15 @@
 //! The Messages API, which Claude Code uses.
 
 use crate::api::{
-    ApiError, ChatRequest, RequestMessage, ResponseToolCall, fields_of, flag, invalid, number,
-    positive, push_json_string, read_body, take,
+    ApiError, ChatRequest, PARAGRAPH, RequestMessage, ResponseToolCall, fields_of, flag, invalid,
+    left_out, number, positive, quoted, read_body, take, take_text,
 };
-#[cfg(test)]
-use crate::api::{CompletionDiagnostics, Usage};
 use crate::json::{JsonValue, OrderedJson};
 use crate::muse_tools::Function;
 use crate::serve::{Completion, OutputEvent, Protocol};
+use crate::sse::event;
+#[cfg(test)]
+use crate::sse::{assert_events, completion};
 
 /// Claude Code knows these words and then sends the texts before the question. There, the
 /// cache has them for the next conversations.
@@ -32,21 +33,12 @@ const SHARED: [&str; 11] = [
     "SessionStart hook additional context",
 ];
 
-const PARAGRAPH: &str = "\n\n";
-
 /// A part of a message.
 enum Block {
     Text(String),
     Thinking(String),
     Call(ResponseToolCall),
     Result { call: String, text: String },
-}
-
-fn take_text(object: &mut OrderedJson, name: &str) -> Option<String> {
-    match take(object, name) {
-        Some(OrderedJson::String(text)) => Some(text),
-        _ => None,
-    }
 }
 
 fn read_block(mut block: OrderedJson, later_tools: &[Function]) -> Option<Block> {
@@ -75,7 +67,7 @@ fn read_block(mut block: OrderedJson, later_tools: &[Function]) -> Option<Block>
             let tool = later_tools.iter().find(|tool| tool.name() == name)?;
             Block::Text(format!("<function>{}</function>", tool.render()))
         }
-        _ => Block::Text(format!("[{kind} left out: the model reads text only]")),
+        _ => Block::Text(left_out(&kind)),
     })
 }
 
@@ -265,16 +257,6 @@ pub struct Messages {
     /// The kind of the block that goes on.
     open: Option<&'static str>,
     index: usize,
-}
-
-fn quoted(text: &str) -> String {
-    let mut output = String::new();
-    push_json_string(text, &mut output);
-    output
-}
-
-fn event(kind: &str, fields: &str) -> String {
-    format!("event: {kind}\ndata: {{\"type\":\"{kind}\"{fields}}}\n\n")
 }
 
 fn stop_reason(completion: &Completion) -> &'static str {
@@ -761,36 +743,11 @@ fn parts() -> Vec<OutputEvent> {
     ]
 }
 
-#[cfg(test)]
-fn completion(finish_reason: &str) -> Completion {
-    Completion {
-        usage: Usage {
-            prompt_tokens: 100,
-            completion_tokens: 9,
-            total_tokens: 109,
-        },
-        finish_reason: String::from(finish_reason),
-        diagnostics: Some(CompletionDiagnostics {
-            cached_prompt_tokens: 64,
-            prompt_ids: Vec::new(),
-            output_ids: Vec::new(),
-            prefill_ns: 0,
-            ttft_ns: None,
-            decode_ns: 0,
-            total_ns: 0,
-        }),
-    }
-}
-
 #[test]
 fn each_text_and_each_call_is_a_block_of_the_stream() {
     let mut reply = Messages::new(7, &read(QUESTION, "").unwrap());
     let mut stream: String = parts().iter().map(|part| reply.next(part)).collect();
     stream.push_str(&reply.end(&completion("tool_calls")));
-    let events: Vec<(&str, &str)> = stream
-        .split_terminator("\n\n")
-        .map(|event| event.split_once("\ndata: ").unwrap())
-        .collect();
     let usage = r#""usage":{"input_tokens":36,"cache_creation_input_tokens":0,"cache_read_input_tokens":64,"output_tokens":9}"#;
     let end = format!(
         r#"{{"type":"message_delta","delta":{{"stop_reason":"tool_use","stop_sequence":null}},{usage}}}"#
@@ -813,12 +770,7 @@ fn each_text_and_each_call_is_a_block_of_the_stream() {
         &end,
         r#"{"type":"message_stop"}"#,
     ];
-    assert_eq!(events.len(), expected.len());
-    for ((name, data), expected) in events.into_iter().zip(expected) {
-        assert_eq!(data, expected);
-        let kind = name.strip_prefix("event: ").unwrap();
-        assert!(data.starts_with(&format!(r#"{{"type":"{kind}""#)), "{name}");
-    }
+    assert_events(&stream, &expected);
 }
 
 #[test]

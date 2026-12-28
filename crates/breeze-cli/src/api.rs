@@ -68,6 +68,12 @@ pub fn push_json_string(value: &str, output: &mut String) {
     crate::json::render_string(value, output);
 }
 
+pub(crate) fn quoted(text: &str) -> String {
+    let mut output = String::new();
+    push_json_string(text, &mut output);
+    output
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Usage {
     pub prompt_tokens: usize,
@@ -463,6 +469,21 @@ pub(crate) fn take(object: &mut OrderedJson, name: &str) -> Option<OrderedJson> 
     };
     let index = pairs.iter().position(|(key, _)| key == name)?;
     Some(pairs.remove(index).1)
+}
+
+pub(crate) fn take_text(object: &mut OrderedJson, name: &str) -> Option<String> {
+    match take(object, name) {
+        Some(OrderedJson::String(text)) => Some(text),
+        _ => None,
+    }
+}
+
+/// Goes between the parts of a message.
+pub(crate) const PARAGRAPH: &str = "\n\n";
+
+/// Stands for a part of a message that is not text.
+pub(crate) fn left_out(kind: &str) -> String {
+    format!("[{kind} left out: the model reads text only]")
 }
 
 fn read_function(mut tool: OrderedJson) -> Option<Function> {
