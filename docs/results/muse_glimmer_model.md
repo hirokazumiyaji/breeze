@@ -1831,17 +1831,16 @@ up to the end of the block. Conversations therefore share the files before their
 difference, such as those with the tools, and no other build or model reads them. The files
 are in `~/Library/Caches/breeze/conversations`, which only the user can open.
 
-**When.** After each request, the worker writes what the model has read and written in it.
-It reads the files when the disk has more of a prompt than the memory. Above the limit, the
+**When.** The worker writes a file as soon as the model has read or written its tokens. It
+reads the files when the disk has more of a prompt than the memory. Above the limit, the
 files that were not used for the longest time go first, and the end of a conversation goes
-before its start. The worker deletes after it writes, so a long prompt exceeds the limit
-for a moment.
+before its start.
 
 **Limit.** A thousand tokens take 74 MB. So 20 GiB have room for 290,000 tokens, such as ten
 conversations of 40,000 with the same instructions. The KV cache in memory takes 9 GiB with
 131,072 positions. With a limit below that, conversations can fit into the memory but not on
-the disk. They would replace each other there after every request, so the worker does not
-write again what is still in memory.
+the disk. They would replace each other there in every request, so the worker does not
+write what follows a missing file.
 
 **Going on.** On 2026-12-28, Claude Code and Codex explained a function in `configparser.py`.
 Then the server was started again, and `claude --continue` and `codex exec resume` asked one
@@ -1861,8 +1860,12 @@ Most of the rest was the first pass of the model, which waited for its memory. T
 16,384 positions, which has room for two. Before, the model read about 5,700 tokens again for
 each question, and its first words came after 23.5 to 25.4 s. Now this takes 0.5 to 1.4 s.
 
-**Saving.** Each file takes 15 ms at the end of the reply. After 4,400 new tokens, the stream
-ended 0.24 to 0.27 s after the last word, and after a short question within 0.03 s.
+**Saving.** The worker used to write all files after the last word of a reply. After 5,400 to
+5,600 new tokens, the client then waited 0.3 to 0.7 s for the end of the stream. Now a thread
+writes each file while the model goes on, and the stream ends with the last word. On
+2026-12-28, on AC power and next to other programs, both builds took turns with prompts of
+5,100 to 5,300 tokens. The old one read 242 to 256 tokens/s and the new one 239 to 255. They
+wrote the same replies equally fast.
 
 **Unusual tokens.** Muse sometimes [splits a text in its own way](#follow-up-questions). The
 server keeps the tokens of the last 100 such texts in the same folder. In 13 conversations,

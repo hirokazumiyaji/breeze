@@ -6,6 +6,8 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::thread;
 use std::time::SystemTime;
 
 use breeze_models::{FULL, Model, SLIDING, Tile};
@@ -14,15 +16,19 @@ use crate::convert::{Sha256, hex};
 use crate::generate::PROMPT_TILE;
 
 /// Tokens per file.
-const BLOCK: usize = 256;
-const TILES: usize = BLOCK / PROMPT_TILE;
+pub(crate) const BLOCK: usize = 256;
+pub(crate) const TILES: usize = BLOCK / PROMPT_TILE;
+/// The file for texts that Muse has split unlike the tokenizer.
+const OWN_TEXTS: &str = "own-texts";
+
+/// The files of a text and what belongs into the last ones.
+type Text = (Vec<PathBuf>, Vec<Vec<u8>>);
 
 pub struct DiskCache {
     directory: PathBuf,
-    /// Most bytes that the files may take.
-    limit: u64,
     /// Stands for this build and this model. Others compute other values.
     identity: [u8; 32],
+    writer: SyncSender<Text>,
 }
 
 impl DiskCache {
@@ -43,10 +49,29 @@ impl DiskCache {
             hasher.update(&metadata.mtime().to_le_bytes());
             hasher.update(&metadata.mtime_nsec().to_le_bytes());
         }
+        create(&directory)?;
+        let folder = Folder {
+            directory: PathBuf::from(&directory),
+            limit,
+        };
+        // It takes a text only after it has written the last one, see `flush`.
+        let (writer, texts) = sync_channel::<Text>(0);
+        thread::spawn(move || {
+            let mut failed = false;
+            for (files, blocks) in texts {
+                let result = folder.keep(&files, &blocks);
+                if let Err(error) = &result
+                    && !failed
+                {
+                    eprintln!("cannot keep the conversation on disk: {error}");
+                }
+                failed = result.is_err();
+            }
+        });
         Ok(Self {
             directory,
-            limit,
             identity: hasher.finalize(),
+            writer,
         })
     }
 
@@ -79,7 +104,7 @@ impl DiskCache {
         let blocks = files.iter().zip(tiles.chunks(TILES)).enumerate();
         for (block, (file, tiles)) in blocks.skip(held / BLOCK) {
             if !fs::read(file).is_ok_and(|saved| restore(model, tiles, &saved).is_some()) {
-                // `save` replaces a damaged file.
+                // The request replaces a damaged file.
                 let _ = fs::remove_file(file);
                 return held.max(block * BLOCK);
             }
@@ -87,49 +112,73 @@ impl DiskCache {
         held.max(files.len() * BLOCK)
     }
 
-    /// Keeps a text after a request that found `held` tokens of it in the KV cache.
-    pub(crate) fn save<M: Model>(
-        &self,
-        model: &mut M,
-        tiles: &[Tile],
-        held: usize,
-        text: &[u32],
-    ) -> io::Result<()> {
-        let mut builder = DirBuilder::new();
-        builder
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.directory)?;
-        let mut files = self.files(text);
-        if held >= files.len() * BLOCK {
-            return Ok(());
-        }
-        // Texts that fit into memory but not on the disk push each other out there. They
-        // would do so in each request if it wrote more than the model has just read.
-        let kept = files.iter().take_while(|file| file.exists()).count();
-        if kept < held / BLOCK {
-            files.truncate(kept);
-        }
-        // A file is useless without those before it, so they count as used later.
-        let blocks: Vec<_> = files.iter().zip(tiles.chunks(TILES)).collect();
-        for (file, tiles) in blocks.into_iter().rev() {
-            if !file.exists() {
-                let saved = model.export_tiles(tiles);
-                let part = self.directory.join(std::process::id().to_string());
-                let mut output = File::create(&part)?;
-                output.write_all(&saved.map_err(io::Error::other)?)?;
-                // After a power failure a file must not have its name without its content.
-                output.sync_all()?;
-                fs::rename(part, file)?;
-            }
-            File::open(file)?.set_modified(SystemTime::now())?;
-        }
-        self.trim()
+    /// Hands over the last blocks of a text, which counts as used now. One thread writes the
+    /// blocks of all requests, so that those of a text come in order.
+    pub(crate) fn save(&self, text: &[u32], blocks: Vec<Vec<u8>>) {
+        // Without the thread, requests go on as if there was no disk.
+        let _ = self.writer.send((self.files(text), blocks));
     }
 
-    /// The file for texts that Muse has split unlike the tokenizer.
+    /// Waits until everything is on disk that this thread has handed over.
+    pub(crate) fn flush(&self) {
+        self.save(&[], Vec::new());
+    }
+
+    #[cfg(feature = "serve")]
     pub(crate) fn own_texts(&self) -> PathBuf {
-        self.directory.join("own-texts")
+        self.directory.join(OWN_TEXTS)
+    }
+}
+
+/// Creates the folder, which only the user may open, if it is not there.
+fn create(directory: &Path) -> io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true).mode(0o700).create(directory)
+}
+
+/// What the thread needs that writes the files.
+struct Folder {
+    directory: PathBuf,
+    /// Most bytes that the files may take.
+    limit: u64,
+}
+
+impl Folder {
+    fn keep(&self, files: &[PathBuf], blocks: &[Vec<u8>]) -> io::Result<()> {
+        if !blocks.is_empty() {
+            // The user may have deleted it.
+            create(&self.directory)?;
+        }
+        for (index, block) in (files.len() - blocks.len()..).zip(blocks) {
+            // A file is useless without those before it. Texts that fit into memory but not
+            // on the disk would also push each other out there in each request.
+            if index > 0 && !files[index - 1].exists() {
+                break;
+            }
+            if !files[index].exists() {
+                self.write(&files[index], block)?;
+            }
+        }
+        // So those before it count as used later.
+        for file in files.iter().rev() {
+            if let Ok(file) = File::open(file) {
+                file.set_modified(SystemTime::now())?;
+            }
+        }
+        if blocks.is_empty() {
+            Ok(())
+        } else {
+            self.trim()
+        }
+    }
+
+    fn write(&self, file: &Path, block: &[u8]) -> io::Result<()> {
+        let part = self.directory.join(std::process::id().to_string());
+        let mut output = File::create(&part)?;
+        output.write_all(block)?;
+        // After a power failure a file must not have its name without its content.
+        output.sync_all()?;
+        fs::rename(part, file)
     }
 
     /// Deletes the files that nobody has used for the longest time.
@@ -140,7 +189,7 @@ impl DiskCache {
             let metadata = entry.metadata()?;
             files.push((metadata.modified()?, metadata.len(), entry.path()));
         }
-        files.retain(|(.., path)| *path != self.own_texts());
+        files.retain(|(.., path)| !path.ends_with(OWN_TEXTS));
         files.sort();
         let mut total: u64 = files.iter().map(|(_, size, _)| size).sum();
         for (_, size, path) in files {
@@ -167,7 +216,9 @@ fn restore<M: Model>(model: &mut M, tiles: &[Tile], saved: &[u8]) -> Option<()> 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
     use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::generate::{
@@ -242,6 +293,55 @@ mod tests {
     }
 
     #[test]
+    fn a_text_goes_to_disk_while_the_model_reads_it() {
+        let folder = folder("early");
+        let (start, prompt) = (start(&folder, 100), prompt(9, 1, 5));
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut wait = |_| {
+            while names(&folder).len() < 5 {
+                assert!(Instant::now() < end);
+                std::thread::yield_now();
+            }
+            true
+        };
+        let result = start.run_stream(&prompt, 20, &[], &AtomicBool::new(false), &mut wait);
+        assert_eq!(result.unwrap().0.tokens, reply(&prompt, 0));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_reply_goes_to_disk() {
+        let folder = folder("reply");
+        let mut chat = vec![9; 250];
+        assert_eq!(ask(&start(&folder, 100), &chat), 0);
+        chat.extend(reply(&chat, 0));
+        assert_eq!(ask(&start(&folder, 100), &chat), 256);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn agents_that_read_their_instructions_together_leave_no_gap() {
+        for _ in 0..10 {
+            let folder = folder("together");
+            let (server, together) = (start(&folder, 100), Barrier::new(4));
+            std::thread::scope(|scope| {
+                for question in 1..5 {
+                    let (server, together) = (&server, &together);
+                    scope.spawn(move || {
+                        together.wait();
+                        ask(server, &[&[9; 4000][..], &[question; 300]].concat());
+                    });
+                }
+            });
+            for question in 1..5 {
+                let prompt = [&[9; 4000][..], &[question; 300]].concat();
+                assert_eq!(ask(&start(&folder, 100), &prompt), 4096);
+            }
+            fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    #[test]
     fn texts_share_the_files_before_their_first_difference() {
         let folder = folder("share");
         for (place, question, hit) in [(1, 5, 0), (1, 6, 1024), (2, 5, 512), (2, 6, 1024)] {
@@ -270,7 +370,10 @@ mod tests {
         chat.extend(reply(&chat, 0));
         chat.extend([4; 9]);
         assert_eq!(ask(&server, &chat), end);
-        assert!(names(&folder).is_empty());
+        assert!(!folder.join("cache").exists());
+        // The next one goes to disk again.
+        ask(&server, &prompt(8, 1, 5));
+        assert_eq!(names(&folder).len(), 5);
         fs::remove_dir_all(folder).unwrap();
     }
 
@@ -299,8 +402,9 @@ mod tests {
     #[test]
     fn the_list_of_texts_with_tokens_of_their_own_stays() {
         let folder = folder("list");
-        let list = disk(&folder, 2).own_texts();
-        fs::create_dir(folder.join("cache")).unwrap();
+        let cache = folder.join("cache");
+        let list = cache.join(OWN_TEXTS);
+        fs::create_dir(cache).unwrap();
         fs::write(&list, "9 4 2 3").unwrap();
         ask(&start(&folder, 2), &prompt(9, 1, 5));
         assert!(names(&folder).contains(&list));
@@ -374,7 +478,7 @@ mod tests {
         let result =
             start(&folder, 100).run(&prompt(9, 1, INVALID), 20, &[], &AtomicBool::new(false));
         assert!(matches!(result, Err(GenerateError::Model(_))));
-        assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 6)), 0);
+        assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 6)), 1024);
         fs::remove_dir_all(folder).unwrap();
     }
 
@@ -387,12 +491,28 @@ mod tests {
     }
 
     #[test]
+    fn the_folder_stays_alone_when_there_is_nothing_to_write() {
+        let folder = folder("alone");
+        let disk = disk(&folder, 100);
+        fs::remove_dir(folder.join("cache")).unwrap();
+        // The thread takes the second one after it is done with the first.
+        for _ in 0..2 {
+            disk.flush();
+        }
+        assert!(!folder.join("cache").exists());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn requests_succeed_when_the_disk_does_not_take_anything() {
         let folder = folder("full");
+        let server = start(&folder, 100);
+        fs::remove_dir(folder.join("cache")).unwrap();
         fs::write(folder.join("cache"), "").unwrap();
-        for _ in 0..2 {
-            assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 5)), 0);
+        for agent in 1..3 {
+            assert_eq!(ask(&server, &prompt(agent, 1, 5)), 0);
         }
+        assert!(DiskCache::new(folder.join("cache"), &folder.join("model"), 1).is_err());
         fs::remove_dir_all(folder).unwrap();
     }
 }

@@ -11,7 +11,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::disk_cache::DiskCache;
+use crate::disk_cache::{BLOCK, DiskCache, TILES};
 #[cfg(feature = "structured")]
 use crate::grammar::{Constraint, ConstraintError, TokenMask, forced_span_with_mask};
 #[cfg(test)]
@@ -677,6 +677,27 @@ where
         self.model.lock().map_err(|_| ModelError::InvalidState)
     }
 
+    /// Hands over to the disk the blocks that the model completes with these tokens of a
+    /// request. Until then no other request may go on with them, because the files of a text
+    /// must come in order.
+    fn save(&self, model: &mut M, id: u64, read: &[u32]) -> Result<(), ModelError> {
+        let Some(disk) = &self.disk else {
+            return Ok(());
+        };
+        let requests = lock(&self.requests);
+        let earlier = &requests.text(id).tokens;
+        let blocks = earlier.len() / BLOCK..(earlier.len() + read.len()) / BLOCK;
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let text = [&earlier[..], read].concat();
+        let tiles = requests.table(id);
+        drop(requests);
+        let blocks = blocks.map(|block| model.export_tiles(&tiles[block * TILES..][..TILES]));
+        disk.save(&text, blocks.collect::<Result<_, _>>()?);
+        Ok(())
+    }
+
     /// Adds a request. The cache may have the first `shared` tokens of its text.
     fn seat<'a>(
         &'a self,
@@ -690,7 +711,6 @@ where
             id,
             shared,
             cancel,
-            held: 0,
             cached: 0,
             intact: false,
         }
@@ -805,12 +825,6 @@ where
         };
         let complete = matches!(result, Ok(_) | Err(GenerateError::Cancelled));
         seat.intact = complete && self.alone.is_none();
-        if seat.intact
-            && let Some(disk) = &self.disk
-            && let Err(error) = seat.save(disk)
-        {
-            eprintln!("cannot keep the conversation on disk: {error}");
-        }
         if let Ok(transition) = decide(&session, Command::Cancel) {
             session = transition.into_next();
             let _ = decide(&session, Command::Release);
@@ -886,8 +900,6 @@ struct Seat<'a, M: Model> {
     /// The start of its text, as far as the cache may have it.
     shared: &'a [u32],
     cancel: &'a AtomicBool,
-    /// How many tokens the KV cache had when the request started.
-    held: usize,
     /// How many tokens the model did not read for this request. Other requests may read some
     /// of them while this one waits.
     cached: usize,
@@ -897,6 +909,10 @@ struct Seat<'a, M: Model> {
 
 impl<M: Model> Drop for Seat<'_, M> {
     fn drop(&mut self) {
+        // From now on, others may take the tiles of the text.
+        if let Some(disk) = &self.worker.disk {
+            disk.flush();
+        }
         if let Ok(mut requests) = self.worker.requests.lock() {
             requests.finish(self.id, self.intact, Instant::now());
             self.worker.changed.notify_all();
@@ -976,6 +992,9 @@ where
         let mut model = self.worker.lock_model()?;
         let started = Instant::now();
         let read = write_together(&mut *model, &mut rounds)?;
+        for (round, read) in rounds.iter().zip(&read) {
+            self.worker.save(&mut model, round.request, read)?;
+        }
         drop(model);
         let rounds = rounds.into_iter().zip(read);
         let rounds = Vec::from_iter(rounds.map(|(round, read)| (round.request, round, read)));
@@ -1001,8 +1020,10 @@ where
         let mut model = self.worker.lock_model()?;
         let started = Instant::now();
         let result = call(&mut model, state, ids)?;
+        let ids = &ids[..state.cursor() - read];
+        self.worker.save(&mut model, self.id, ids)?;
         drop(model);
-        self.record(&ids[..state.cursor() - read], started);
+        self.record(ids, started);
         Ok(result)
     }
 
@@ -1012,19 +1033,10 @@ where
         self.worker.changed.notify_all();
     }
 
-    /// Keeps on disk what the model has read.
-    fn save(&self, disk: &DiskCache) -> std::io::Result<()> {
-        let mut model = self.worker.lock_model().map_err(std::io::Error::other)?;
-        let requests = lock(&self.worker.requests);
-        let tokens = &requests.text(self.id).tokens;
-        disk.save(&mut *model, &requests.table(self.id), self.held, tokens)
-    }
-
     /// The state starts after what the cache has of the text.
     fn start(&mut self) -> Result<M::State, ModelError> {
         let mut state = self.worker.lock_model()?.start()?;
         let (tiles, held) = self.room(0)?;
-        self.held = held;
         let Some(disk) = &self.worker.disk else {
             state.resume(&tiles, held);
             return Ok(state);
@@ -1033,6 +1045,7 @@ where
         let started = Instant::now();
         let read = disk.load(&mut *model, &tiles, held, self.shared);
         drop(model);
+        disk.save(&self.shared[..read], Vec::new());
         state.resume(&tiles, read);
         self.record(&self.shared[held..read], started);
         Ok(state)
