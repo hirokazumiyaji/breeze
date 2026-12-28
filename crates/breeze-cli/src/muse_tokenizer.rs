@@ -5,8 +5,10 @@
 //! reference text uses the host `tokenizers` crate; the chat markers are emitted
 //! explicitly and encoded as added tokens.
 
+use std::collections::VecDeque;
 use std::mem::{replace, take};
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
 use tokenizers::{DecodeOptions, EncodeOptions};
 
@@ -24,6 +26,10 @@ pub const MUSE_EOM_ID: u32 = 200_007;
 pub const MUSE_EOT_ID: u32 = 200_008;
 pub const MUSE_START_ID: u32 = 200_022;
 pub const MUSE_MESSAGE_ID: u32 = 200_023;
+
+/// How many texts keep the tokens that Muse wrote. One in 100 requests of coding agents
+/// needed such a text.
+const OWN_TEXTS: usize = 100;
 
 /// Muse tokenizer and chat rendering failures.
 #[derive(Debug)]
@@ -47,9 +53,20 @@ impl std::fmt::Display for MuseTokenizerError {
 
 impl std::error::Error for MuseTokenizerError {}
 
+/// A text of a reply with the tokens that Muse wrote.
+struct OwnText {
+    /// How many tokens stand before it. The same text elsewhere, such as the header of
+    /// another call, keeps the usual tokens.
+    place: usize,
+    text: String,
+    ids: Vec<u32>,
+}
+
 /// Loaded Muse Glimmer tokenizer.
 pub struct MuseTokenizer {
     inner: tokenizers::Tokenizer,
+    /// Texts that Muse has split in another way, the oldest first.
+    own: Mutex<VecDeque<OwnText>>,
 }
 
 impl MuseTokenizer {
@@ -57,7 +74,14 @@ impl MuseTokenizer {
     pub fn from_file(path: &Path) -> Result<Self, MuseTokenizerError> {
         let inner = tokenizers::from_file(path)
             .map_err(|error| MuseTokenizerError::Load(error.to_string()))?;
-        Ok(Self { inner })
+        Ok(Self::new(inner))
+    }
+
+    fn new(inner: tokenizers::Tokenizer) -> Self {
+        Self {
+            inner,
+            own: Mutex::default(),
+        }
     }
 
     /// Encode text, recognizing Muse added special tokens without adding BOS.
@@ -105,10 +129,51 @@ impl MuseTokenizer {
         for piece in pieces {
             ids.extend(match piece {
                 Piece::Special(token) => self.encode_with(token, false)?,
-                Piece::Text(text) => self.encode_with(text, true)?,
+                Piece::Text(text) => self.encode_text(ids.len(), text)?,
             });
         }
         Ok(ids)
+    }
+
+    fn encode_text(&self, place: usize, text: &str) -> Result<Vec<TokenId>, MuseTokenizerError> {
+        let same = |own: &&OwnText| own.place == place && own.text == text;
+        if let Some(own) = self.own().iter().rev().find(same) {
+            return Ok(own.ids.iter().map(|id| TokenId::new(*id)).collect());
+        }
+        self.encode_with(text, true)
+    }
+
+    fn own(&self) -> MutexGuard<'_, VecDeque<OwnText>> {
+        self.own
+            .lock()
+            .expect("no thread fails while it holds them")
+    }
+
+    /// Keeps the tokens of the texts in a reply that the tokenizer would split in another way.
+    /// The next prompt repeats the reply in the same place, and the KV cache only has the
+    /// tokens of Muse.
+    pub(crate) fn remember(
+        &self,
+        mut place: usize,
+        reply: &[u32],
+    ) -> Result<(), MuseTokenizerError> {
+        for ids in reply.split(|id| *id >= MUSE_BOS_ID) {
+            let text = self.decode_ids(ids)?;
+            let usual = self.encode_text(place, &text)?;
+            if !usual.iter().map(TokenId::value).eq(ids.iter().copied()) {
+                let mut own = self.own();
+                own.push_back(OwnText {
+                    place,
+                    text,
+                    ids: Vec::from(ids),
+                });
+                if own.len() > OWN_TEXTS {
+                    own.pop_front();
+                }
+            }
+            place += ids.len() + 1;
+        }
+        Ok(())
     }
 
     /// Decode token IDs to UTF-8 text using the model's byte-level decoder.
@@ -433,6 +498,9 @@ pub(crate) fn reply_tokenizer() -> MuseTokenizer {
         r#"{
         "version":"1.0",
         "added_tokens":[
+            {"id":5,"content":"assistant","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
+            {"id":6,"content":" to=self","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
+            {"id":7,"content":" to=commentary","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
             {"id":8,"content":" to=user","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
             {"id":10,"content":" to=now","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
             {"id":11,"content":"<atem:function_calls>\n<atem:invoke name=\"now\">\n","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
@@ -446,7 +514,7 @@ pub(crate) fn reply_tokenizer() -> MuseTokenizer {
         "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
         "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
         "model":{"type":"BPE","vocab":{
-            "a":0,"ã":1,"ģ":2,"Ĥ":3,"aã":4,"assistant":5,"Ġto=self":6,"Ġto=commentary":7," to=user":8,"5":9,
+            "a":0,"ã":1,"ģ":2,"Ĥ":3,"aã":4,"assistant":5," to=self":6," to=commentary":7," to=user":8,"5":9,
             " to=now":10,"<atem:function_calls>\n<atem:invoke name=\"now\">\n":11,"</atem:invoke>\n</atem:function_calls>":12,
             "<atem:parameter name=\"at\">7</atem:parameter>\n</atem:invoke>\n</atem:function_calls>":13,
             "<|eom|>":200007,"<|eot|>":200008,"<|start|>":200022,"<|message|>":200023
@@ -454,7 +522,7 @@ pub(crate) fn reply_tokenizer() -> MuseTokenizer {
     }"#,
     )
     .unwrap();
-    MuseTokenizer { inner }
+    MuseTokenizer::new(inner)
 }
 
 /// The digit 5, which no other default instruction contains.
@@ -487,6 +555,28 @@ fn reasoning(text: &str) -> ReplyText {
 #[cfg(test)]
 fn content(text: &str) -> ReplyText {
     ReplyText::Content(String::from(text))
+}
+
+#[test]
+fn a_text_keeps_the_tokens_that_muse_wrote_in_its_place() {
+    let tokenizer = reply_tokenizer();
+    let ids = |place: usize| {
+        let ids = tokenizer.encode_text(place, "aあ").unwrap();
+        Vec::from_iter(ids.iter().map(TokenId::value))
+    };
+    // Token 4 is the "a" with the first byte of the next character.
+    let (usual, own) = ([0, 1, 2, 3], [4, 2, 3]);
+    let reply = [&[5, MUSE_MESSAGE_ID][..], &own, &[MUSE_EOM_ID], &usual].concat();
+    tokenizer.remember(7, &reply).unwrap();
+    assert_eq!([ids(7), ids(9), ids(13)], [&usual[..], &own, &usual]);
+    // Another reply to the same prompt.
+    tokenizer.remember(9, &usual).unwrap();
+    assert_eq!(ids(9), usual);
+
+    for place in 20..=20 + OWN_TEXTS {
+        tokenizer.remember(place, &own).unwrap();
+    }
+    assert_eq!([ids(20), ids(21)], [&usual[..], &own]);
 }
 
 #[test]
