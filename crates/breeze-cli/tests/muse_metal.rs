@@ -322,7 +322,8 @@ fn fixture_worker(
 ) -> breeze_cli::generate::Worker<breeze_cli::muse_gpu::MuseGpuModel> {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
     let loaded =
-        breeze_cli::muse_gpu::load_muse_gpu_with_cache(&fixture, 384, prefix_cache).unwrap();
+        breeze_cli::muse_gpu::load_muse_gpu_with_cache(&fixture, 384, prefix_cache.then_some(384))
+            .unwrap();
     breeze_cli::generate::Worker::new(loaded.model)
 }
 

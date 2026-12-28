@@ -435,7 +435,7 @@ fn execute_muse(
         match crate::muse_gpu::load_muse_gpu_with_cache(
             &arguments.model,
             arguments.context,
-            arguments.prefix_cache,
+            arguments.prefix_cache.then_some(arguments.context),
         ) {
             Ok(loaded) => {
                 return run_muse_model(

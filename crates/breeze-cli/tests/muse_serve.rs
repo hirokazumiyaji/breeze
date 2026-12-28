@@ -83,7 +83,7 @@ fn cached_muse_reports_reuse_and_repeats_the_reply() {
     use breeze_cli::muse_gpu::load_muse_gpu_with_cache;
 
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
-    let loaded = load_muse_gpu_with_cache(&fixture, 1024, true).unwrap();
+    let loaded = load_muse_gpu_with_cache(&fixture, 1024, Some(1024)).unwrap();
     let backend = MuseBackend::new_loaded(loaded.model, loaded.tokenizer, String::from("tiny"));
     let request = ask("hello".repeat(40), "");
     let mut first = None;
