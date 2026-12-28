@@ -1687,6 +1687,11 @@ same reasoning and answers as before. Now it processes the last tokens, too.
 | Explanation | 1,156 | 5 | 1.74 → 0.50 |
 | Python module | 10,376 | 15 | 11.85 → 0.63 |
 
+Most of the half second was the wait for the memory of the model. Now the chat
+[keeps it ready](#after-a-pause) while the user reads and types. On 2026-12-28, short chats
+had pauses of 3 to 10 seconds, and the first output came after 0.16 to 0.17 instead of 0.35
+to 0.50 seconds. After answers of up to 3,700 characters, it took 0.16 to 0.23.
+
 A question that comes too early waits for the rest: 5.9 seconds for the Python
 module after a pause of six. The chat also processes its last answer before it
 ends. That took 0.3 seconds after two sentences and ten after the Python module.

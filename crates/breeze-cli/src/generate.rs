@@ -3,11 +3,13 @@
 #[cfg(test)]
 use std::cell::Cell;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
 #[cfg(test)]
-use std::time::Duration;
-use std::time::Instant;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::disk_cache::DiskCache;
 #[cfg(feature = "structured")]
@@ -32,6 +34,8 @@ pub(crate) const PREFILL_BATCH: usize = 512;
 pub(crate) const PROMPT_TILE: usize = 64;
 /// Copies of this much text are right as often as a draft model's guesses.
 const RELIABLE_MATCH: usize = 8;
+/// macOS takes memory away from a GPU that has done nothing for a second.
+pub(crate) const TOUCH: Duration = Duration::from_millis(500);
 
 /// Muse runs whole tiles of 64 prompt tokens on other kernels than smaller
 /// batches, which round differently. Giving the tail its own batch keeps results
@@ -698,6 +702,25 @@ where
         }
     }
 
+    /// Keeps the model ready while the caller waits for something else.
+    pub fn ready_while<T>(&self, wait: impl FnOnce() -> T) -> T
+    where
+        M: Send,
+        M::State: Send,
+    {
+        let (waiting, done) = channel::<()>();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                while done.recv_timeout(TOUCH) == Err(RecvTimeoutError::Timeout) {
+                    self.touch();
+                }
+            });
+            let result = wait();
+            drop(waiting);
+            result
+        })
+    }
+
     /// Process the start of the next prompt before the rest is known.
     pub fn read_ahead(&self, text: &[u32]) -> Result<(), GenerateError> {
         if self.alone.is_some() {
@@ -1107,7 +1130,8 @@ pub(crate) struct ScriptedModel<F> {
     read: usize,
     /// How many passes have written replies.
     passes: usize,
-    touches: usize,
+    /// How often it used its memory. Tests can read this after they gave the model away.
+    pub(crate) touches: &'static AtomicUsize,
 }
 
 #[cfg(test)]
@@ -1120,7 +1144,7 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
             shares: true,
             read: 0,
             passes: 0,
-            touches: 0,
+            touches: Box::leak(Box::default()),
         }
         .with_context(8192)
     }
@@ -1308,7 +1332,7 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
     }
 
     fn touch(&mut self) {
-        self.touches += 1;
+        self.touches.fetch_add(1, Ordering::SeqCst);
     }
 
     fn checkpoint(&mut self, _: &ScriptedState) -> Result<breeze_models::Checkpoint, ModelError> {
@@ -1373,7 +1397,7 @@ fn the_model_uses_its_memory_between_requests() {
     let result = worker.run_stream(&[7; 10], 5, &[], &cancel, &mut during);
     assert_eq!(result.unwrap().0.tokens, [1; 5]);
     worker.touch();
-    assert_eq!(lock(&worker.model).touches, 2);
+    assert_eq!(lock(&worker.model).touches.load(Ordering::SeqCst), 2);
 }
 
 #[test]

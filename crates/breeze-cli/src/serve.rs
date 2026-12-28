@@ -20,7 +20,7 @@ use crate::api::{
 };
 use crate::backend::LoadedModel;
 use crate::disk_cache::DiskCache;
-use crate::generate::{FinishReason, GenerateError, StateCursor, Worker};
+use crate::generate::{FinishReason, GenerateError, StateCursor, TOUCH, Worker};
 use crate::messages::Messages;
 use crate::muse_backend::{is_muse_model, load_muse};
 use crate::muse_gguf::recommended_sampling;
@@ -32,9 +32,6 @@ use crate::sampling::{Reply, Sampling};
 use crate::sse::ChatCompletions;
 use crate::tokenizer::{Message, TokenId, ToolCall, Utf8Decoder, encode_chat, stop_token_ids};
 use breeze_models::Model;
-
-/// macOS takes memory away from a GPU that has done nothing for a second.
-const TOUCH: Duration = Duration::from_millis(500);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ServeError {

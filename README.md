@@ -62,7 +62,7 @@ Up to nine requests [run at the same time](docs/results/muse_glimmer_model.md#se
 
 Add `--disk-cache 20G` to `serve --prefix-cache`, and conversations [survive a restart](docs/results/muse_glimmer_model.md#conversations-on-disk) of the server. The next answer in a conversation of 20,000 tokens then began after 4 instead of 40 seconds, and a new session of an agent took 9 instead of 68. The files are in `~/Library/Caches/breeze/conversations`, which only you can open. They cover all of a conversation: the instructions, your questions, the files that the agent reads and its replies. A thousand tokens take 74 MB. Above the limit, the server deletes what was not used for the longest time. You can delete the folder yourself, too.
 
-A chat with `run` leaves the reasoning out. With `--prefix-cache`, it processes each answer right after printing it, while you read. The next reply then began after 0.5 to 0.6 instead of 1.7 to 11.8 seconds.
+A chat with `run` leaves the reasoning out. With `--prefix-cache`, it processes each answer right after printing it, while you read. The next reply then began after 0.2 instead of 1.7 to 11.8 seconds.
 
 ### Claude Code
 
