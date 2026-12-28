@@ -83,14 +83,21 @@ impl MuseTokenizer {
     /// The header of a call and the beginning of its text.
     #[cfg(feature = "serve")]
     pub(crate) fn encode_call(&self, name: &str) -> Result<[Vec<u32>; 2], MuseTokenizerError> {
-        let header = format!(" to={}", escape_header(name));
-        let header = [Piece::Text(header), Piece::Special("<|message|>")];
-        let start = [Piece::Text(render_call_start(name))];
-        let ids = |pieces: &[Piece]| -> Result<Vec<u32>, MuseTokenizerError> {
-            let ids = self.encode_pieces(pieces)?;
-            Ok(ids.iter().map(|id| id.value()).collect())
-        };
-        Ok([ids(&header)?, ids(&start)?])
+        let start = self.encode_ids(&[Piece::Text(render_call_start(name))])?;
+        Ok([self.encode_header(name)?, start])
+    }
+
+    /// The end of a header, which says who gets the message.
+    #[cfg(feature = "serve")]
+    pub(crate) fn encode_header(&self, recipient: &str) -> Result<Vec<u32>, MuseTokenizerError> {
+        let recipient = format!(" to={}", escape_header(recipient));
+        self.encode_ids(&[Piece::Text(recipient), Piece::Special("<|message|>")])
+    }
+
+    #[cfg(feature = "serve")]
+    fn encode_ids(&self, pieces: &[Piece]) -> Result<Vec<u32>, MuseTokenizerError> {
+        let ids = self.encode_pieces(pieces)?;
+        Ok(ids.iter().map(|id| id.value()).collect())
     }
 
     fn encode_pieces(&self, pieces: &[Piece]) -> Result<Vec<TokenId>, MuseTokenizerError> {
@@ -426,6 +433,7 @@ pub(crate) fn reply_tokenizer() -> MuseTokenizer {
         r#"{
         "version":"1.0",
         "added_tokens":[
+            {"id":8,"content":" to=user","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
             {"id":10,"content":" to=now","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
             {"id":11,"content":"<atem:function_calls>\n<atem:invoke name=\"now\">\n","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
             {"id":12,"content":"</atem:invoke>\n</atem:function_calls>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
@@ -438,7 +446,7 @@ pub(crate) fn reply_tokenizer() -> MuseTokenizer {
         "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
         "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
         "model":{"type":"BPE","vocab":{
-            "a":0,"ã":1,"ģ":2,"Ĥ":3,"aã":4,"assistant":5,"Ġto=self":6,"Ġto=commentary":7,"Ġto=user":8,"5":9,
+            "a":0,"ã":1,"ģ":2,"Ĥ":3,"aã":4,"assistant":5,"Ġto=self":6,"Ġto=commentary":7," to=user":8,"5":9,
             " to=now":10,"<atem:function_calls>\n<atem:invoke name=\"now\">\n":11,"</atem:invoke>\n</atem:function_calls>":12,
             "<atem:parameter name=\"at\">7</atem:parameter>\n</atem:invoke>\n</atem:function_calls>":13,
             "<|eom|>":200007,"<|eot|>":200008,"<|start|>":200022,"<|message|>":200023

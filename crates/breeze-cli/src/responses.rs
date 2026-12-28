@@ -81,6 +81,11 @@ fn read_item(mut item: OrderedJson, messages: &mut Vec<RequestMessage>) -> Optio
             tool_call_id: Some(take_text(&mut item, "call_id")?),
             ..RequestMessage::new("tool", read_text(take(&mut item, "output")?)?)
         }),
+        Some("compaction_trigger") => messages.push(RequestMessage::new("user", SUM_UP)),
+        Some("compaction") => {
+            let summary = take_text(&mut item, "encrypted_content")?;
+            messages.push(RequestMessage::new("user", format!("{SUMMARY}{summary}")));
+        }
         // What the server of another model did, such as a web search.
         _ => {}
     }
@@ -143,6 +148,7 @@ pub fn parse_responses_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         }
         _ => return Err(unreadable()),
     }
+    let summary = messages.last().is_some_and(|last| last.content == SUM_UP);
     let fields = fields_of(parsed)?;
     let member = |field: &str, name: &str| fields.get(field)?.as_object()?.get(name);
     if fields
@@ -180,15 +186,24 @@ pub fn parse_responses_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         tools,
         later_tools: Vec::new(),
         tool_choice: None,
+        summary,
         parallel_tool_calls: flag(&fields, "parallel_tool_calls", true)?,
         diagnostics: false,
     })
 }
 
+/// Codex wants the conversation to be summed up when the context is nearly full.
+const SUM_UP: &str = "The context is nearly full. Write a summary that replaces this conversation. Whoever goes on with the work will only know the summary and the messages of the user. Include what the user wants, with all rules and limits, what is done, with the files and functions that changed, what you found out, such as commands, names, places in the code and errors, and what is left to do. Answer with the summary only.";
+
+const SUMMARY: &str =
+    "The conversation was too long. This summary of it replaces what is missing:\n\n";
+
 /// The route `/v1/responses`.
 pub struct Responses {
     id: u64,
     model: String,
+    /// The kind of text that answers the request.
+    answer: &'static str,
     /// The items that are complete.
     items: Vec<String>,
     /// The kind and the text of the item that goes on.
@@ -196,11 +211,12 @@ pub struct Responses {
 }
 
 fn text_item(kind: &str, text: &str) -> String {
+    let text = quoted(text);
     let item = match kind {
+        "compaction" => return format!(r#"{{"type":"compaction","encrypted_content":{text}}}"#),
         "reasoning_text" => r#""reasoning","summary":[]"#,
         _ => r#""message","role":"assistant""#,
     };
-    let text = quoted(text);
     format!(r#"{{"type":{item},"content":[{{"type":"{kind}","text":{text}}}]}}"#)
 }
 
@@ -284,6 +300,11 @@ impl Protocol for Responses {
         Self {
             id,
             model: String::from(&request.model),
+            answer: if request.summary {
+                "compaction"
+            } else {
+                "output_text"
+            },
             items: Vec::new(),
             open: None,
         }
@@ -292,7 +313,7 @@ impl Protocol for Responses {
     fn next(&mut self, part: &OutputEvent) -> String {
         match part {
             OutputEvent::Reasoning(text) => self.write("reasoning_text", text),
-            OutputEvent::Content(text) => self.write("output_text", text),
+            OutputEvent::Content(text) => self.write(self.answer, text),
             OutputEvent::ToolCall(call) => self.close() + &self.finish(call_item(call)),
         }
     }
@@ -613,6 +634,43 @@ fn each_text_and_each_call_is_an_item_of_the_stream() {
         ),
     ];
     assert_events(&stream, &expected);
+}
+
+/// Codex keeps this item without looking into it.
+#[test]
+fn a_summary_takes_the_place_of_the_conversation() {
+    let item = |text: &str| format!(r#"{{"type":"compaction","encrypted_content":"{text}"}}"#);
+    let ask = |last: &str| {
+        let input = format!(r#"[{{"role":"user","content":"a"}},{last}]"#);
+        read(&input, "").unwrap()
+    };
+    let message = |text: &str| RequestMessage::new("user", text);
+    let request = ask(r#"{"type":"compaction_trigger"}"#);
+    assert_eq!(request.messages, [message("a"), message(SUM_UP)]);
+    assert!(request.summary);
+    let mut reply = Responses::new(7, &request);
+    let text = |text| OutputEvent::Content(String::from(text));
+    let parts = [text("b"), text("c")];
+    let mut stream: String = parts.iter().map(|part| reply.next(part)).collect();
+    stream.push_str(&reply.end(&completion("stop")));
+    let expected = [
+        &format!(
+            r#"{{"type":"response.output_item.added","output_index":0,"item":{}}}"#,
+            item("")
+        ),
+        r#"{"type":"response.compaction.delta","output_index":0,"content_index":0,"delta":"b"}"#,
+        r#"{"type":"response.compaction.delta","output_index":0,"content_index":0,"delta":"c"}"#,
+        &done(0, &item("bc")),
+        &format!(
+            r#"{{"type":"response.completed","response":{}}}"#,
+            response("completed", "null", &item("bc"))
+        ),
+    ];
+    assert_events(&stream, &expected);
+    let request = ask(&item("bc"));
+    let summary = format!("{SUMMARY}bc");
+    assert_eq!(request.messages, [message("a"), message(&summary)]);
+    assert!(!request.summary);
 }
 
 #[test]

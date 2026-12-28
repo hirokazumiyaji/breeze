@@ -244,6 +244,7 @@ pub fn parse_messages_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         tools,
         later_tools,
         tool_choice,
+        summary: false,
         parallel_tool_calls: single != Some(&JsonValue::Bool(true)),
         diagnostics: false,
     })

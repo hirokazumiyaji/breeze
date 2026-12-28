@@ -830,6 +830,7 @@ fn full_queue_returns_429_and_cancel_releases_worker() {
         tools: Vec::new(),
         later_tools: Vec::new(),
         tool_choice: None,
+        summary: false,
         parallel_tool_calls: true,
         diagnostics: false,
     };
