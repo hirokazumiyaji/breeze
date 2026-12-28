@@ -78,8 +78,8 @@
   Full layers retain the configured context. The cache holds FP16 values. For
   this checkpoint, a 32,768-token context allocates 0.50 GiB for keys and values.
   With `--prefix-cache`, sliding layers retain the full context so that the worker
-  can reuse matching 64-token blocks of [several
-  conversations](#several-conversations). Attention still respects the configured
+  can go on with [several conversations](#several-conversations) and share their
+  beginnings in tiles of 64 tokens. Attention still respects the configured
   window. The KV buffers then use 1.63 GiB at 32,768 positions or 0.41 GiB at
   8,192. `BREEZE_MUSE_F16_PREFILL=0` keeps the cache in FP32, which doubles these
   sizes.
@@ -1619,8 +1619,18 @@ reply token for token.
 | Markdown table | 628 | 128 → 768 | 3.97 → 0.31 |
 | JSON | 406 | 128 → 512 | 2.92 → 0.52 |
 
-The rest is the new question and up to 63 tokens before it, because reuse ends at
+The rest is the new question and up to 63 tokens before it, because reuse ended at
 a multiple of 64.
+
+**From the last token on.** Now a follow-up goes on exactly where the last reply
+ended. One conversation of 25 short questions about functions of Python's standard
+library ran twice with each version on 2026-12-28, in both orders and on AC power.
+Muse wrote the same replies in all four runs. Each follow-up read 117 instead of 146
+tokens on average, and its first token came after 0.60 instead of 0.73 s.
+
+Coding agents gain as much with each step. In ten sessions of Codex and Claude Code with
+128 requests, Muse read 49 of 75,980 later tokens a second time. In 18 earlier sessions of
+Claude Code, it read 8,281 of 141,681 tokens again because of the multiples of 64.
 
 **Rounding.** Generation rounds less than the FP16 tiles that process a prompt. A
 follow-up can therefore differ from the same request to a fresh server. Five of
@@ -1656,8 +1666,8 @@ connection at once, and the server was free again after 0.2 s.
 
 **Chats with `run`.** These leave the reasoning out, too. With `--prefix-cache`,
 the chat now processes an answer right after printing it, while the user reads.
-It processes whole tiles only, so that predictions stay those of a fresh prompt.
-Two chats produced the same reasoning and answers as before.
+For the numbers below, it processed whole tiles only, and two chats produced the
+same reasoning and answers as before. Now it processes the last tokens, too.
 
 | Chat, `--reasoning-effort low` | Answer (characters) | Pause (s) | First output before → after (s) |
 | --- | ---: | ---: | ---: |

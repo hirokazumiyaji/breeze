@@ -265,7 +265,7 @@ mod tests {
         let mut chat = prompt(9, 1, 7);
         chat.extend(reply(&chat, 0));
         chat.extend([4; 100]);
-        assert_eq!(ask(&server, &chat), 1408);
+        assert_eq!(ask(&server, &chat), 1420);
         assert!(!folder.join("cache").exists());
         fs::remove_dir_all(folder).unwrap();
     }

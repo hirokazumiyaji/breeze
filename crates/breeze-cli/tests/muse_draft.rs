@@ -311,6 +311,33 @@ fn conversations_in_scattered_tiles_match_cold_runs() {
     fs::remove_dir_all(&native).unwrap();
 }
 
+/// Some layers only look back 64 tokens.
+#[test]
+fn a_text_goes_on_inside_a_tile() {
+    let portable = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
+    let native = tiny_model("inside");
+    write_draft(&native, 13);
+    let text: Vec<u32> = (0..400).map(|i| (i * 7 + i / 5) % 13).collect();
+    let tiles = [6, 2, 0, 5, 1, 4, 3];
+    for directory in [&portable, &native] {
+        let loaded = load_muse_gpu_with_cache(directory, 500, true);
+        let mut model = loaded.unwrap().model;
+        let cold = read(&mut model, (&tiles, 0), &text);
+        for cached in [1, 37, 63, 65, 100, 191, 330] {
+            // Another text has overwritten what follows in the last tile.
+            read(
+                &mut model,
+                (&tiles, 0),
+                &[&text[..cached], &[9; 40]].concat(),
+            );
+            let (scores, guesses) = read(&mut model, (&tiles, cached), &text);
+            assert_close(&scores, &cold.0);
+            assert_eq!(guesses, cold.1, "{cached}");
+        }
+    }
+    fs::remove_dir_all(&native).unwrap();
+}
+
 /// The KV cache has eight tiles. Some layers only look back 64 tokens.
 #[test]
 fn copied_tiles_match_cold_runs() {

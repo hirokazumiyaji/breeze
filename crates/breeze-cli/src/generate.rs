@@ -690,13 +690,12 @@ where
         }
     }
 
-    /// Process the start of the next prompt before the rest is known. What does
-    /// not fill a tile waits for the prompt.
+    /// Process the start of the next prompt before the rest is known.
     pub fn read_ahead(&self, text: &[u32]) -> Result<(), GenerateError> {
         if self.alone.is_some() {
             return Ok(());
         }
-        let text = &text[..text.len().min(self.context) / PROMPT_TILE * PROMPT_TILE];
+        let text = &text[..text.len().min(self.context)];
         let cancel = AtomicBool::new(false);
         let mut seat = self.seat(text, (text.len(), 0), &cancel);
         let mut state = seat.start()?;
@@ -1350,7 +1349,7 @@ fn a_cancelled_request_leaves_its_prompt_and_reply_in_the_cache() {
     let cancel = AtomicBool::new(false);
     let prompt = [7; 100];
     // The model has not read the last token when the client leaves.
-    for (published, hit) in [(1, 64), (92, 128), (93, 192)] {
+    for (published, hit) in [(1, 100), (92, 191), (93, 192)] {
         let worker = Worker::new(ScriptedModel::new(|_: &[u32], _| (0..200).collect()));
         let mut left = published;
         let result = worker.run_stream(&prompt, 200, &[], &cancel, &mut |_| {
@@ -1367,7 +1366,7 @@ fn a_cancelled_request_leaves_its_prompt_and_reply_in_the_cache() {
 fn a_prompt_cut_short_leaves_what_the_model_has_read_in_the_cache() {
     let prompt: Vec<u32> = (0..5000).collect();
     // The second client leaves just before the first prediction.
-    for (end, hit) in [(300, 512), (5000, 4992)] {
+    for (end, hit) in [(300, 512), (5000, 4999)] {
         let cancel = Box::leak(Box::new(AtomicBool::new(false)));
         let worker = Worker::new(ScriptedModel::new(|_: &[u32], _| vec![1]));
         LEAVES.set(Some((end, cancel)));
@@ -1387,7 +1386,7 @@ fn a_request_that_cannot_start_leaves_the_cache_alone() {
     ] {
         let result = worker.run(&[8; 100], limit, &[], &AtomicBool::new(left));
         assert_eq!(result.err(), Some(error));
-        assert_eq!(worker.cached(&[7; 100], 1), 64);
+        assert_eq!(worker.cached(&[7; 100], 1), 99);
     }
 }
 
@@ -1405,7 +1404,7 @@ fn reading_ahead_ends_where_the_context_does() {
     let model = ScriptedModel::new(|_: &[u32], _| vec![1]).with_context(200);
     let worker = Worker::new(model);
     worker.read_ahead(&[7; 500]).unwrap();
-    assert_eq!(worker.cached(&[7; 199], 1), 192);
+    assert_eq!(worker.cached(&[7; 199], 1), 198);
 }
 
 #[test]
@@ -1605,7 +1604,7 @@ fn an_agent_finds_its_text_although_another_waits_for_the_room() {
         }
         lock(&worker.requests).finish(agent, true, Instant::now());
         worker.changed.notify_all();
-        assert_eq!(worker.cached(&[7; 5100], 1), 4992);
+        assert_eq!(worker.cached(&[7; 5100], 1), 5000);
         // The other one goes on when the agent does not come back.
         assert_eq!(other.join().unwrap(), 0);
     });
@@ -1647,8 +1646,8 @@ fn a_request_skips_what_another_has_read_in_the_meantime() {
         reply: Reply::new(&Sampling::GREEDY),
     };
     let result = generate_timed(&mut seat, state, input, 1, &[], &mut |_| true);
-    assert_eq!(lock(&worker.model).read, 2000 + 3000 - 1984);
-    assert_eq!(result.unwrap().1.cached_prompt_tokens, 1984);
+    assert_eq!(lock(&worker.model).read, 3000);
+    assert_eq!(result.unwrap().1.cached_prompt_tokens, 2000);
 }
 
 #[test]
