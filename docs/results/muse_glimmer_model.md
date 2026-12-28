@@ -1692,6 +1692,35 @@ module after a pause of six. The chat also processes its last answer before it
 ends. That took 0.3 seconds after two sentences and ten after the Python module.
 Ctrl-C ends it at once.
 
+### After a pause
+
+macOS takes memory away from the GPU about a second after its last work. The weights and
+the KV cache are 25 GiB with 131,072 positions, and the next request had to wait until they
+were ready again. People take longer than a second for almost every question, and so do
+some tools of agents.
+
+Now the GPU copies four bytes from each of these buffers every half second while no request
+runs. Five minutes after the last request, the server stops this, so that other programs can
+have the memory. A short question on 2026-12-28, on battery and with 131,072 positions:
+
+| Pause (s) | First token before (s) | After (s) |
+| --- | ---: | ---: |
+| 0 | 0.14 | 0.14 |
+| 2 | 0.47 to 0.59 | 0.16 |
+| 5 | 0.55 to 0.59 | 0.17 |
+| 10 | 0.56 to 0.60 | 0.16 |
+| 30 | 0.52 | 0.16 |
+
+**Power.** The GPU needs 4 mW for this. The whole Mac took 2.3 W with and without a prototype
+that did a little more. The standard error of the difference was 0.1 W.
+
+**Other programs.** They have 25 GiB less during the five minutes. A build that took ten
+seconds was as fast as before. A program that filled 6 GiB took 1.0 instead of 1.9 s, because
+macOS no longer compressed the memory of the server for it. The next question then got its
+first token after 0.15 instead of 1.05 s.
+
+A command that only binds the buffers does not help. macOS keeps what a command uses.
+
 ### Coding agents
 
 `serve` puts the tools of a client into the prompt and returns the calls that the
@@ -1820,8 +1849,8 @@ programs, with 131,072 positions:
 | Codex | 19,389 | 11,197 → 189 | 50.8 → 3.7 |
 
 Before the change, the disk only had the instructions. Now the files took 0.9 to 1.8 s to read.
-Most of the rest was the first pass of the model, because macOS does not keep its memory ready
-for the GPU after a pause of two seconds. The agents gave right answers with both builds.
+Most of the rest was the first pass of the model, which waited for its memory. The server now
+[keeps it ready](#after-a-pause). The agents gave right answers with both builds.
 
 **In turns.** Three conversations of about 7,500 tokens each went on in turns in a cache with
 16,384 positions, which has room for two. Before, the model read about 5,700 tokens again for

@@ -690,6 +690,14 @@ where
         }
     }
 
+    /// Keeps the memory of the model ready between requests.
+    pub fn touch(&self) {
+        let ready = lock(&self.requests).stays_ready(Instant::now());
+        if ready && let Ok(mut model) = self.lock_model() {
+            model.touch();
+        }
+    }
+
     /// Process the start of the next prompt before the rest is known.
     pub fn read_ahead(&self, text: &[u32]) -> Result<(), GenerateError> {
         if self.alone.is_some() {
@@ -1099,6 +1107,7 @@ pub(crate) struct ScriptedModel<F> {
     read: usize,
     /// How many passes have written replies.
     passes: usize,
+    touches: usize,
 }
 
 #[cfg(test)]
@@ -1111,6 +1120,7 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
             shares: true,
             read: 0,
             passes: 0,
+            touches: 0,
         }
         .with_context(8192)
     }
@@ -1297,6 +1307,10 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
         Ok(())
     }
 
+    fn touch(&mut self) {
+        self.touches += 1;
+    }
+
     fn checkpoint(&mut self, _: &ScriptedState) -> Result<breeze_models::Checkpoint, ModelError> {
         Err(ModelError::Unsupported)
     }
@@ -1345,6 +1359,21 @@ fn a_reply_does_not_repeat_itself_for_ever() {
     let ones = [1; 30];
     let expected = [&ones[..], &[2], &ones, &[2], &ones].concat();
     assert_eq!(reply.unwrap().tokens, expected);
+}
+
+#[test]
+fn the_model_uses_its_memory_between_requests() {
+    let worker = Worker::new(ScriptedModel::new(|_: &[u32], _| vec![1; 5]));
+    worker.touch();
+    let mut during = |_| {
+        worker.touch();
+        true
+    };
+    let cancel = AtomicBool::new(false);
+    let result = worker.run_stream(&[7; 10], 5, &[], &cancel, &mut during);
+    assert_eq!(result.unwrap().0.tokens, [1; 5]);
+    worker.touch();
+    assert_eq!(lock(&worker.model).touches, 2);
 }
 
 #[test]

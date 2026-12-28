@@ -33,6 +33,9 @@ use crate::sse::ChatCompletions;
 use crate::tokenizer::{Message, TokenId, ToolCall, Utf8Decoder, encode_chat, stop_token_ids};
 use breeze_models::Model;
 
+/// macOS takes memory away from a GPU that has done nothing for a second.
+const TOUCH: Duration = Duration::from_millis(500);
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ServeError {
     InvalidConfiguration(String),
@@ -87,6 +90,10 @@ pub trait Protocol: Sized {
 /// Answers the requests of several threads.
 pub trait ChatBackend: Send + Sync {
     fn model_id(&self) -> String;
+
+    /// Keeps the memory of the model ready between requests.
+    fn touch(&self) {}
+
     fn generate(
         &self,
         request: &ChatRequest,
@@ -135,6 +142,14 @@ impl ServeWorker {
 
     pub fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Keeps the model ready for the next request.
+    pub fn keep_ready(&self) -> ! {
+        loop {
+            self.backend.touch();
+            thread::sleep(TOUCH);
+        }
     }
 
     pub fn admit(&self) -> Result<Permit<'_>, ApiError> {
@@ -947,6 +962,10 @@ where
         String::from(self.model_id.as_str())
     }
 
+    fn touch(&self) {
+        self.worker.touch();
+    }
+
     fn generate(
         &self,
         request: &ChatRequest,
@@ -1074,9 +1093,7 @@ fn start_muse_server(
             if let Some(path) = server.uds_path() {
                 println!("listening on unix://{}", path.display());
             }
-            loop {
-                thread::park();
-            }
+            server.worker().keep_ready()
         }
         Err(error) => {
             eprintln!("{error}");

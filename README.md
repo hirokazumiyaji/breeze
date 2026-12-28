@@ -73,7 +73,7 @@ cargo run --release --locked -p breeze-cli --features serve -- serve "$model" \
   --context 131072 --prefix-cache --disk-cache 20G
 ```
 
-The server takes about 28 GB of memory. With 65536 here and in the settings below, it takes 24 GB, but Claude Code has to sum up long tasks more often.
+The server takes about 28 GB of memory. Five minutes after the last request, other programs can use a part of it. With 65536 here and in the settings below, it takes 24 GB, but Claude Code has to sum up long tasks more often.
 
 Save these settings as `~/breeze.json`, and start `claude --settings ~/breeze.json` in the folder of your project. Sessions without this option stay as they are.
 
