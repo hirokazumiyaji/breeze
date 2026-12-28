@@ -656,8 +656,12 @@ where
     pub fn new(model: M) -> Self {
         let context = model.context_limit();
         let cache = model.shared_cache();
+        let requests = match &cache {
+            Some(cache) => Requests::with_cache(cache),
+            None => Requests::new(context.div_ceil(PROMPT_TILE)),
+        };
         Self {
-            requests: Mutex::new(Requests::new(context.div_ceil(PROMPT_TILE))),
+            requests: Mutex::new(requests),
             changed: Condvar::new(),
             alone: cache.is_none().then(Mutex::default),
             context,
@@ -1159,6 +1163,8 @@ pub(crate) struct ScriptedModel<F> {
     /// Tiles like those of the KV cache on the GPU. The sliding layers hold the opposite of
     /// each token.
     slots: [Vec<u32>; 2],
+    /// How many tokens the sliding layers see.
+    window: usize,
     shares: bool,
     /// How many tokens it has read.
     read: usize,
@@ -1175,6 +1181,7 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
             script,
             context: 0,
             slots: Default::default(),
+            window: 0,
             shares: true,
             read: 0,
             passes: 0,
@@ -1188,8 +1195,16 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
         Self {
             context,
             slots,
+            window: context,
             ..self
         }
+    }
+
+    /// The sliding layers only have this many tiles, and see this many tokens.
+    pub(crate) fn with_sliding(mut self, tiles: usize, window: usize) -> Self {
+        self.slots[SLIDING] = vec![!0; tiles * PROMPT_TILE];
+        self.window = window;
+        self
     }
 
     fn slot(&self, state: &ScriptedState, layers: usize, position: usize) -> usize {
@@ -1209,7 +1224,9 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
             text
         });
         assert!(text.starts_with(&state.text));
-        assert!(sliding.iter().map(|id| !id).eq(text.iter().copied()));
+        let seen = (state.position + 1).saturating_sub(self.window);
+        let sliding = sliding[seen..].iter().map(|id| !id);
+        assert!(sliding.eq(text[seen..].iter().copied()));
         text
     }
 
@@ -1349,7 +1366,7 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
     fn shared_cache(&self) -> Option<SharedCache> {
         self.shares.then(|| SharedCache {
             tiles: self.slots.each_ref().map(|slots| slots.len() / PROMPT_TILE),
-            window: self.context,
+            window: self.window,
         })
     }
 
@@ -1815,13 +1832,14 @@ fn a_panic_ends_the_other_requests_with_an_error() {
     });
 }
 
-/// Compares random requests of several clients with a model that reads everything.
+/// Compares random requests of several clients with a model that reads everything. They
+/// share this many tiles in the full layers and in the sliding ones, or none at all.
 /// Returns how many went on with an earlier conversation, and how many found their text on
 /// disk after a restart.
 #[cfg(test)]
 pub(crate) fn random_conversations(
     clients: u32,
-    shares: bool,
+    [tiles, places]: [usize; 2],
     disk: &(dyn Fn() -> Option<DiskCache> + Sync),
 ) -> [u32; 2] {
     const STOP: u32 = 9;
@@ -1882,8 +1900,12 @@ pub(crate) fn random_conversations(
         .collect();
     let mut found = [0; 2];
     for _ in 0..rounds {
-        let mut model = ScriptedModel::new(|read: &[u32], _| reply(read)).with_context(3000);
-        model.shares = shares;
+        let model = ScriptedModel::new(|read: &[u32], _| reply(read));
+        let mut model = model.with_context(tiles * PROMPT_TILE);
+        if places > 0 {
+            model = model.with_sliding(places, 5 * PROMPT_TILE);
+        }
+        model.shares = places > 0;
         let worker = Worker::new(model).with_disk_cache(disk());
         lock(&worker.requests).rest = Duration::from_millis(1);
         std::thread::scope(|scope| {
@@ -1902,17 +1924,23 @@ pub(crate) fn random_conversations(
 
 #[test]
 fn random_conversations_match_a_model_without_a_cache() {
-    let [returns, restored] = random_conversations(1, true, &|| None);
+    let [returns, restored] = random_conversations(1, [47, 47], &|| None);
     assert!(returns > 200 && restored == 0, "{returns} {restored}");
 }
 
 #[test]
+fn random_conversations_match_although_the_sliding_layers_forget() {
+    let [returns, _] = random_conversations(1, [47, 15], &|| None);
+    assert!(returns > 20, "{returns}");
+}
+
+#[test]
 fn random_requests_of_several_clients_match_a_model_without_a_cache() {
-    let [returns, _] = random_conversations(4, true, &|| None);
+    let [returns, _] = random_conversations(4, [47, 47], &|| None);
     assert!(returns > 200, "{returns}");
 }
 
 #[test]
 fn requests_that_cannot_share_the_cache_run_one_after_another() {
-    assert_eq!(random_conversations(3, false, &|| None), [0, 0]);
+    assert_eq!(random_conversations(3, [47, 0], &|| None), [0, 0]);
 }

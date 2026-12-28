@@ -38,6 +38,7 @@ pub mod sampling;
 #[cfg(feature = "serve")]
 pub mod serve;
 pub mod shards;
+mod sliding;
 pub mod speculate;
 #[cfg(feature = "serve")]
 pub mod sse;

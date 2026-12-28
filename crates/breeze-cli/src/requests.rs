@@ -1,11 +1,13 @@
 //! Decides which request uses the model next and which texts the KV cache holds.
 
 use std::collections::BTreeMap;
+use std::mem::take;
 use std::time::{Duration, Instant};
 
-use breeze_models::Tile;
+use breeze_models::{FULL, SLIDING, SharedCache, Tile};
 
 use crate::generate::PROMPT_TILE;
+use crate::sliding::Sliding;
 
 /// Every request can count on room for a reply of this many tokens. A longer one
 /// goes on while the others leave enough.
@@ -69,6 +71,8 @@ struct Running<R> {
 /// that is part of several texts never changes.
 pub(crate) struct Requests<R> {
     tiles: usize,
+    /// What the sliding layers have of them.
+    sliding: Sliding,
     /// Texts of earlier requests. The least recently used one comes first.
     idle: Vec<Text>,
     /// Texts that keep their room until then.
@@ -83,9 +87,18 @@ pub(crate) struct Requests<R> {
 }
 
 impl<R> Requests<R> {
+    /// The sliding layers have a place for every tile.
     pub(crate) fn new(tiles: usize) -> Self {
+        Self::with_cache(&SharedCache {
+            tiles: [tiles; 2],
+            window: 0,
+        })
+    }
+
+    pub(crate) fn with_cache(cache: &SharedCache) -> Self {
         Self {
-            tiles,
+            tiles: cache.tiles[FULL],
+            sliding: Sliding::new(cache),
             idle: Vec::new(),
             resting: Vec::new(),
             rest: REST,
@@ -119,7 +132,7 @@ impl<R> Requests<R> {
     /// Where the KV cache has the text of a request.
     pub(crate) fn table(&self, id: u64) -> Vec<Tile> {
         let tiles = self.text(id).tiles.iter();
-        tiles.map(|tile| [*tile; 2]).collect()
+        tiles.map(|tile| self.sliding.locate(*tile)).collect()
     }
 
     fn request(&mut self, id: u64) -> &mut Running<R> {
@@ -214,9 +227,19 @@ impl<R> Requests<R> {
     /// changes and they go first until one ends. The whole prompt gets its tiles at once,
     /// because prompts that wait for each other would only take room.
     pub(crate) fn extend(&mut self, id: u64, prompt: &[u32], end: usize) -> bool {
+        let possible = self.grow(id, prompt, end, 0);
+        if possible {
+            self.keep(id, end);
+        }
+        possible
+    }
+
+    /// Does what `extend` promises for the full layers. The sliding ones may still need some
+    /// of the first `stored` tiles from the disk.
+    fn grow(&mut self, id: u64, prompt: &[u32], end: usize, stored: usize) -> bool {
         let text = self.text(id);
         let read = text.tokens.len();
-        let (cached, held) = self.cached(id, prompt);
+        let (cached, held) = self.cached(id, prompt, stored);
         let mut tiles = Vec::from(&text.tiles[..]);
         let mut found = &[][..];
         if held > read {
@@ -255,24 +278,53 @@ impl<R> Requests<R> {
         stored: usize,
         load: impl FnOnce(&[Tile], &[Vec<usize>; 2]) -> bool,
     ) -> bool {
-        if !self.extend(id, prompt, 0) {
+        if !self.grow(id, prompt, 0, stored) {
             return false;
         }
         let text = &mut self.request(id).text;
         let read = text.tokens.len();
         let end = read.max(stored * PROMPT_TILE);
         text.tokens.extend_from_slice(&prompt[read..end]);
-        let missing = [(); 2].map(|()| Vec::from_iter(read / PROMPT_TILE..stored));
+        let tiles = &self.running[&id].text.tiles;
+        let full = Vec::from_iter(read / PROMPT_TILE..stored);
+        for index in &full {
+            // An earlier text may have ended inside the first one.
+            self.sliding.clear(tiles[*index]);
+        }
+        let window = self.sliding.window(end);
+        let lost = window.filter(|index| !self.sliding.has(tiles[*index]));
+        let missing = [full, lost.collect()];
+        self.keep(id, end);
         let loaded = load(&self.table(id), &missing);
         if !loaded {
-            self.request(id).text = Text::default();
+            let text = take(&mut self.request(id).text);
+            for index in &missing[SLIDING] {
+                self.sliding.clear(text.tiles[*index]);
+            }
         }
         loaded
     }
 
+    /// Gives the request what the sliding layers need until its text has `end` tokens.
+    fn keep(&mut self, id: u64, end: usize) {
+        let mut needed = vec![false; self.tiles];
+        for Running { text, .. } in self.running.values() {
+            let window = self.sliding.window(text.tokens.len());
+            for tile in &text.tiles[window.start..] {
+                needed[*tile as usize] = true;
+            }
+        }
+        let text = &self.running[&id].text;
+        let read = text.tokens.len();
+        let end = end.max(read).div_ceil(PROMPT_TILE).min(text.tiles.len());
+        let tiles = &text.tiles[self.sliding.window(read).start..end];
+        self.sliding.keep(tiles, &needed);
+    }
+
     /// The tiles that hold most of the prompt, and how many of its tokens. A tile that is
-    /// not full can only go on with one text, so running requests keep theirs.
-    fn cached(&self, id: u64, prompt: &[u32]) -> (&[u32], usize) {
+    /// not full can only go on with one text, so running requests keep theirs. The sliding
+    /// layers need all that they see there, unless the disk has it.
+    fn cached(&self, id: u64, prompt: &[u32], stored: usize) -> (&[u32], usize) {
         let others = self.running.iter().filter(|(other, _)| **other != id);
         let others = others.map(|(_, other)| (&other.text, false));
         let earlier = self.idle.iter().chain(self.resting());
@@ -283,6 +335,8 @@ impl<R> Requests<R> {
             let whole = same / PROMPT_TILE;
             let inside = ended && whole == text.tokens.len() / PROMPT_TILE;
             let same = if inside { same } else { whole * PROMPT_TILE };
+            let has = |index| index < stored || self.sliding.has(text.tiles[index]);
+            let same = self.sliding.reach(same, has);
             (&text.tiles[..same.div_ceil(PROMPT_TILE)], same)
         });
         hits.max_by_key(|(_, same)| *same).unwrap_or_default()
@@ -344,6 +398,9 @@ impl<R> Requests<R> {
             }
         }
         empty.truncate(count);
+        for tile in &empty {
+            self.sliding.clear(*tile);
+        }
         empty
     }
 
@@ -493,11 +550,19 @@ mod tests {
     fn run(requests: &mut Requests, text: &[u32]) -> usize {
         let now = Instant::now();
         let id = requests.start(text.len(), 0);
-        assert!(requests.extend(id, &text[..text.len() - 1], text.len()));
+        assert!(requests.extend(id, &text[..text.len() - 1], 0));
         let cached = requests.text(id).tokens.len();
-        requests.advance(id, &text[cached..], STEP);
+        read(requests, id, &text[cached..]);
         requests.finish(id, true, now);
         cached
+    }
+
+    fn read(requests: &mut Requests, id: u64, tokens: &[u32]) {
+        for batch in tokens.chunks(PROMPT_TILE) {
+            let end = requests.text(id).tokens.len() + batch.len();
+            assert!(requests.extend(id, &[], end));
+            requests.advance(id, batch, STEP);
+        }
     }
 
     #[test]
@@ -538,18 +603,44 @@ mod tests {
         assert_eq!(run(&mut requests, &[9; 100]), 0);
     }
 
+    /// The sliding layers see two tiles and have places for five.
+    fn forgetful() -> Requests {
+        Requests::with_cache(&SharedCache {
+            tiles: [40, 5],
+            window: 2 * PROMPT_TILE,
+        })
+    }
+
+    #[test]
+    fn a_text_goes_on_where_the_sliding_layers_have_what_they_see() {
+        for (parts, hit) in [
+            (&[(1, 12), (2, 1)][..], 12),
+            (&[(1, 9), (2, 1)], 9),
+            (&[(1, 8), (2, 1)], 0),
+        ] {
+            let mut requests = forgetful();
+            run(&mut requests, &text(&[(1, 12)]));
+            assert_eq!(run(&mut requests, &text(parts)), hit * PROMPT_TILE);
+        }
+    }
+
     #[test]
     fn a_request_takes_from_the_disk_what_the_layers_do_not_have() {
-        for (parts, stored, read, missing) in [
-            (&[(1, 8), (2, 4)][..], 4, 8, 0..0),
-            (&[(1, 8), (2, 4)], 12, 12, 8..12),
-            (&[(3, 12)], 4, 4, 0..4),
+        for (parts, stored, read, full, sliding) in [
+            (&[(1, 8), (2, 4)][..], 0, 0, 0..0, 0..0),
+            (&[(1, 8), (2, 4)], 4, 4, 0..0, 2..4),
+            (&[(1, 8), (2, 4)], 8, 8, 0..0, 6..7),
+            (&[(1, 8), (2, 4)], 12, 12, 8..12, 10..12),
+            (&[(1, 9), (2, 3)], 8, 9, 0..0, 0..0),
+            (&[(1, 12)], 12, 12, 0..0, 0..0),
+            (&[(3, 12)], 4, 4, 0..4, 2..4),
         ] {
-            let mut requests = Requests::new(40);
+            let mut requests = forgetful();
+            // The last five tiles have a place.
             run(&mut requests, &text(&[(1, 12)]));
             let prompt = text(parts);
             let id = requests.start(prompt.len(), 0);
-            let expected = [(); 2].map(|()| Vec::from_iter(missing.start..missing.end));
+            let expected = [full, sliding].map(Vec::from_iter);
             let load = |tiles: &[Tile], missing: &[Vec<usize>; 2]| {
                 assert_eq!((tiles.len(), missing), (12, &expected), "{parts:?}");
                 true
@@ -560,15 +651,46 @@ mod tests {
     }
 
     #[test]
+    fn the_sliding_layers_lose_a_tile_that_only_the_full_ones_get_from_the_disk() {
+        let mut requests = forgetful();
+        run(&mut requests, &[1; 100]);
+        let id = requests.start(768, 0);
+        let load = |_: &[Tile], missing: &[Vec<usize>; 2]| {
+            assert_eq!(*missing, [1..12, 10..12].map(Vec::from_iter));
+            true
+        };
+        assert!(requests.restore(id, &[1; 768], 12, load));
+        requests.finish(id, true, Instant::now());
+        // They only had the start of the second tile.
+        assert_eq!(run(&mut requests, &text(&[(1, 2), (2, 1)])), 64);
+    }
+
+    #[test]
     fn nobody_goes_on_with_what_did_not_come_from_the_disk() {
-        let mut requests = Requests::new(40);
-        let prompt = text(&[(1, 12)]);
+        let mut requests = forgetful();
+        run(&mut requests, &text(&[(1, 12)]));
+        let prompt = text(&[(1, 8), (2, 4)]);
         for (stored, loaded, read) in [(8, false, 0), (0, true, 0), (8, true, 512)] {
             let id = requests.start(prompt.len(), 0);
             assert_eq!(requests.restore(id, &prompt, stored, |_, _| loaded), loaded);
             assert_eq!(requests.text(id).tokens.len(), read);
             requests.finish(id, true, Instant::now());
         }
+    }
+
+    #[test]
+    fn a_request_that_waits_keeps_what_it_needs() {
+        let mut requests = forgetful();
+        let [waits, other] = [(); 2].map(|()| requests.start(1000, 0));
+        read(&mut requests, waits, &text(&[(1, 4)]));
+        let window = |requests: &Requests| Vec::from(&requests.table(waits)[2..]);
+        let before = window(&requests);
+        read(&mut requests, other, &text(&[(2, 10)]));
+        assert_eq!(window(&requests), before);
+        let mut tiles = [before, Vec::from(&requests.table(other)[8..])].concat();
+        tiles.sort_by_key(|tile| tile[SLIDING]);
+        tiles.dedup_by_key(|tile| tile[SLIDING]);
+        assert_eq!(tiles.len(), 4);
     }
 
     #[test]
@@ -833,7 +955,7 @@ mod tests {
         let longer = text(&[(1, 12), (3, 2)]);
         let other = text(&[(2, 20)]);
         let first = requests.start(agent.len(), 0);
-        assert!(requests.extend(first, &agent, 0));
+        assert!(requests.extend(first, &agent, agent.len()));
         requests.advance(first, &agent, STEP);
         let waiting = requests.start(other.len(), 0);
         requests.finish(first, true, now);
@@ -872,7 +994,7 @@ mod tests {
         assert!(requests.extend(other, &[], 7 * PROMPT_TILE));
         // One of them has lost its end, and the rest is still there.
         let texts = [[1; 12 * PROMPT_TILE], [2; 12 * PROMPT_TILE]];
-        let cached = texts.map(|text| requests.cached(other, &text).1);
+        let cached = texts.map(|text| requests.cached(other, &text, 0).1);
         assert_eq!(cached, [11, 12].map(|tiles| tiles * PROMPT_TILE));
     }
 
