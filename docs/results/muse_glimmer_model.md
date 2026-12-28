@@ -1632,6 +1632,18 @@ Coding agents gain as much with each step. In ten sessions of Codex and Claude C
 128 requests, Muse read 49 of 75,980 later tokens a second time. In 18 earlier sessions of
 Claude Code, it read 8,281 of 141,681 tokens again because of the multiples of 64.
 
+**Unusual tokens.** Muse sometimes splits a text in another way than the tokenizer. In a
+test for a parser it wrote `` `" `` and `',`, while the tokenizer makes `` ` `` and `"',` of
+the same characters. The next prompt had other tokens from there on, and Muse read the rest
+of its reply again. In eight of 896 recorded requests of coding agents, these were up to
+3,714 tokens, which took more than ten seconds.
+
+Now the server uses the tokens that Muse wrote. In 16 conversations, Muse wrote 1,200 tokens
+of tests for code with many symbols and then answered a question about them. The version
+before both changes read 38 to 53 tokens again for this question, but 300 and 489 in two of
+the conversations. Now Muse read only the last token of each reply again, although it had
+split one of the texts in its own way.
+
 **Rounding.** Generation rounds less than the FP16 tiles that process a prompt. A
 follow-up can therefore differ from the same request to a fresh server. Five of
 the six second replies were identical, up to 300 tokens long. The sixth, about
@@ -2156,8 +2168,8 @@ to many edits when it sends them back, and `serve` now leaves such defaults out.
 chat template adds a space to `<|`, `<image>` and `<video>` in texts, so that nobody can write
 special tokens. `serve` now leaves the texts as they are and does not look for special tokens
 in them. In later requests of these tasks, Muse read 31,760 of 214,588 tokens again before the
-two changes and 2,845 of 148,210 after them. What is left comes from words that Muse splits in
-another way than the tokenizer.
+two changes and 2,845 of 148,210 after them. What was left came from words that Muse splits in
+another way than the tokenizer. The server [keeps these now, too](#follow-up-questions).
 
 The space also damaged files. Claude Code failed three times to change a line with `<video>`
 and then wrote `< video controls>`. Three small changes to files with such texts took 57
@@ -2261,6 +2273,7 @@ Muse changed files with `apply_patch` in a shell command 23 times, and no patch 
 sent all 345 items of the replies back as they were. After the first request of a session, Muse
 read a median of 36 tokens again. In three of 171 requests, it read 1,771 to 3,285 tokens of
 its own text again, probably because it had split a word in another way than the tokenizer.
+Newer versions [read neither again](#follow-up-questions).
 
 **Summaries.** Codex asks for a summary when a conversation fills 90% of the context. Its usual
 way leaves out the tools, so the prompt begins in another way, and Muse reads everything again.

@@ -1372,6 +1372,33 @@ fn muse_reports_its_reasoning_and_reads_that_of_earlier_replies() {
 }
 
 #[test]
+fn a_follow_up_finds_what_muse_split_unlike_the_tokenizer() {
+    // Token 4 ends inside a character, so the tokenizer never chooses it.
+    let reply = [
+        6, 200_023, 4, 2, 3, 200_007, 200_022, 5, 8, 200_023, 4, 2, 3, 0,
+    ];
+    let backend = MuseBackend::new_loaded(
+        crate::generate::ScriptedModel::new(move |_: &[u32], _| Vec::from(reply)),
+        crate::muse_tokenizer::reply_tokenizer(),
+        String::from("muse"),
+    );
+    let ask = |messages: &str| {
+        let head = r#"{"model":"muse","breeze_diagnostics":true,"messages":"#;
+        let body = format!("{head}[{messages}]}}");
+        let request = parse_chat_request(body.as_bytes(), "muse").unwrap();
+        let completion = backend.generate(&request, &AtomicBool::new(false), &mut |_| true);
+        completion.unwrap().diagnostics.unwrap()
+    };
+    // The question is the same text as the reasoning, but it keeps the usual tokens.
+    let question = r#"{"role":"user","content":"aあ"}"#;
+    let first = ask(question);
+    let answer = r#"{"role":"assistant","reasoning_content":"aあ","content":"aあa"}"#;
+    let second = ask(&format!("{question},{answer},{question}"));
+    let end = first.prompt_ids.len() + reply.len();
+    assert_eq!(second.cached_prompt_tokens, end);
+}
+
+#[test]
 fn a_restarted_server_takes_instructions_from_the_disk() {
     let name = format!("breeze-serve-disk-{}", std::process::id());
     let directory = std::env::temp_dir().join(name);

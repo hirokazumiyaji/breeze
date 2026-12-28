@@ -798,7 +798,8 @@ where
         let mut decoder = ReplyDecoder::new(tokenizer);
         // The prompt opens the first message.
         let header = prompt.rsplit(|id| *id == MUSE_START_ID).next();
-        for id in header.into_iter().flatten() {
+        let header = header.unwrap_or_default();
+        for id in header {
             decoder.step(*id).map_err(failed)?;
         }
         let mut decode_error = None;
@@ -820,6 +821,9 @@ where
             return Err(failed(error));
         }
         let (generated, timings) = result?;
+        let start = prompt.len() - header.len();
+        let reply = [header, &generated.tokens].concat();
+        tokenizer.remember(start, &reply).map_err(failed)?;
         let tail = decoder
             .finish(generated.finish_reason == FinishReason::Stop)
             .map_err(failed)?;
