@@ -213,6 +213,10 @@ pub trait Model {
         Err(ModelError::Unsupported)
     }
 
+    /// Use all memory of the model for a moment. macOS takes it away from a GPU that has
+    /// done nothing for a second, and the next call would have to wait for it.
+    fn touch(&mut self) {}
+
     fn checkpoint(&mut self, state: &Self::State) -> Result<Checkpoint, ModelError>;
 
     fn restore(&mut self, snapshot: &Checkpoint) -> Result<Self::State, ModelError>;

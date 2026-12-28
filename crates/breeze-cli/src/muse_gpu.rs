@@ -267,6 +267,7 @@ struct Projection {
     whole: wgpu::BindGroup,
     // Single tokens run in chunks. Each has a first row and a row count.
     chunks: Vec<(wgpu::BindGroup, u32, u32)>,
+    weights: wgpu::Buffer,
 }
 
 impl Projection {
@@ -303,7 +304,9 @@ impl Projection {
         let weights = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("breeze-projection-weights"),
             size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_WRITE,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::MAP_WRITE
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: true,
         });
         let mut mapped = weights.slice(..).get_mapped_range_mut();
@@ -406,6 +409,7 @@ impl Projection {
             packed: bind(packed, 0, rows),
             whole: bind(input, 0, rows),
             chunks,
+            weights,
         })
     }
 }
@@ -1473,6 +1477,30 @@ impl GpuRunner {
         Ok(values)
     }
 
+    fn projections(&self) -> impl Iterator<Item = &Projection> {
+        let layers = self.layers.iter().flat_map(|layer| {
+            [
+                &layer.qkv,
+                &layer.o_proj,
+                &layer.mlp_gate_up,
+                &layer.mlp_down,
+            ]
+        });
+        let draft = self.draft.iter().flat_map(DraftGpu::projections);
+        layers.chain([&self.lm_head]).chain(draft)
+    }
+
+    /// Reads from the weights and the KV cache, which take almost all memory.
+    fn touch(&self) {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let weights = self.projections().map(|projection| &projection.weights);
+        for buffer in weights.chain(self.caches()) {
+            // The next pass overwrites what this one writes.
+            encoder.copy_buffer_to_buffer(buffer, 0, &self.shared.hidden0, 0, 4);
+        }
+        self.queue.submit(Some(encoder.finish()));
+    }
+
     fn caches(&self) -> impl Iterator<Item = &wgpu::Buffer> {
         let layers = self.layers.iter().map(|layer| &layer.cache);
         let draft = self.draft.iter().flat_map(DraftGpu::caches);
@@ -1816,6 +1844,10 @@ impl Model for MuseGpuModel {
         let saved = create_buffer(device, queue, saved.len(), usage, saved);
         self.copy_tiles(tiles, &saved, true);
         self.runner.wait().map_err(|_| ModelError::InvalidState)
+    }
+
+    fn touch(&mut self) {
+        self.runner.touch();
     }
 
     fn checkpoint(&mut self, _state: &Self::State) -> Result<Checkpoint, ModelError> {

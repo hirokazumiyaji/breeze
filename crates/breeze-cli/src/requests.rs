@@ -13,6 +13,9 @@ const MARGIN: usize = 1024;
 /// How long a text keeps its room after a reply if others use the model too. The next
 /// request of an agent goes on with it, and most tools need less time.
 const REST: Duration = Duration::from_secs(5);
+/// How long the model stays ready for the next request. Then other programs can have its
+/// memory.
+const READY: Duration = Duration::from_secs(5 * 60);
 /// How long a pass waits for replies that the last one has brought on. They need about a
 /// millisecond to come back, and would otherwise wait for a pass of their own.
 const PATIENCE: Duration = Duration::from_millis(20);
@@ -73,6 +76,8 @@ pub(crate) struct Requests<R> {
     running: BTreeMap<u64, Running<R>>,
     /// How long all requests have used the model.
     clock: Duration,
+    /// When the last request ended, or the worker started.
+    ended: Instant,
 }
 
 impl<R> Requests<R> {
@@ -84,6 +89,7 @@ impl<R> Requests<R> {
             rest: REST,
             running: BTreeMap::new(),
             clock: Duration::ZERO,
+            ended: Instant::now(),
         }
     }
 
@@ -343,6 +349,7 @@ impl<R> Requests<R> {
     /// Ends a request. Later ones can use its text if the cache is intact.
     pub(crate) fn finish(&mut self, id: u64, intact: bool, now: Instant) {
         let ended = self.running.remove(&id);
+        self.ended = now;
         for request in self.running.values_mut() {
             // The pass has failed.
             if request.phase == Phase::Writes(id) {
@@ -361,6 +368,11 @@ impl<R> Requests<R> {
             }
             _ => self.forget(),
         }
+    }
+
+    /// Whether no request runs, but the next one may come soon.
+    pub(crate) fn stays_ready(&self, now: Instant) -> bool {
+        self.running.is_empty() && now < self.ended + READY
     }
 
     /// Lets others have the room of a text.
@@ -453,6 +465,21 @@ mod tests {
         requests.advance(id, &text[cached..], STEP);
         requests.finish(id, true, now);
         cached
+    }
+
+    #[test]
+    fn the_model_stays_ready_for_a_while_after_the_last_request() {
+        let mut requests = Requests::new(8);
+        let start = Instant::now();
+        assert!(requests.stays_ready(start));
+        assert!(!requests.stays_ready(start + READY));
+        let [first, second] = [(); 2].map(|()| requests.start(10, 10));
+        requests.finish(first, true, start);
+        assert!(!requests.stays_ready(start));
+        let end = start + 2 * READY;
+        requests.finish(second, true, end);
+        assert!(requests.stays_ready(end + READY - STEP));
+        assert!(!requests.stays_ready(end + READY));
     }
 
     /// A text of these tokens, each of which fills some tiles.

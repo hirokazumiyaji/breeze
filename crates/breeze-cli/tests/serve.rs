@@ -945,6 +945,44 @@ fn requests_run_at_the_same_time() {
     server.shutdown();
 }
 
+/// Counts how often the server uses its memory.
+struct RestingBackend(&'static AtomicUsize);
+
+impl ChatBackend for RestingBackend {
+    fn model_id(&self) -> String {
+        String::from("test-model")
+    }
+
+    fn touch(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn generate(
+        &self,
+        _: &ChatRequest,
+        _: &AtomicBool,
+        _: &mut dyn FnMut(OutputEvent) -> bool,
+    ) -> Result<Completion, ApiError> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn a_server_without_requests_keeps_its_model_ready() {
+    let touches = Box::leak(Box::new(AtomicUsize::new(0)));
+    let config = ServerConfig::tcp(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let server = start(Box::new(RestingBackend(touches)), config).expect("server");
+    let worker = server.worker();
+    thread::spawn(|| worker.keep_ready());
+    let started = Instant::now();
+    while touches.load(Ordering::SeqCst) < 2 {
+        // macOS takes the memory away after a second.
+        assert!(started.elapsed() < Duration::from_secs(1));
+        thread::sleep(Duration::from_millis(5));
+    }
+    server.shutdown();
+}
+
 struct PanickingBackend;
 
 impl ChatBackend for PanickingBackend {

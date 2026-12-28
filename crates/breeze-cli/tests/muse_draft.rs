@@ -338,6 +338,28 @@ fn a_text_goes_on_inside_a_tile() {
     fs::remove_dir_all(&native).unwrap();
 }
 
+#[test]
+fn a_model_that_was_kept_ready_goes_on_as_before() {
+    let portable = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse");
+    let native = tiny_model("ready");
+    write_draft(&native, 13);
+    let text: Vec<u32> = (0..200).map(|i| (i * 7 + i / 5) % 13).collect();
+    let tiles = [0, 1, 2, 3];
+    for directory in [&portable, &native] {
+        let loaded = load_muse_gpu_with_cache(directory, 500, true);
+        let mut model = loaded.unwrap().model;
+        let [expected, actual] = [false, true].map(|touch| {
+            read(&mut model, (&tiles, 0), &text[..128]);
+            if touch {
+                model.touch();
+            }
+            read(&mut model, (&tiles, 128), &text)
+        });
+        assert_eq!(actual, expected);
+    }
+    fs::remove_dir_all(&native).unwrap();
+}
+
 /// The KV cache has eight tiles. Some layers only look back 64 tokens.
 #[test]
 fn copied_tiles_match_cold_runs() {

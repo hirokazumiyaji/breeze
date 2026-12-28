@@ -228,6 +228,20 @@ impl DraftGpu {
         })
     }
 
+    pub(super) fn projections(&self) -> impl Iterator<Item = &Projection> {
+        let layers = self.layers.iter().flat_map(|layer| {
+            [
+                &layer.attention_conv.offsets,
+                &layer.qkv,
+                &layer.o_proj,
+                &layer.mlp_conv.offsets,
+                &layer.gate_up,
+                &layer.down,
+            ]
+        });
+        layers.chain([&self.features, &self.selector])
+    }
+
     pub(super) fn caches(&self) -> impl Iterator<Item = &KvCache> {
         self.layers.iter().map(|layer| &layer.cache)
     }
