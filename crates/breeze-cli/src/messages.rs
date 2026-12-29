@@ -15,7 +15,13 @@ use crate::sse::{assert_events, completion};
 /// cache has them for the next conversations.
 const LATER_INSTRUCTIONS: &str = "Unexpected role \"system\". The Messages API accepts a top-level `system` parameter, not \"system\" as an input message role.";
 
+/// How the text begins that Claude Code puts in the place of a conversation that got too long.
+const SUMMARY: &str = "This session is being continued from a previous conversation";
+
 const REMINDER: [&str; 2] = ["<system-reminder>\n", "\n</system-reminder>"];
+
+/// Claude Code sends this reminder together with its lists.
+const ENVIRONMENT: &str = "# Environment";
 
 /// How those reminders of Claude Code begin that the next conversation in a folder has, too.
 /// What changes more often comes later.
@@ -27,7 +33,7 @@ const SHARED: [&str; 11] = [
     "# MCP Server Instructions",
     "Codebase and user instructions",
     "# Memory",
-    "# Environment",
+    ENVIRONMENT,
     "Attribution for git commits",
     "Auto-memory is shown below",
     "SessionStart hook additional context",
@@ -100,21 +106,57 @@ fn take_notes(instructions: &mut String) -> Option<String> {
     Some([REMINDER[0], notes.trim(), REMINDER[1]].concat())
 }
 
+/// The words of a reminder, if the text has nothing else.
+fn read_reminder(text: &str) -> Option<&str> {
+    let (words, behind) = text.strip_prefix(REMINDER[0])?.split_once(REMINDER[1])?;
+    behind.trim().is_empty().then_some(words)
+}
+
+/// The place among the instructions for a reminder that the next conversation has, too.
+fn place(text: &str) -> Option<usize> {
+    let words = read_reminder(text)?;
+    SHARED.iter().position(|start| words.starts_with(start))
+}
+
+/// The result of a tool and the reminders that Claude Code has put behind it.
+fn split_reminders(mut text: &str) -> Vec<String> {
+    let next = [PARAGRAPH, REMINDER[0]].concat();
+    let mut parts = Vec::new();
+    while let Some(end) = text.rfind(&next) {
+        let last = &text[end + PARAGRAPH.len()..];
+        if read_reminder(last).is_none() {
+            break;
+        }
+        parts.insert(0, String::from(last));
+        text = &text[..end];
+    }
+    parts.insert(0, String::from(text));
+    parts
+}
+
 /// The cache only has what comes before the first difference to another conversation. So
 /// what the next one has, too, moves from the question to the instructions.
-fn share_reminders(texts: &mut Vec<String>, messages: &mut Vec<RequestMessage>) {
-    let place = |text: &String| {
-        let (text, behind) = text.strip_prefix(REMINDER[0])?.split_once(REMINDER[1])?;
-        let is_shared = |start: &&str| behind.is_empty() && text.starts_with(*start);
-        SHARED.iter().position(is_shared)
-    };
-    let all = texts.drain(..);
-    let (mut shared, own): (Vec<_>, _) = all.partition(|text| place(text).is_some());
-    *texts = own;
-    if !shared.is_empty() {
-        shared.extend(take_notes(&mut messages[0].content));
-        shared.sort_by_key(place);
-        messages.insert(1, RequestMessage::new("system", shared.join(PARAGRAPH)));
+fn share_reminders(texts: &mut Vec<String>, shared: &mut Vec<String>) {
+    // From the end and each kind once, because a file that a tool shows may have some, too.
+    for index in (0..texts.len()).rev() {
+        let kind = place(&texts[index]);
+        if kind.is_some() && shared.iter().all(|text| place(text) != kind) {
+            shared.push(texts.remove(index));
+        }
+    }
+}
+
+/// Later messages must not change the beginning of a conversation. But after a summary in the
+/// middle of the work, the lists only come with the next message.
+fn is_beginning(messages: &[RequestMessage], shared: &[String]) -> bool {
+    let mut reminders = shared.iter().filter_map(|text| read_reminder(text));
+    match messages {
+        [] => false,
+        [only] => only.role == "system",
+        [_, first, ..] => {
+            let has_lists = reminders.any(|words| words.starts_with(ENVIRONMENT));
+            first.content.contains(SUMMARY) && !has_lists
+        }
     }
 }
 
@@ -122,6 +164,7 @@ fn read_message(
     mut message: OrderedJson,
     later_tools: &[Function],
     messages: &mut Vec<RequestMessage>,
+    shared: &mut Vec<String>,
 ) -> Result<(), ApiError> {
     let role = match take_text(&mut message, "role") {
         Some(role) if matches!(role.as_str(), "user" | "assistant") => role,
@@ -143,10 +186,13 @@ fn read_message(
             }),
         }
     }
-    // Once only, because later messages must not change the beginning of the conversation.
-    let systems = messages.iter().filter(|message| message.role == "system");
-    if role == "user" && systems.count() == 1 {
-        share_reminders(&mut texts, messages);
+    if role == "user" && is_beginning(messages, shared) {
+        if let Some(result) = messages.last_mut().filter(|last| last.role == "tool") {
+            let mut parts = split_reminders(&result.content);
+            share_reminders(&mut parts, shared);
+            result.content = parts.join(PARAGRAPH);
+        }
+        share_reminders(&mut texts, shared);
     }
     if role == "assistant" || !texts.is_empty() {
         messages.push(RequestMessage {
@@ -184,7 +230,7 @@ pub fn parse_messages_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         }
         Some(_) => return Err(incomplete()),
     }
-    let mut messages = Vec::new();
+    let (mut messages, mut shared) = (Vec::new(), Vec::new());
     if let Some(system) = take(&mut parsed, "system") {
         let texts = read_texts(system, &[]);
         let mut texts = texts.ok_or_else(|| invalid("system", "system must be text"))?;
@@ -196,10 +242,15 @@ pub fn parse_messages_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
     match take(&mut parsed, "messages") {
         Some(OrderedJson::Array(items)) if !items.is_empty() => {
             for item in items {
-                read_message(item, &later_tools, &mut messages)?;
+                read_message(item, &later_tools, &mut messages, &mut shared)?;
             }
         }
         _ => return Err(invalid("messages", "messages are required")),
+    }
+    if !shared.is_empty() {
+        shared.extend(take_notes(&mut messages[0].content));
+        shared.sort_by_key(|text| place(text));
+        messages.insert(1, RequestMessage::new("system", shared.join(PARAGRAPH)));
     }
     let fields = fields_of(parsed)?;
     let member = |field: &str, name: &str| fields.get(field)?.as_object()?.get(name);
@@ -496,10 +547,36 @@ fn a_header_that_changes_does_not_hide_the_instructions_from_the_cache() {
     }
 }
 
+#[cfg(test)]
+const ANSWER: &str = r#"{"role":"assistant","content":"d"}"#;
+
+/// What Claude Code goes on with when a conversation gets too long.
+#[cfg(test)]
+const AFTER_SUMMARY: &str =
+    "This session is being continued from a previous conversation that ran out of context.";
+
+#[cfg(test)]
+fn reminder(text: &str) -> String {
+    format!("<system-reminder>\n{text}\n</system-reminder>")
+}
+
+#[cfg(test)]
+fn user(texts: &[&str]) -> String {
+    let block = |text: &&str| format!(r#"{{"type":"text","text":{}}}"#, quoted(text));
+    let blocks = Vec::from_iter(texts.iter().map(block)).join(",");
+    format!(r#"{{"role":"user","content":[{blocks}]}}"#)
+}
+
+#[cfg(test)]
+fn result(text: &str) -> String {
+    let text = quoted(text);
+    let block = format!(r#"{{"type":"tool_result","tool_use_id":"1","content":{text}}}"#);
+    format!(r#"{{"role":"user","content":[{block}]}}"#)
+}
+
 #[test]
 fn reminders_that_the_next_conversation_has_too_join_the_instructions() {
-    let reminder = |text| format!("<system-reminder>\n{text}\n</system-reminder>");
-    let shared = [
+    let mut shared = [
         "You are powered by the model muse.",
         "Available agent types for the Agent tool",
         "The following skills are available",
@@ -513,6 +590,8 @@ fn reminders_that_the_next_conversation_has_too_join_the_instructions() {
         "SessionStart hook additional context: Use skills.",
     ]
     .map(reminder);
+    // Claude Code ends this one with a line break.
+    shared[8].push('\n');
     let own = [
         "SessionStart:startup hook success: 10:01",
         "Result of calling the Read tool",
@@ -523,12 +602,9 @@ fn reminders_that_the_next_conversation_has_too_join_the_instructions() {
     // Claude Code has another order, and the notes in its instructions.
     let sent = [&own[..2], &shared[7..], &shared[..6], &own[2..]];
     let sent = Vec::from_iter(sent.into_iter().flatten().map(String::as_str).chain(["a"]));
-    let block = |text: &&str| format!(r#"{{"type":"text","text":{}}}"#, quoted(text));
-    let blocks = Vec::from_iter(sent.iter().map(block)).join(",");
-    let message = format!(r#"{{"role":"user","content":[{blocks}]}}"#);
-    let answer = r#"{"role":"assistant","content":"d"}"#;
+    let message = user(&sent);
     let system = r##","system":"b\n\n# Memory\n\n/project/memory/\n\n# Context\n\nc""##;
-    let parsed = read(&[&message, answer, &message].join(","), system).unwrap();
+    let parsed = read(&[&message, ANSWER, &message].join(","), system).unwrap();
     assert_eq!(
         parsed.messages,
         [
@@ -541,26 +617,85 @@ fn reminders_that_the_next_conversation_has_too_join_the_instructions() {
     );
 }
 
-/// Claude Code sums up a long conversation and goes on with the next question.
 #[test]
-fn reminders_behind_a_summary_join_the_instructions_too() {
-    let summary = r#"{"role":"user","content":"b"},{"role":"assistant","content":"c"}"#;
-    let environment = "<system-reminder>\n# Environment\n</system-reminder>";
-    let blocks = format!(
-        r#"[{{"type":"text","text":{}}},{{"type":"text","text":"d"}}]"#,
-        quoted(environment)
-    );
-    let message = format!(r#"{summary},{{"role":"user","content":{blocks}}}"#);
+fn lists_before_the_question_after_a_summary_join_the_instructions() {
+    let [rules, environment] =
+        ["Codebase and user instructions", "# Environment\n/project"].map(reminder);
+    let summary = user(&[&rules, AFTER_SUMMARY]);
+    let question = user(&[&environment, "b"]);
+    let parsed = read(&[&summary, ANSWER, &question].join(","), r#","system":"a""#);
     assert_eq!(
-        read(&message, r#","system":"a""#).unwrap().messages,
+        parsed.unwrap().messages,
         [
             RequestMessage::new("system", "a"),
-            RequestMessage::new("system", environment),
+            RequestMessage::new("system", [rules, environment].join("\n\n")),
+            RequestMessage::new("user", AFTER_SUMMARY),
+            RequestMessage::new("assistant", "d"),
             RequestMessage::new("user", "b"),
-            RequestMessage::new("assistant", "c"),
-            RequestMessage::new("user", "d"),
         ]
     );
+}
+
+#[test]
+fn lists_behind_a_result_after_a_summary_join_the_instructions() {
+    let [rules, skills, environment, hook] = [
+        "Codebase and user instructions",
+        "The following skills are available",
+        "# Environment\n/project",
+        "SessionStart:compact hook success: 10:01",
+    ]
+    .map(reminder);
+    // The tool shows a file that has such reminders, too.
+    let [tools, old_skills] = [
+        "The following deferred tools are now available",
+        "The following skills are available: b",
+    ]
+    .map(reminder);
+    let found = [&*tools, &hook, "c", &old_skills].join("\n\n");
+    let sent = [&*found, &environment, &hook, &skills].join("\n\n");
+    let summary = user(&[&rules, AFTER_SUMMARY]);
+    let work = [&summary, ANSWER, &result(&sent), ANSWER, &result(&sent)].join(",");
+    let result = |text: &str| RequestMessage {
+        tool_call_id: Some(String::from("1")),
+        ..RequestMessage::new("tool", text)
+    };
+    assert_eq!(
+        read(&work, r#","system":"a""#).unwrap().messages,
+        [
+            RequestMessage::new("system", "a"),
+            RequestMessage::new("system", [skills, rules, environment].join("\n\n")),
+            RequestMessage::new("user", AFTER_SUMMARY),
+            RequestMessage::new("assistant", "d"),
+            result(&[found, hook].join("\n\n")),
+            RequestMessage::new("assistant", "d"),
+            result(&sent),
+        ]
+    );
+}
+
+#[test]
+fn lists_that_come_later_do_not_change_the_beginning() {
+    let [rules, environment, tools] = [
+        "Codebase and user instructions",
+        "# Environment\n/project",
+        "The following deferred tools are now available",
+    ]
+    .map(reminder);
+    let sent = ["b", &tools].join("\n\n");
+    // A conversation without a summary, and one whose summary came with the lists.
+    for (shared, question) in [(rules, "c"), (environment, AFTER_SUMMARY)] {
+        let work = [&user(&[&shared, question]), ANSWER, &result(&sent)].join(",");
+        let messages = read(&work, r#","system":"a""#).unwrap().messages;
+        assert_eq!(messages[1].content, shared);
+        assert_eq!(messages[2].content, question);
+        assert_eq!(messages[4].content, sent);
+    }
+    // Without instructions, there is nothing that they could join.
+    let message = user(&[&tools, "c"]);
+    let messages = read(&[&*message, &message].join(","), "").unwrap().messages;
+    let expected = [&tools, "c"].join("\n\n");
+    assert_eq!(messages.len(), 2);
+    assert!(messages.iter().all(|message| message.content == expected));
 }
 
 #[test]

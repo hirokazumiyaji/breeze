@@ -2314,6 +2314,24 @@ shorter conversations again 70 and 100 s. So 131,072 positions are better if the
 for them. The server then took 27 GB, and with a disk cache it takes [22 GB](#less-memory)
 now.
 
+**After a summary.** When the context is nearly full, Claude Code sums up the conversation and
+goes on with the summary. If this happens in the middle of its work, it sends its lists of
+agents, skills and tools again behind the result of the last tool. The server only looked for
+them in the first message, so Muse read them again. Now the server
+[takes them from there, too](../design/serving.md#messages-api). On 2026-12-29, both versions
+got three requests of a recorded session with the extensions from above. Each version began
+with an empty cache:
+
+| Request | Prompt (tokens) | Processed (tokens) | First words (s) |
+| --- | ---: | ---: | ---: |
+| First one | 18,244 | 18,244 → 18,244 | 77.9 → 78.7 |
+| After the first summary | 30,543 | 20,431 → 13,775 | 91.9 → 62.8 |
+| After the second summary | 28,060 | 16,668 → 11,228 | 74.4 → 51.2 |
+
+The rest is new: the summary, the last result, the state of Git and the output of hooks. After
+`/compact` between two questions, the lists come with the summary, and the server used them
+already.
+
 **Stopping.** After Esc in the middle of a reply, the next question used 13,440 tokens of the
 cache, and its first words came after 0.4 s.
 
