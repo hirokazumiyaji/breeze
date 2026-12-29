@@ -4,7 +4,7 @@
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread;
@@ -77,7 +77,7 @@ impl DiskCache {
 
     /// One file for each whole block of a text. A name stands for all tokens up to the end
     /// of its block, so texts share the files before their first difference.
-    fn files(&self, text: &[u32]) -> Vec<PathBuf> {
+    pub(crate) fn files(&self, text: &[u32]) -> Vec<PathBuf> {
         let mut name = self.identity;
         let paths = text.as_chunks::<BLOCK>().0.iter().map(|block| {
             let mut hasher = Sha256::new();
@@ -89,27 +89,6 @@ impl DiskCache {
             self.directory.join(hex(&name))
         });
         paths.collect()
-    }
-
-    /// Adds to the `held` tokens of a text that the KV cache has in these tiles what the
-    /// disk has of the rest. Returns how many it has then.
-    pub(crate) fn load<M: Model>(
-        &self,
-        model: &mut M,
-        tiles: &[Tile],
-        held: usize,
-        text: &[u32],
-    ) -> usize {
-        let files = self.files(text);
-        let blocks = files.iter().zip(tiles.chunks(TILES)).enumerate();
-        for (block, (file, tiles)) in blocks.skip(held / BLOCK) {
-            if !fs::read(file).is_ok_and(|saved| restore(model, tiles, &saved).is_some()) {
-                // The request replaces a damaged file.
-                let _ = fs::remove_file(file);
-                return held.max(block * BLOCK);
-            }
-        }
-        held.max(files.len() * BLOCK)
     }
 
     /// Hands over the last blocks of a text, which counts as used now. One thread writes the
@@ -203,15 +182,33 @@ impl Folder {
     }
 }
 
-/// Returns nothing if the file is damaged.
-fn restore<M: Model>(model: &mut M, tiles: &[Tile], saved: &[u8]) -> Option<()> {
-    let full = tiles.len() * model.tile_sizes()[FULL];
-    let (full, sliding) = saved.split_at_checked(full)?;
-    for (layers, saved) in [(FULL, full), (SLIDING, sliding)] {
-        let tiles = Vec::from_iter(tiles.iter().map(|tile| tile[layers]));
-        model.import_tiles(layers, &tiles, saved).ok()?;
+/// Fills the missing tiles of a text in the full layers and in the sliding ones with what
+/// its files have. Forgets the files from a damaged one on and returns false.
+pub(crate) fn load<M: Model>(
+    model: &mut M,
+    files: &mut Vec<PathBuf>,
+    tiles: &[Tile],
+    missing: &[Vec<usize>; 2],
+) -> bool {
+    let sizes = model.tile_sizes();
+    for layers in [FULL, SLIDING] {
+        for part in missing[layers].chunk_by(|a, b| a + 1 == *b && b % TILES > 0) {
+            let block = part[0] / TILES;
+            // See `Model::export_tiles`.
+            let start = layers * TILES * sizes[FULL] + part[0] % TILES * sizes[layers];
+            let mut saved = vec![0; part.len() * sizes[layers]];
+            let file = File::open(&files[block]);
+            let read = file.and_then(|file| file.read_exact_at(&mut saved, start as u64));
+            let places = Vec::from_iter(part.iter().map(|index| tiles[*index][layers]));
+            if read.is_err() || model.import_tiles(layers, &places, &saved).is_err() {
+                // The request replaces a damaged file.
+                let _ = fs::remove_file(&files[block]);
+                files.truncate(block);
+                return false;
+            }
+        }
     }
-    Some(())
+    true
 }
 
 #[cfg(test)]
@@ -441,6 +438,19 @@ mod tests {
         fs::write(file, "damaged").unwrap();
         for hit in [256, 1280] {
             assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 5)), hit);
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_nobody_can_replace_does_not_stop_a_request() {
+        let folder = folder("stays");
+        ask(&start(&folder, 100), &prompt(9, 1, 5));
+        let file = &disk(&folder, 100).files(&prompt(9, 1, 5))[1];
+        fs::remove_file(file).unwrap();
+        fs::create_dir(file).unwrap();
+        for _ in 0..2 {
+            assert_eq!(ask(&start(&folder, 100), &prompt(9, 1, 5)), 256);
         }
         fs::remove_dir_all(folder).unwrap();
     }

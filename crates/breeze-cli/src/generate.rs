@@ -11,7 +11,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::disk_cache::{BLOCK, DiskCache, TILES};
+use crate::disk_cache::{BLOCK, DiskCache, TILES, load};
 #[cfg(feature = "structured")]
 use crate::grammar::{Constraint, ConstraintError, TokenMask, forced_span_with_mask};
 #[cfg(test)]
@@ -30,7 +30,7 @@ use breeze_models::qwen4::forward::Qwen4State;
 use breeze_models::qwen4::mtp::SpeculativeState;
 use breeze_models::{Candidate, Logits, Model, ModelError, Tile};
 #[cfg(test)]
-use breeze_models::{FULL, SLIDING};
+use breeze_models::{FULL, SLIDING, SharedCache};
 
 pub(crate) const PREFILL_BATCH: usize = 512;
 pub(crate) const PROMPT_TILE: usize = 64;
@@ -142,7 +142,7 @@ pub trait StateCursor {
     fn cursor(&self) -> usize;
 
     /// Go on after `position` tokens that the KV cache has. Each of these tiles holds
-    /// the next `PROMPT_TILE` tokens of the text, see `Model::cache_tiles`.
+    /// the next `PROMPT_TILE` tokens of the text, see `Model::shared_cache`.
     fn resume(&mut self, _tiles: &[Tile], _position: usize) {}
 }
 
@@ -655,11 +655,11 @@ where
 {
     pub fn new(model: M) -> Self {
         let context = model.context_limit();
-        let shares = model.cache_tiles() > 0;
+        let cache = model.shared_cache();
         Self {
             requests: Mutex::new(Requests::new(context.div_ceil(PROMPT_TILE))),
             changed: Condvar::new(),
-            alone: (!shares).then(Mutex::default),
+            alone: cache.is_none().then(Mutex::default),
             context,
             window: model.verify_window(),
             disk: None,
@@ -675,6 +675,14 @@ where
     fn lock_model(&self) -> Result<MutexGuard<'_, M>, ModelError> {
         // A request may have panicked while it used the model.
         self.model.lock().map_err(|_| ModelError::InvalidState)
+    }
+
+    /// Lets a state go on after what the cache has of its text. One with a cache of its own
+    /// is always there.
+    fn resume(&self, state: &mut M::State, tiles: &[Tile], read: usize) {
+        if self.alone.is_none() {
+            state.resume(tiles, read);
+        }
     }
 
     /// Hands over to the disk the blocks that the model completes with these tokens of a
@@ -977,7 +985,8 @@ where
             let mut rounds = requests.gather(self.id, self.worker.window, now);
             for round in &mut rounds {
                 let read = requests.text(round.request).tokens.len();
-                round.state.resume(&requests.table(round.request), read);
+                let tiles = requests.table(round.request);
+                self.worker.resume(&mut round.state, &tiles, read);
             }
             (!rounds.is_empty()).then_some(rounds)
         };
@@ -1015,7 +1024,7 @@ where
         let (tiles, read) = self.room(end)?;
         let read = read.min(end);
         self.cached += read - state.cursor();
-        state.resume(&tiles, read);
+        self.worker.resume(state, &tiles, read);
         let ids = &ids[ids.len() - (end - read)..];
         let mut model = self.worker.lock_model()?;
         let started = Instant::now();
@@ -1033,21 +1042,33 @@ where
         self.worker.changed.notify_all();
     }
 
-    /// The state starts after what the cache has of the text.
+    /// The state starts after what the cache and the disk have of the text.
     fn start(&mut self) -> Result<M::State, ModelError> {
-        let mut state = self.worker.lock_model()?.start()?;
-        let (tiles, held) = self.room(0)?;
-        let Some(disk) = &self.worker.disk else {
-            state.resume(&tiles, held);
-            return Ok(state);
+        let worker = self.worker;
+        let mut state = worker.lock_model()?.start()?;
+        let disk = worker.disk.as_ref();
+        let mut files = disk.map_or(Vec::new(), |disk| disk.files(self.shared));
+        let (tiles, read, started) = loop {
+            self.wait(|_, _| Some(()))?;
+            // No other request may go on with a tile before it has come from the disk.
+            let mut model = worker.lock_model()?;
+            let mut requests = lock(&worker.requests);
+            let started = Instant::now();
+            let stored = files.iter().take_while(|file| file.exists()).count() * TILES;
+            let ready = requests.restore(self.id, self.shared, stored, |tiles, missing| {
+                load(&mut *model, &mut files, tiles, missing)
+            });
+            if ready {
+                let read = requests.text(self.id).tokens.len();
+                break (requests.table(self.id), read, started);
+            }
+            worker.changed.notify_all();
         };
-        let mut model = self.worker.lock_model()?;
-        let started = Instant::now();
-        let read = disk.load(&mut *model, &tiles, held, self.shared);
-        drop(model);
-        disk.save(&self.shared[..read], Vec::new());
-        state.resume(&tiles, read);
-        self.record(&self.shared[held..read], started);
+        if let Some(disk) = disk {
+            disk.save(&self.shared[..read], Vec::new());
+            self.record(&[], started);
+        }
+        worker.resume(&mut state, &tiles, read);
         Ok(state)
     }
 
@@ -1172,12 +1193,8 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
     }
 
     fn slot(&self, state: &ScriptedState, layers: usize, position: usize) -> usize {
-        if self.shares {
-            let tile = state.tiles[position / PROMPT_TILE][layers] as usize;
-            tile * PROMPT_TILE + position % PROMPT_TILE
-        } else {
-            position
-        }
+        let tile = state.tiles[position / PROMPT_TILE][layers] as usize;
+        tile * PROMPT_TILE + position % PROMPT_TILE
     }
 
     /// What the KV cache has of a text. No request may change that of another.
@@ -1237,7 +1254,11 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
     type State = ScriptedState;
 
     fn start(&mut self) -> Result<ScriptedState, ModelError> {
-        Ok(ScriptedState::default())
+        let tiles = 0..self.context.div_ceil(PROMPT_TILE) as u32;
+        Ok(ScriptedState {
+            tiles: tiles.map(|tile| [tile; 2]).collect(),
+            ..Default::default()
+        })
     }
 
     fn advance(&mut self, _: &mut ScriptedState, _: &[u32]) -> Result<Logits, ModelError> {
@@ -1325,8 +1346,11 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
         Ok(())
     }
 
-    fn cache_tiles(&self) -> usize {
-        usize::from(self.shares) * self.context.div_ceil(PROMPT_TILE)
+    fn shared_cache(&self) -> Option<SharedCache> {
+        self.shares.then(|| SharedCache {
+            tiles: self.slots.each_ref().map(|slots| slots.len() / PROMPT_TILE),
+            window: self.context,
+        })
     }
 
     fn tile_sizes(&self) -> [usize; 2] {

@@ -70,6 +70,14 @@ pub const FULL: usize = 0;
 /// The layers with a sliding window in a `Tile`.
 pub const SLIDING: usize = 1;
 
+/// The KV cache that all states of a model share.
+pub struct SharedCache {
+    /// How many tiles the full layers have, and how many the sliding ones.
+    pub tiles: [usize; 2],
+    /// How many tokens the sliding layers see.
+    pub window: usize,
+}
+
 /// How many candidates for the next token there are at most.
 pub const CANDIDATES: usize = 64;
 
@@ -207,10 +215,9 @@ pub trait Model {
         self.advance(state, ids).map(drop)
     }
 
-    /// How many tiles the KV cache has that all states share. Zero if each state
-    /// has a cache of its own.
-    fn cache_tiles(&self) -> usize {
-        0
+    /// The KV cache that all states share, unless each state has one of its own.
+    fn shared_cache(&self) -> Option<SharedCache> {
+        None
     }
 
     /// How many bytes a tile has in the full layers and in the sliding ones.
