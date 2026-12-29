@@ -47,7 +47,7 @@ enum Block {
     Result { call: String, text: String },
 }
 
-fn read_block(mut block: OrderedJson, later_tools: &[Function]) -> Option<Block> {
+fn read_block(mut block: OrderedJson, tools: &[&Function]) -> Option<Block> {
     let kind = take_text(&mut block, "type")?;
     Some(match kind.as_str() {
         "text" => Block::Text(take_text(&mut block, "text")?),
@@ -63,37 +63,37 @@ fn read_block(mut block: OrderedJson, later_tools: &[Function]) -> Option<Block>
         }
         "tool_result" => Block::Result {
             text: match take(&mut block, "content") {
-                Some(content) => read_texts(content, later_tools)?.join(PARAGRAPH),
+                Some(content) => read_texts(content, tools)?.join(PARAGRAPH),
                 None => String::new(),
             },
             call: take_text(&mut block, "tool_use_id")?,
         },
         "tool_reference" => {
             let name = take_text(&mut block, "tool_name")?;
-            let tool = later_tools.iter().find(|tool| tool.name() == name)?;
+            let tool = tools.iter().find(|tool| tool.name() == name)?;
             Block::Text(format!("<function>{}</function>", tool.render()))
         }
         _ => Block::Text(left_out(&kind)),
     })
 }
 
-fn read_blocks(content: OrderedJson, later_tools: &[Function]) -> Option<Vec<Block>> {
+fn read_blocks(content: OrderedJson, tools: &[&Function]) -> Option<Vec<Block>> {
     match content {
         OrderedJson::String(text) => Some(vec![Block::Text(text)]),
         OrderedJson::Array(blocks) => {
-            let read = |block| read_block(block, later_tools);
+            let read = |block| read_block(block, tools);
             blocks.into_iter().map(read).collect()
         }
         _ => None,
     }
 }
 
-fn read_texts(content: OrderedJson, later_tools: &[Function]) -> Option<Vec<String>> {
+fn read_texts(content: OrderedJson, tools: &[&Function]) -> Option<Vec<String>> {
     let text = |block| match block {
         Block::Text(text) => Some(text),
         _ => None,
     };
-    let blocks = read_blocks(content, later_tools)?;
+    let blocks = read_blocks(content, tools)?;
     blocks.into_iter().map(text).collect()
 }
 
@@ -162,7 +162,7 @@ fn is_beginning(messages: &[RequestMessage], shared: &[String]) -> bool {
 
 fn read_message(
     mut message: OrderedJson,
-    later_tools: &[Function],
+    tools: &[&Function],
     messages: &mut Vec<RequestMessage>,
     shared: &mut Vec<String>,
 ) -> Result<(), ApiError> {
@@ -172,7 +172,7 @@ fn read_message(
         _ => return Err(invalid("messages", "role must be user or assistant")),
     };
     let content = take(&mut message, "content");
-    let blocks = content.and_then(|content| read_blocks(content, later_tools));
+    let blocks = content.and_then(|content| read_blocks(content, tools));
     let blocks = blocks.ok_or_else(|| invalid("messages", "content must be text or blocks"))?;
     let (mut texts, mut thoughts, mut tool_calls) = (Vec::new(), Vec::new(), Vec::new());
     for block in blocks {
@@ -241,8 +241,9 @@ pub fn parse_messages_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
     }
     match take(&mut parsed, "messages") {
         Some(OrderedJson::Array(items)) if !items.is_empty() => {
+            let known = Vec::from_iter(tools.iter().chain(&later_tools));
             for item in items {
-                read_message(item, &later_tools, &mut messages, &mut shared)?;
+                read_message(item, &known, &mut messages, &mut shared)?;
             }
         }
         _ => return Err(invalid("messages", "messages are required")),
@@ -807,6 +808,9 @@ fn a_tool_that_loads_later_is_described_where_the_client_loads_it() {
         request.messages[0].content,
         r#"<function>{"name": "now", "description": "b", "parameters": {"type": "object", "additionalProperties": false}}</function>"#
     );
+    // The model may also search for a tool that it has already.
+    let known = &load("find").unwrap().messages[0].content;
+    assert!(known.starts_with(r#"<function>{"name": "find""#));
     assert_eq!(load("none").unwrap_err().param.as_deref(), Some("messages"));
 }
 

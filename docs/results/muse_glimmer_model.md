@@ -2305,7 +2305,11 @@ requests, and none of the 104 calls in the sessions and tasks of this section.
 
 **Later tools.** Claude Code loads some tools only when it needs them, among them all tools
 of MCP servers. The definition then follows the text that is already in the cache. It added
-156 tokens for a small tool of an MCP server and 518 for the tool that edits notebooks.
+156 tokens for a small tool of an MCP server and 518 for the tool that edits notebooks. After 2
+of 14 recorded summaries, Muse searched for tools such as `Bash`, which it had already. The
+server refused the result of the first search. Claude Code then gave up searching and sent the
+definitions of all 145 tools. So Muse read 41,809 tokens, which took 200 s. Now the server
+shows the definitions again. The same result needed 2,421 tokens and 11 s.
 
 **Long sessions.** With `--context 65536` and the same number in the settings, Claude Code
 summed up the conversation twice while it read four modules and took notes on them. It was
