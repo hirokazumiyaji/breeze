@@ -251,6 +251,19 @@ mod tests {
         Worker::new(model).with_disk_cache(Some(disk(folder, blocks)))
     }
 
+    /// The sliding layers see five tiles and only keep this many of 128.
+    fn forgetful(folder: &Path, places: usize) -> Server {
+        let model = ScriptedModel::new(reply as fn(&[u32], usize) -> Vec<u32>);
+        let model = model.with_sliding(places, 5 * PROMPT_TILE);
+        Worker::new(model).with_disk_cache(Some(disk(folder, 100)))
+    }
+
+    /// Asks a question of this many tokens after instructions of 62 whole tiles. The disk
+    /// has the first 60 of them.
+    fn instruct(server: &Server, question: u32, tokens: usize) -> usize {
+        ask(server, &[&[9; 4000][..], &vec![question; tokens]].concat()) / PROMPT_TILE
+    }
+
     /// Checks the reply and returns how many tokens the model did not have to read.
     fn ask(server: &Server, prompt: &[u32]) -> usize {
         let cancel = AtomicBool::new(false);
@@ -318,9 +331,10 @@ mod tests {
 
     #[test]
     fn agents_that_read_their_instructions_together_leave_no_gap() {
-        for _ in 0..10 {
+        for round in 0..10 {
             let folder = folder("together");
-            let (server, together) = (start(&folder, 100), Barrier::new(4));
+            let server = forgetful(&folder, [128, 64][round % 2]);
+            let together = Barrier::new(4);
             std::thread::scope(|scope| {
                 for question in 1..5 {
                     let (server, together) = (&server, &together);
@@ -456,6 +470,43 @@ mod tests {
     }
 
     #[test]
+    fn the_sliding_layers_get_back_what_they_have_lost() {
+        let folder = folder("window");
+        let server = forgetful(&folder, 20);
+        // After a long question the last two tiles are neither in memory nor on the disk.
+        for (question, tokens, hit) in [(1, 1000, 0), (2, 2000, 62), (3, 1000, 60), (4, 1000, 62)] {
+            assert_eq!(instruct(&server, question, tokens), hit, "{question}");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_window_is_replaced() {
+        let folder = folder("damaged-window");
+        let server = forgetful(&folder, 20);
+        assert_eq!(instruct(&server, 1, 2000), 0);
+        let file = &disk(&folder, 100).files(&[9; 4000])[14];
+        fs::write(file, "damaged").unwrap();
+        for (question, hit) in [(2, 56), (3, 62)] {
+            assert_eq!(instruct(&server, question, 1000), hit);
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_long_text_comes_back_with_the_window_at_its_end() {
+        let folder = folder("long");
+        let mut chat = Vec::from_iter(0..6000);
+        assert_eq!(ask(&forgetful(&folder, 20), &chat), 0);
+        let server = forgetful(&folder, 20);
+        assert_eq!(ask(&server, &chat), 5888);
+        // The sliding layers have not got what comes before the window.
+        chat.truncate(2000);
+        assert_eq!(ask(&server, &chat), 1792);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn another_model_does_not_use_them() {
         let folder = folder("model");
         let weights = folder.join("model/weights");
@@ -495,7 +546,15 @@ mod tests {
     #[test]
     fn random_requests_of_several_clients_match_a_model_without_a_cache() {
         let folder = folder("random");
-        let [returns, restored] = random_conversations(3, true, &|| Some(disk(&folder, 5)));
+        let [returns, restored] = random_conversations(3, [47, 47], &|| Some(disk(&folder, 5)));
+        assert!(returns > 200 && restored > 50, "{returns} {restored}");
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn random_requests_match_although_the_sliding_layers_forget() {
+        let folder = folder("forget");
+        let [returns, restored] = random_conversations(3, [94, 45], &|| Some(disk(&folder, 5)));
         assert!(returns > 200 && restored > 50, "{returns} {restored}");
         fs::remove_dir_all(folder).unwrap();
     }
@@ -516,11 +575,12 @@ mod tests {
     #[test]
     fn requests_succeed_when_the_disk_does_not_take_anything() {
         let folder = folder("full");
-        let server = start(&folder, 100);
+        let (server, forgets) = (start(&folder, 100), forgetful(&folder, 20));
         fs::remove_dir(folder.join("cache")).unwrap();
         fs::write(folder.join("cache"), "").unwrap();
-        for agent in 1..3 {
-            assert_eq!(ask(&server, &prompt(agent, 1, 5)), 0);
+        for number in 1..3 {
+            assert_eq!(ask(&server, &prompt(number, 1, 5)), 0);
+            assert_eq!(instruct(&forgets, number, 2000), 0);
         }
         assert!(DiskCache::new(folder.join("cache"), &folder.join("model"), 1).is_err());
         fs::remove_dir_all(folder).unwrap();
