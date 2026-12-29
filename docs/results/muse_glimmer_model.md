@@ -2336,6 +2336,33 @@ The rest is new: the summary, the last result, the state of Git and the output o
 `/compact` between two questions, the lists come with the summary, and the server used them
 already.
 
+**Shorter summaries.** A `PreCompact` hook can add words to the request for a summary. We asked
+for at most 900 words without code. Two summaries of a long session had taken 152 and 154 s,
+and six with these words took 49 to 81 s. But Muse then read more files again. To compare, we
+went back to the same point of a session four times and let Claude Code go on with the same
+two tasks:
+
+| | With these words | Without them |
+| --- | ---: | ---: |
+| Summary (s) | 54 and 70 | 75 and 101 |
+| Processed after it (tokens) | 73,587 and 92,726 | 46,999 and 59,063 |
+| Further summaries | 1 and 1 | 0 and 0 |
+
+So the README does not suggest such words.
+
+**Small requests.** Claude Code also asks for a title of the terminal and, about every 30 s,
+for a few words on what a subagent is doing. In a recorded session, this took 20 s. The
+settings in the README turn it off.
+
+**Twelve tasks.** We gave the same twelve requests to three sessions: explain, change, test and
+review the code of `breeze serve`. The last two sessions used the words for shorter summaries.
+We waited for 45, 50 and 59 minutes in all, not counting our own pauses. Reading took 31 to 43%
+of this, reasoning 22 to 23%, commands such as tests 11 to 17%, and summaries 5 to 11%. Most of
+the difference comes from reading. Muse chose other files each time and read between 150,000
+and 246,000 tokens. In the second session, 42,000 of 238,000 came from the refused search
+above. All three left code that passed our checks and tests, apart from one test that needs a
+shorter path of the folder.
+
 **Stopping.** After Esc in the middle of a reply, the next question used 13,440 tokens of the
 cache, and its first words came after 0.4 s.
 
