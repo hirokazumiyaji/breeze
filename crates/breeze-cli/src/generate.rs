@@ -19,7 +19,7 @@ use crate::muse_tokenizer::MUSE_EOT_ID;
 use crate::muse_tokenizer::{
     MUSE_START_ID, MuseTokenizer, MuseTokenizerError, ReplyDecoder, ReplyText, stop_token_ids,
 };
-use crate::requests::{Requests, Text};
+use crate::requests::Requests;
 use crate::sampling::{Reply, Sampling};
 #[cfg(feature = "structured")]
 use crate::speculate::{consume_forced_token, verify_constrained_candidate};
@@ -28,7 +28,9 @@ use breeze_models::muse_glimmer::forward::MuseState;
 use breeze_models::qwen4::forward::Qwen4State;
 #[cfg(feature = "structured")]
 use breeze_models::qwen4::mtp::SpeculativeState;
-use breeze_models::{Candidate, Logits, Model, ModelError};
+use breeze_models::{Candidate, Logits, Model, ModelError, Tile};
+#[cfg(test)]
+use breeze_models::{FULL, SLIDING};
 
 pub(crate) const PREFILL_BATCH: usize = 512;
 pub(crate) const PROMPT_TILE: usize = 64;
@@ -141,7 +143,7 @@ pub trait StateCursor {
 
     /// Go on after `position` tokens that the KV cache has. Each of these tiles holds
     /// the next `PROMPT_TILE` tokens of the text, see `Model::cache_tiles`.
-    fn resume(&mut self, _tiles: &[u32], _position: usize) {}
+    fn resume(&mut self, _tiles: &[Tile], _position: usize) {}
 }
 
 impl StateCursor for Qwen4State {
@@ -169,7 +171,7 @@ impl StateCursor for crate::muse_gpu::MuseGpuState {
         self.position()
     }
 
-    fn resume(&mut self, tiles: &[u32], position: usize) {
+    fn resume(&mut self, tiles: &[Tile], position: usize) {
         self.resume_at(tiles, position);
     }
 }
@@ -936,15 +938,12 @@ where
 
     /// Waits for the turn of this request and for room for a text of `end` tokens. Returns
     /// its tiles and how many of its tokens the cache has.
-    fn room(&self, end: usize) -> Result<(Vec<u32>, usize), ModelError> {
+    fn room(&self, end: usize) -> Result<(Vec<Tile>, usize), ModelError> {
         self.come_back(None);
         let room = self.wait(|requests, _| {
             // Guesses go beyond the text.
             let possible = requests.extend(self.id, self.shared, end + self.worker.window);
-            possible.then(|| {
-                let Text { tokens, tiles } = requests.text(self.id);
-                (Vec::from(&tiles[..]), tokens.len())
-            })
+            possible.then(|| (requests.table(self.id), requests.text(self.id).tokens.len()))
         })?;
         room.ok_or(ModelError::InvalidState)
     }
@@ -961,8 +960,8 @@ where
         let gather = |requests: &mut Requests<Round<M::State>>, now| {
             let mut rounds = requests.gather(self.id, self.worker.window, now);
             for round in &mut rounds {
-                let Text { tokens, tiles } = requests.text(round.request);
-                round.state.resume(tiles, tokens.len());
+                let read = requests.text(round.request).tokens.len();
+                round.state.resume(&requests.table(round.request), read);
             }
             (!rounds.is_empty()).then_some(rounds)
         };
@@ -1017,8 +1016,8 @@ where
     fn save(&self, disk: &DiskCache) -> std::io::Result<()> {
         let mut model = self.worker.lock_model().map_err(std::io::Error::other)?;
         let requests = lock(&self.worker.requests);
-        let Text { tokens, tiles } = requests.text(self.id);
-        disk.save(&mut *model, tiles, self.held, tokens)
+        let tokens = &requests.text(self.id).tokens;
+        disk.save(&mut *model, &requests.table(self.id), self.held, tokens)
     }
 
     /// The state starts after what the cache has of the text.
@@ -1079,7 +1078,7 @@ fn replies_share_a_pass_evenly() {
     ] {
         let rounds = (0..).zip(drafts).map(|(tile, draft)| {
             let mut state = ScriptedState::default();
-            state.resume(&[tile], 0);
+            state.resume(&[[tile; 2]], 0);
             model.candidates(&mut state, &[7]).unwrap();
             // Only the draft model has the right guesses if it may guess better.
             let guess = if draft { 9 } else { 0 };
@@ -1123,8 +1122,9 @@ thread_local! {
 pub(crate) struct ScriptedModel<F> {
     script: F,
     context: usize,
-    /// Tiles like those of the KV cache on the GPU.
-    slots: Vec<u32>,
+    /// Tiles like those of the KV cache on the GPU. The sliding layers hold the opposite of
+    /// each token.
+    slots: [Vec<u32>; 2],
     shares: bool,
     /// How many tokens it has read.
     read: usize,
@@ -1140,7 +1140,7 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
         Self {
             script,
             context: 0,
-            slots: Vec::new(),
+            slots: Default::default(),
             shares: true,
             read: 0,
             passes: 0,
@@ -1150,7 +1150,7 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
     }
 
     pub(crate) fn with_context(self, context: usize) -> Self {
-        let slots = vec![0; context.next_multiple_of(PROMPT_TILE)];
+        let slots = [0, !0].map(|empty| vec![empty; context.next_multiple_of(PROMPT_TILE)]);
         Self {
             context,
             slots,
@@ -1158,9 +1158,9 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
         }
     }
 
-    fn slot(&self, state: &ScriptedState, position: usize) -> usize {
+    fn slot(&self, state: &ScriptedState, layers: usize, position: usize) -> usize {
         if self.shares {
-            let tile = state.tiles[position / PROMPT_TILE] as usize;
+            let tile = state.tiles[position / PROMPT_TILE][layers] as usize;
             tile * PROMPT_TILE + position % PROMPT_TILE
         } else {
             position
@@ -1169,12 +1169,17 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
 
     /// What the KV cache has of a text. No request may change that of another.
     fn text(&self, state: &ScriptedState) -> Vec<u32> {
-        let mut text = Vec::new();
-        for position in (0..state.position).step_by(PROMPT_TILE) {
-            text.extend_from_slice(&self.slots[self.slot(state, position)..][..PROMPT_TILE]);
-        }
-        text.truncate(state.position);
+        let [text, sliding] = [FULL, SLIDING].map(|layers| {
+            let mut text = Vec::new();
+            for position in (0..state.position).step_by(PROMPT_TILE) {
+                let slot = self.slot(state, layers, position);
+                text.extend_from_slice(&self.slots[layers][slot..][..PROMPT_TILE]);
+            }
+            text.truncate(state.position);
+            text
+        });
         assert!(text.starts_with(&state.text));
+        assert!(sliding.iter().map(|id| !id).eq(text.iter().copied()));
         text
     }
 
@@ -1192,15 +1197,9 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> ScriptedModel<F> {
 }
 
 #[cfg(test)]
-fn slots_of(tiles: &[u32]) -> impl Iterator<Item = usize> {
-    let first = tiles.iter().map(|tile| *tile as usize * PROMPT_TILE);
-    first.flat_map(|first| first..first + PROMPT_TILE)
-}
-
-#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct ScriptedState {
-    tiles: Vec<u32>,
+    tiles: Vec<Tile>,
     position: usize,
     /// How many tokens the model has read for this text.
     read: usize,
@@ -1214,7 +1213,7 @@ impl StateCursor for ScriptedState {
         self.position
     }
 
-    fn resume(&mut self, tiles: &[u32], position: usize) {
+    fn resume(&mut self, tiles: &[Tile], position: usize) {
         self.tiles = Vec::from(tiles);
         self.position = position;
     }
@@ -1296,8 +1295,10 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
         }
         state.text = self.text(state);
         for id in ids {
-            let slot = self.slot(state, state.position);
-            self.slots[slot] = *id;
+            for (layers, value) in [(FULL, *id), (SLIDING, !id)] {
+                let slot = self.slot(state, layers, state.position);
+                self.slots[layers][slot] = value;
+            }
             state.position += 1;
         }
         state.text.extend_from_slice(ids);
@@ -1315,18 +1316,35 @@ impl<F: FnMut(&[u32], usize) -> Vec<u32>> Model for ScriptedModel<F> {
         usize::from(self.shares) * self.context.div_ceil(PROMPT_TILE)
     }
 
-    fn export_tiles(&mut self, tiles: &[u32]) -> Result<Vec<u8>, ModelError> {
-        let tokens = slots_of(tiles).map(|slot| self.slots[slot]);
-        Ok(tokens.flat_map(u32::to_le_bytes).collect())
+    fn tile_sizes(&self) -> [usize; 2] {
+        [PROMPT_TILE * 4; 2]
     }
 
-    fn import_tiles(&mut self, tiles: &[u32], saved: &[u8]) -> Result<(), ModelError> {
-        let tokens = saved.as_chunks::<4>().0;
-        if tokens.len() != tiles.len() * PROMPT_TILE {
+    fn export_tiles(&mut self, tiles: &[Tile]) -> Result<Vec<u8>, ModelError> {
+        let mut saved = Vec::new();
+        for (layers, slots) in self.slots.iter().enumerate() {
+            for tile in tiles {
+                let slots = &slots[tile[layers] as usize * PROMPT_TILE..][..PROMPT_TILE];
+                saved.extend(slots.iter().flat_map(|value| value.to_le_bytes()));
+            }
+        }
+        Ok(saved)
+    }
+
+    fn import_tiles(
+        &mut self,
+        layers: usize,
+        tiles: &[u32],
+        saved: &[u8],
+    ) -> Result<(), ModelError> {
+        if saved.len() != self.tile_sizes()[layers] * tiles.len() {
             return Err(ModelError::InvalidCheckpoint);
         }
-        for (slot, token) in slots_of(tiles).zip(tokens) {
-            self.slots[slot] = u32::from_le_bytes(*token);
+        let values = saved.as_chunks::<4>().0.iter();
+        let values = Vec::from_iter(values.map(|value| u32::from_le_bytes(*value)));
+        for (tile, values) in tiles.iter().zip(values.chunks(PROMPT_TILE)) {
+            let first = *tile as usize * PROMPT_TILE;
+            self.slots[layers][first..][..PROMPT_TILE].copy_from_slice(values);
         }
         Ok(())
     }

@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use breeze_models::Tile;
+
 use crate::generate::PROMPT_TILE;
 
 /// Every request can count on room for a reply of this many tokens. A longer one
@@ -112,6 +114,12 @@ impl<R> Requests<R> {
 
     pub(crate) fn text(&self, id: u64) -> &Text {
         &self.running[&id].text
+    }
+
+    /// Where the KV cache has the text of a request.
+    pub(crate) fn table(&self, id: u64) -> Vec<Tile> {
+        let tiles = self.text(id).tiles.iter();
+        tiles.map(|tile| [*tile; 2]).collect()
     }
 
     fn request(&mut self, id: u64) -> &mut Running<R> {

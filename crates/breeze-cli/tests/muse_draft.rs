@@ -8,7 +8,7 @@ use breeze_cli::generate::{StateCursor, Worker};
 use breeze_cli::muse_backend::load_muse_parts;
 use breeze_cli::muse_gguf::load_draft;
 use breeze_cli::muse_gpu::{MuseGpuModel, MuseGpuState, load_muse_gpu, load_muse_gpu_with_cache};
-use breeze_models::{Candidate, Model};
+use breeze_models::{Candidate, FULL, Model, SLIDING, Tile};
 
 const F32: u32 = 0;
 const Q4_K: u32 = 12;
@@ -263,6 +263,11 @@ fn assert_close(actual: &[f32], expected: &[f32]) {
     }
 }
 
+/// Gives the sliding layers other tiles than the rest.
+fn scattered(tiles: &[u32]) -> Vec<Tile> {
+    tiles.iter().map(|tile| [*tile, tile ^ 1]).collect()
+}
+
 /// Reads a text whose first `cached` tokens are in the KV cache. Returns the scores
 /// of the next token and the guesses of the draft model.
 fn read(
@@ -271,7 +276,7 @@ fn read(
     text: &[u32],
 ) -> (Vec<f32>, Vec<u32>) {
     let mut state = model.start().unwrap();
-    state.resume(tiles, cached);
+    state.resume(&scattered(tiles), cached);
     let (last, others) = text[cached..].split_last().unwrap();
     model.prefill(&mut state, others).unwrap();
     let logits = model.advance(&mut state, &[*last]).unwrap();
@@ -371,13 +376,19 @@ fn copied_tiles_match_cold_runs() {
     });
     let text: Vec<u32> = (0..200).map(|i| (i * 7 + i / 5) % 13).collect();
     read(&mut source, (&[0, 1, 2, 3], 0), &text[..192]);
-    let saved = source.export_tiles(&[0, 1, 2]).unwrap();
+    let saved = source.export_tiles(&scattered(&[0, 1, 2])).unwrap();
     let cold = read(&mut source, (&[0, 1, 2, 3], 192), &text);
+    let (full, sliding) = saved.split_at(3 * source.tile_sizes()[FULL]);
     for tiles in [[0, 1, 2, 3], [7, 2, 5, 0]] {
         read(&mut target, (&tiles, 0), &[1; 192]);
-        assert!(target.import_tiles(&tiles[..2], &saved).is_err());
-        target.import_tiles(&tiles[..3], &saved).unwrap();
-        assert!(target.export_tiles(&tiles[..3]).unwrap() == saved);
+        let copied = scattered(&tiles[..3]);
+        for (layers, saved) in [(FULL, full), (SLIDING, sliding)] {
+            assert_ne!(read(&mut target, (&tiles, 192), &text), cold, "{tiles:?}");
+            let tiles = Vec::from_iter(copied.iter().map(|tile| tile[layers]));
+            assert!(target.import_tiles(layers, &tiles[..2], saved).is_err());
+            target.import_tiles(layers, &tiles, saved).unwrap();
+        }
+        assert!(target.export_tiles(&copied).unwrap() == saved);
         assert_eq!(read(&mut target, (&tiles, 192), &text), cold, "{tiles:?}");
     }
     fs::remove_dir_all(&directory).unwrap();
@@ -404,7 +415,7 @@ fn texts_in_one_pass_match_passes_of_their_own() {
             let texts = texts.iter().zip(&shapes);
             let states = texts.map(|(text, (length, tiles, _))| {
                 let mut state = model.start().unwrap();
-                state.resume(tiles, 0);
+                state.resume(&scattered(tiles), 0);
                 model.prefill(&mut state, &text[..*length]).unwrap();
                 state
             });
