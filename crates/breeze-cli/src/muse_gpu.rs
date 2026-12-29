@@ -839,7 +839,7 @@ impl GpuRunner {
         lm_head: &MuseMatrix,
         final_norm: &[f32],
         capacity: usize,
-        prefix_cache: bool,
+        slots: [usize; 2],
     ) -> Result<Self, BackendError> {
         let hidden = config.hidden_size();
         let intermediate = config.intermediate_size();
@@ -1099,7 +1099,7 @@ impl GpuRunner {
                     qk_weights: &qk_weights,
                     kv_heads: num_kv_heads,
                     window,
-                    slots: kv_slots(window, capacity, prefix_cache),
+                    slots: slots[kind],
                     tiles: &shared.tiles[kind],
                     theta: config.layer_rope_theta()[index],
                 };
@@ -1236,16 +1236,6 @@ fn bind_heads(
         bind_buffers(device, &pipelines.attn_layout, &attention),
     ];
     ([keys, values], binds)
-}
-
-fn kv_slots(window: usize, capacity: usize, prefix_cache: bool) -> usize {
-    let slots = if prefix_cache {
-        capacity
-    } else {
-        // The last KV write of a batch must leave the first query's window intact.
-        capacity.min(window + PREFILL_BATCH - 1)
-    };
-    slots.next_multiple_of(PROMPT_TILE)
 }
 
 fn record_pass(
@@ -1522,6 +1512,8 @@ pub struct MuseGpuModel {
     embed: MuseMatrix,
     runner: GpuRunner,
     capacity: usize,
+    /// How many tokens the full and the sliding layers have room for.
+    slots: [usize; 2],
     prefix_cache: bool,
 }
 
@@ -1561,7 +1553,7 @@ impl MuseGpuModel {
         weights: MuseWeights,
         context: usize,
     ) -> Result<Self, BackendError> {
-        Self::with_prefix_cache(config, weights, None, context, false)
+        Self::with_prefix_cache(config, weights, None, context, None)
     }
 
     fn with_prefix_cache(
@@ -1569,9 +1561,13 @@ impl MuseGpuModel {
         weights: MuseWeights,
         draft: Option<DraftWeights>,
         context: usize,
-        prefix_cache: bool,
+        sliding: Option<usize>,
     ) -> Result<Self, BackendError> {
         let capacity = context.max(1).min(config.max_position_embeddings());
+        // The last KV write of a batch must leave the first query's window intact.
+        let ring = config.sliding_window() + PREFILL_BATCH - 1;
+        let slots = [capacity, sliding.unwrap_or(ring).min(capacity)];
+        let slots = slots.map(|slots| slots.next_multiple_of(PROMPT_TILE));
         weights.validate(&config)?;
         let MuseWeights {
             embed_tokens,
@@ -1579,24 +1575,18 @@ impl MuseGpuModel {
             final_norm,
             layers,
         } = weights;
-        let mut runner = GpuRunner::new(
-            &config,
-            layers,
-            &lm_head,
-            &final_norm,
-            capacity,
-            prefix_cache,
-        )?;
+        let mut runner = GpuRunner::new(&config, layers, &lm_head, &final_norm, capacity, slots)?;
         if let Some(weights) = draft {
-            let slots = kv_slots(config.sliding_window(), capacity, prefix_cache);
-            runner.draft = Some(DraftGpu::new(&runner, &config, weights, slots)?);
+            let draft = DraftGpu::new(&runner, &config, weights, slots[SLIDING])?;
+            runner.draft = Some(draft);
         }
         Ok(Self {
             config,
             embed: embed_tokens,
             runner,
             capacity,
-            prefix_cache,
+            slots,
+            prefix_cache: sliding.is_some(),
         })
     }
 
@@ -1684,7 +1674,7 @@ impl MuseGpuModel {
         layers: usize,
         tiles: impl Iterator<Item = u32>,
     ) -> impl Iterator<Item = (&wgpu::Buffer, u64, u64)> {
-        let count = self.capacity.div_ceil(PROMPT_TILE) as u64;
+        let count = (self.slots[layers] / PROMPT_TILE) as u64;
         tiles.flat_map(move |tile| {
             let caches = self.runner.caches(layers);
             caches.map(move |cache| {
@@ -1815,7 +1805,7 @@ impl Model for MuseGpuModel {
 
     fn shared_cache(&self) -> Option<SharedCache> {
         self.prefix_cache.then(|| SharedCache {
-            tiles: [self.capacity.div_ceil(PROMPT_TILE); 2],
+            tiles: self.slots.map(|slots| slots / PROMPT_TILE),
             window: self.config.sliding_window(),
         })
     }
@@ -1895,13 +1885,14 @@ pub fn load_muse_gpu(
     directory: &std::path::Path,
     context: usize,
 ) -> Result<LoadedMuseGpu, BackendError> {
-    load_muse_gpu_with_cache(directory, context, false)
+    load_muse_gpu_with_cache(directory, context, None)
 }
 
+/// Lets all texts share the KV cache, whose sliding layers have room for this many tokens.
 pub fn load_muse_gpu_with_cache(
     directory: &std::path::Path,
     context: usize,
-    prefix_cache: bool,
+    sliding: Option<usize>,
 ) -> Result<LoadedMuseGpu, BackendError> {
     let LoadedMuseParts {
         config,
@@ -1909,7 +1900,7 @@ pub fn load_muse_gpu_with_cache(
         tokenizer,
     } = load_muse_parts(directory)?;
     let draft = load_draft(directory, &config)?;
-    let mut model = MuseGpuModel::with_prefix_cache(config, weights, draft, context, prefix_cache)?;
+    let mut model = MuseGpuModel::with_prefix_cache(config, weights, draft, context, sliding)?;
     model.warmup()?;
     Ok(LoadedMuseGpu { model, tokenizer })
 }

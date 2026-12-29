@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+use breeze_cli::disk_cache::DiskCache;
 use breeze_cli::generate::{StateCursor, Worker};
 use breeze_cli::muse_backend::load_muse_parts;
 use breeze_cli::muse_gguf::load_draft;
@@ -294,7 +295,7 @@ fn conversations_in_scattered_tiles_match_cold_runs() {
         (0..256).map(token).collect()
     });
     for directory in [&portable, &native] {
-        let mut model = load_muse_gpu_with_cache(directory, 500, true)
+        let mut model = load_muse_gpu_with_cache(directory, 500, Some(500))
             .unwrap()
             .model;
         let ordered = [0, 1, 2, 3, 4];
@@ -325,7 +326,7 @@ fn a_text_goes_on_inside_a_tile() {
     let text: Vec<u32> = (0..400).map(|i| (i * 7 + i / 5) % 13).collect();
     let tiles = [6, 2, 0, 5, 1, 4, 3];
     for directory in [&portable, &native] {
-        let loaded = load_muse_gpu_with_cache(directory, 500, true);
+        let loaded = load_muse_gpu_with_cache(directory, 500, Some(500));
         let mut model = loaded.unwrap().model;
         let cold = read(&mut model, (&tiles, 0), &text);
         for cached in [1, 37, 63, 65, 100, 191, 330] {
@@ -351,7 +352,7 @@ fn a_model_that_was_kept_ready_goes_on_as_before() {
     let text: Vec<u32> = (0..200).map(|i| (i * 7 + i / 5) % 13).collect();
     let tiles = [0, 1, 2, 3];
     for directory in [&portable, &native] {
-        let loaded = load_muse_gpu_with_cache(directory, 500, true);
+        let loaded = load_muse_gpu_with_cache(directory, 500, Some(500));
         let mut model = loaded.unwrap().model;
         let [expected, actual] = [false, true].map(|touch| {
             read(&mut model, (&tiles, 0), &text[..128]);
@@ -365,13 +366,36 @@ fn a_model_that_was_kept_ready_goes_on_as_before() {
     fs::remove_dir_all(&native).unwrap();
 }
 
-/// The KV cache has eight tiles. Some layers only look back 64 tokens.
+/// The sliding layers look back 64 tokens. They have seven tiles, but only three places.
+#[test]
+fn sliding_layers_use_their_places_again() {
+    let directory = tiny_model("places");
+    write_draft(&directory, 13);
+    let text: Vec<u32> = (0..400).map(|i| (i * 7 + i / 5) % 13).collect();
+    let [expected, actual] = [(500, 8), (192, 3)].map(|(sliding, places)| {
+        let loaded = load_muse_gpu_with_cache(&directory, 500, Some(sliding));
+        let mut model = loaded.unwrap().model;
+        assert_eq!(model.shared_cache().unwrap().tiles, [8, places as usize]);
+        let mut state = model.start().unwrap();
+        state.resume(&Vec::from_iter((0..7).map(|tile| [tile, tile % places])), 0);
+        for batch in text.chunks(128) {
+            model.prefill(&mut state, batch).unwrap();
+        }
+        let logits = model.advance(&mut state, &[7]).unwrap();
+        (Vec::from(logits.values()), draft(&mut model, &state))
+    });
+    assert_eq!(actual, expected);
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// The full layers have eight tiles, and those of the target that only look back 64 tokens
+/// have seven.
 #[test]
 fn copied_tiles_match_cold_runs() {
     let directory = tiny_model("copy");
     write_draft(&directory, 13);
-    let [mut source, mut target] = [(); 2].map(|()| {
-        let loaded = load_muse_gpu_with_cache(&directory, 500, true);
+    let [mut source, mut target] = [500, 448].map(|sliding| {
+        let loaded = load_muse_gpu_with_cache(&directory, 500, Some(sliding));
         loaded.unwrap().model
     });
     let text: Vec<u32> = (0..200).map(|i| (i * 7 + i / 5) % 13).collect();
@@ -410,7 +434,7 @@ fn texts_in_one_pass_match_passes_of_their_own() {
     ];
     for directory in [&portable, &native] {
         let [(mut together, mut states), (mut alone, mut expected_states)] = [(); 2].map(|()| {
-            let loaded = load_muse_gpu_with_cache(directory, 768, true);
+            let loaded = load_muse_gpu_with_cache(directory, 768, Some(768));
             let mut model = loaded.unwrap().model;
             let texts = texts.iter().zip(&shapes);
             let states = texts.map(|(text, (length, tiles, _))| {
@@ -462,21 +486,53 @@ fn turns_of_several_conversations_match_cold_runs() {
     let directory = tiny_model("turns");
     write_draft(&directory, 13);
     let cancel = AtomicBool::new(false);
-    let [cached, cold] = [true, false].map(|prefix_cache| {
-        let loaded = load_muse_gpu_with_cache(&directory, 1000, prefix_cache);
+    // The sliding layers of the second one only have room for the end of each chat.
+    let [complete, forgetful, cold] = [Some(2000), Some(1152), None].map(|sliding| {
+        let loaded = load_muse_gpu_with_cache(&directory, 2000, sliding);
         Worker::new(loaded.unwrap().model)
     });
     let mut chats: [Vec<u32>; 3] =
-        [7, 5, 3].map(|step| (0..90).map(|i| (i * step + i / 5) % 13).collect());
+        [7, 5, 3].map(|step| (0..400).map(|i| (i * step + i / 5) % 13).collect());
     for turn in 0..9 {
         let chat = &mut chats[turn % 3];
         chat.extend([1, 2, turn as u32]);
-        let (out, timings) = cached
-            .run_stream(chat, 40, &[], &cancel, &mut |_| true)
-            .unwrap();
-        assert_eq!(timings.cached_prompt_tokens > 0, turn >= 3);
-        assert_eq!(out.tokens, cold.run(chat, 40, &[], &cancel).unwrap().tokens);
-        chat.extend(out.tokens);
+        let expected = cold.run(chat, 40, &[], &cancel).unwrap().tokens;
+        for worker in [&complete, &forgetful] {
+            let (out, timings) = worker
+                .run_stream(chat, 40, &[], &cancel, &mut |_| true)
+                .unwrap();
+            assert_eq!(timings.cached_prompt_tokens > 0, turn >= 3);
+            assert_eq!(out.tokens, expected);
+        }
+        chat.extend(expected);
+    }
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// The sliding layers only have room for the last 12 of 20 tiles.
+#[test]
+fn what_the_layers_have_lost_comes_back_from_the_disk() {
+    let directory = tiny_model("disk");
+    write_draft(&directory, 13);
+    let cancel = AtomicBool::new(false);
+    let start = |sliding| {
+        let loaded = load_muse_gpu_with_cache(&directory, 2000, sliding);
+        // A hidden folder does not count as a part of the model.
+        let disk = DiskCache::new(directory.join(".cache"), &directory, 1 << 30);
+        Worker::new(loaded.unwrap().model).with_disk_cache(sliding.map(|_| disk.unwrap()))
+    };
+    let cold = start(None);
+    let text: Vec<u32> = (0..1200).map(|i| (i * 7 + i / 5) % 13).collect();
+    for cached in [0, 1024] {
+        let worker = start(Some(768));
+        for (tokens, cached) in [(1200, cached), (300, 256), (700, 512)] {
+            let prompt = [&text[..tokens], &[1, 2, 3]].concat();
+            let expected = cold.run(&prompt, 40, &[], &cancel).unwrap().tokens;
+            let result = worker.run_stream(&prompt, 40, &[], &cancel, &mut |_| true);
+            let (out, timings) = result.unwrap();
+            assert_eq!(timings.cached_prompt_tokens, cached, "{tokens}");
+            assert_eq!(out.tokens, expected, "{tokens}");
+        }
     }
     fs::remove_dir_all(&directory).unwrap();
 }
@@ -487,8 +543,8 @@ fn requests_at_the_same_time_match_cold_runs() {
     let directory = tiny_model("together");
     write_draft(&directory, 13);
     let cancel = AtomicBool::new(false);
-    let [shared, cold] = [true, false].map(|prefix_cache| {
-        let loaded = load_muse_gpu_with_cache(&directory, 1500, prefix_cache);
+    let [shared, cold] = [Some(1500), None].map(|sliding| {
+        let loaded = load_muse_gpu_with_cache(&directory, 1500, sliding);
         Worker::new(loaded.unwrap().model)
     });
     std::thread::scope(|scope| {

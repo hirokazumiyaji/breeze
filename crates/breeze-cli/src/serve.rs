@@ -1099,6 +1099,21 @@ fn start_muse_server(
     }
 }
 
+/// How many tokens of all conversations the sliding layers keep. They only see the end of
+/// each one. A disk with room for a whole context returns what they need again.
+#[cfg(target_os = "macos")]
+fn sliding_tokens(context: usize, disk_limit: Option<u64>) -> usize {
+    // What Muse Glimmer 1.5 30B caches for one token.
+    const TOKEN_BYTES: u64 = 72 << 10;
+    // Nine requests at once need up to 24,192. The rest saves reads from the disk.
+    const SLIDING_TOKENS: usize = 32_768;
+    if disk_limit.is_some_and(|limit| limit >= context as u64 * TOKEN_BYTES) {
+        context.min(SLIDING_TOKENS)
+    } else {
+        context
+    }
+}
+
 pub fn run_cli(args: &[String]) -> i32 {
     let mut filtered = Vec::new();
     let mut uds: Option<PathBuf> = None;
@@ -1279,10 +1294,11 @@ pub fn run_cli(args: &[String]) -> i32 {
                         return 1;
                     }
                 };
+                let sliding = sliding_tokens(arguments.context, disk_limit);
                 match crate::muse_gpu::load_muse_gpu_with_cache(
                     &arguments.model,
                     arguments.context,
-                    arguments.prefix_cache,
+                    arguments.prefix_cache.then_some(sliding),
                 ) {
                     Ok(loaded) => {
                         return start_muse_server(
@@ -1355,6 +1371,22 @@ pub fn run_cli(args: &[String]) -> i32 {
             eprintln!("{error}");
             1
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_sliding_layers_forget_if_the_disk_can_keep_a_whole_context() {
+    const G: u64 = 1 << 30;
+    for (context, disk_limit, tokens) in [
+        (131_072, Some(20 * G), 32_768),
+        (131_072, Some(9 * G), 32_768),
+        (131_072, Some(9 * G - 1), 131_072),
+        (131_072, None, 131_072),
+        (16_384, Some(20 * G), 16_384),
+    ] {
+        let actual = sliding_tokens(context, disk_limit);
+        assert_eq!(actual, tokens, "{context} {disk_limit:?}");
     }
 }
 

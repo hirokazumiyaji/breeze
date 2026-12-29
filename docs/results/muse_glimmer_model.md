@@ -1700,7 +1700,7 @@ Ctrl-C ends it at once.
 ### After a pause
 
 macOS takes memory away from the GPU about a second after its last work. The weights and
-the KV cache are 25 GiB with 131,072 positions, and the next request had to wait until they
+the KV cache were 25 GiB with 131,072 positions, and the next request had to wait until they
 were ready again. People take longer than a second for almost every question, and so do
 some tools of agents.
 
@@ -1837,10 +1837,10 @@ files that were not used for the longest time go first, and the end of a convers
 before its start.
 
 **Limit.** A thousand tokens take 74 MB. So 20 GiB have room for 290,000 tokens, such as ten
-conversations of 40,000 with the same instructions. The KV cache in memory takes 9 GiB with
-131,072 positions. With a limit below that, conversations can fit into the memory but not on
-the disk. They would replace each other there in every request, so the worker does not
-write what follows a missing file.
+conversations of 40,000 with the same instructions. A context of 131,072 positions takes
+9 GiB. With a limit below that, conversations can fit into the memory but not on the disk.
+They would replace each other there in every request, so the worker does not write what
+follows a missing file.
 
 **Going on.** On 2026-12-28, Claude Code and Codex explained a function in `configparser.py`.
 Then the server was started again, and `claude --continue` and `codex exec resume` asked one
@@ -1892,6 +1892,59 @@ names of the test folders do.
 those would take less than half the space, but a conversation could only go on at its end, and
 sessions would not share their instructions. Commands to save and restore need clients that
 send them.
+
+### Less memory
+
+39 of the 52 layers and the draft model only see the last 2,048 tokens of a text. They used
+to keep all of it like the other layers, because the next prompt may go on from any place.
+This took 82% of the KV cache.
+
+Now a [disk cache](#conversations-on-disk) keeps these places. In memory, the 39 layers and
+the draft model have room for 32,768 tokens of all conversations together. Every request
+keeps what it needs for its next tokens. What was not used for the longest time makes room for
+others, and comes back from the files when a prompt goes on there. This needs a limit with
+room for a whole context, which takes 72 KiB per position. With less or without a disk cache,
+all layers keep everything as before. If the disk is full and takes no more files, the model
+reads again what had to make room.
+
+| Positions | KV cache with the draft model, before (GiB) | After (GiB) |
+| ---: | ---: | ---: |
+| 32,768 | 2.25 | 2.25 |
+| 65,536 | 4.50 | 2.66 |
+| 131,072 | 9.00 | 3.47 |
+
+**Same replies.** On the night of 2026-12-28, both builds read four conversations of 9,300
+tokens and one of 35,600. They went on with most of them, went back to earlier places in the
+long one, and asked again after a restart. All 16 replies were the same at a temperature of 0.
+Then the recorded requests of a session of Claude Code and one of Codex came in turns. In two
+runs each, both builds read the same 37,688 of 290,553 tokens and gave the same 19 replies.
+
+**Memory.** While they read the conversations of 9,300 tokens, the wired memory of the Mac was
+27.8 GiB with the old build and 22.3 GiB with the new one. Other programs had 3 GiB of it.
+
+**Times.** On AC power and next to other programs, with 131,072 positions:
+
+| First words of the reply to the next question | Before (s) | After (s) |
+| --- | ---: | ---: |
+| 9,300 tokens | 0.22 | 0.22 |
+| The same after 36,000 tokens of other conversations | 0.22 | 1.19 |
+| 9,300 tokens, after a restart | 1.3 to 1.8 | 1.2 to 1.6 |
+| 35,800 tokens, after a restart | 2.9 | 1.6 |
+
+In the second row, the end of the conversation had made room for others. Only whole files come
+back, so the model read 181 instead of 17 tokens. Its reply was the same. After a restart,
+the 39 layers and the draft model only need the last 2,048 tokens. So the server loads 3.25
+instead of 18 MiB from every file before these.
+
+New prompts and replies are as fast as before. Apart from the first run of each, both builds
+read 3,900 tokens at 256 to 258 tokens/s. The recorded requests took 179 s with the new build
+and 181 s with the old one. This was after a minute of rest. Without it, the second build took
+213 s instead of the 189 s of the first one, probably because the Mac was hot.
+
+**Reading again.** A simulation replayed 2,659 recorded requests of coding agents with a limit
+of 20 GiB on the disk. No request had to read more than 252 additional tokens. All of them
+together read 0.2% more in the recorded order, and 1.1% more when eight conversations took
+turns.
 
 ### Several requests at once
 
@@ -2258,7 +2311,8 @@ of MCP servers. The definition then follows the text that is already in the cach
 summed up the conversation twice while it read four modules and took notes on them. It was
 ready after 392 s, and the notes are right. The summaries took 43 and 46 s, and reading the
 shorter conversations again 70 and 100 s. So 131,072 positions are better if there is memory
-for them. The server then took 27 GB.
+for them. The server then took 27 GB, and with a disk cache it takes [22 GB](#less-memory)
+now.
 
 **Stopping.** After Esc in the middle of a reply, the next question used 13,440 tokens of the
 cache, and its first words came after 0.4 s.
