@@ -1,3 +1,5 @@
+use std::fs;
+
 use breeze_core::quant::{f16_to_f32, f32_to_f16};
 
 use super::super::{f32_bytes, open_gpu};
@@ -341,5 +343,212 @@ fn a_layer_matches_the_cpu() {
             let difference = (actual - expected).abs();
             assert!(difference < 1e-2, "{x} {y}: {actual} vs {expected}");
         }
+    }
+}
+
+/// The tensors of a GGUF file.
+#[derive(Default)]
+struct Tensors {
+    count: u32,
+    headers: Vec<u8>,
+    data: Vec<u8>,
+}
+
+fn add_words(file: &mut Vec<u8>, words: &[u32]) {
+    file.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+}
+
+fn add_name(file: &mut Vec<u8>, name: &str) {
+    add_words(file, &[name.len() as u32, 0]);
+    file.extend(name.as_bytes());
+}
+
+impl Tensors {
+    fn add(&mut self, name: &str, kind: u32, [columns, rows]: [usize; 2], bytes: &[u8]) {
+        self.count += 1;
+        add_name(&mut self.headers, name);
+        let start = self.data.len() as u32;
+        let shape = [2, columns as u32, 0, rows as u32, 0];
+        add_words(&mut self.headers, &shape);
+        add_words(&mut self.headers, &[kind, start, 0]);
+        self.data.extend(bytes);
+    }
+
+    fn add_values(&mut self, name: &str, values: &[f32]) {
+        self.add(name, 0, [values.len(), 1], &f32_bytes(values));
+    }
+
+    fn add_norm(&mut self, name: &str, factors: &[f32]) {
+        let (scales, biases) = factors.split_at(HIDDEN);
+        self.add_values(&format!("{name}.weight"), scales);
+        self.add_values(&format!("{name}.bias"), biases);
+    }
+
+    fn add_matrix(&mut self, name: &str, dense: &Dense) {
+        let name = format!("{name}.weight");
+        match dense.weights {
+            Weights::Half => {
+                // The random values have so few digits that BF16 holds them as well.
+                let halves = dense.bytes.as_chunks::<2>().0.iter();
+                let values = halves.map(|&half| f16_to_f32(u16::from_le_bytes(half)));
+                let bytes = values.flat_map(|value| ((value.to_bits() >> 16) as u16).to_le_bytes());
+                self.add(&name, 30, dense.shape, &Vec::from_iter(bytes));
+            }
+            Weights::Q4_1 => self.add(&name, 3, dense.shape, &dense.bytes),
+            Weights::Q8_0 => self.add(&name, 8, dense.shape, &dense.bytes),
+        }
+    }
+
+    fn write(&self, path: &Path, numbers: &[(&str, u32)]) {
+        let mut file = Vec::from(b"GGUF");
+        add_words(&mut file, &[3, self.count, 0, numbers.len() as u32, 0]);
+        for (name, number) in numbers {
+            add_name(&mut file, name);
+            add_words(&mut file, &[4, *number]);
+        }
+        file.extend(&self.headers);
+        file.resize(file.len().next_multiple_of(32), 0);
+        file.extend(&self.data);
+        fs::write(path, file).unwrap();
+    }
+}
+
+/// The whole encoder without tiles.
+struct DenseVision {
+    /// One for each of two frames. A picture shows both the same.
+    patches: [Vec<f32>; 2],
+    positions: Vec<f32>,
+    norms: [Vec<f32>; 2],
+    layers: Vec<DenseLayer>,
+    adapter: [Dense; 3],
+}
+
+impl DenseVision {
+    fn random(layers: usize, wide: usize, random: &mut impl FnMut() -> u8) -> Self {
+        let adapter = [[4 * HIDDEN, 256], [256, 256], [256, 64]];
+        Self {
+            patches: [(); 2].map(|()| random_values(588 * HIDDEN, 1.0 / 2048.0, random)),
+            positions: random_values(32 * 32 * HIDDEN, 1.0 / 128.0, random),
+            norms: [(); 2].map(|()| random_values(2 * HIDDEN, 1.0 / 128.0, random)),
+            layers: Vec::from_iter((0..layers).map(|_| DenseLayer::random(wide, random))),
+            adapter: adapter.map(|shape| Dense {
+                bias: vec![0.0; shape[1]],
+                ..Dense::random(Weights::Half, shape, random)
+            }),
+        }
+    }
+
+    fn tensors(&self) -> Tensors {
+        let mut tensors = Tensors::default();
+        tensors.add_values("v.patch_embd.weight", &self.patches[0]);
+        tensors.add_values("v.patch_embd.weight.1", &self.patches[1]);
+        tensors.add_values("v.position_embd.weight", &self.positions);
+        tensors.add_norm("v.pre_ln", &self.norms[0]);
+        tensors.add_norm("v.post_ln", &self.norms[1]);
+        for (index, layer) in self.layers.iter().enumerate() {
+            let [q, k, v] = &layer.qkv;
+            let matrices = [
+                ("attn_q", q),
+                ("attn_k", k),
+                ("attn_v", v),
+                ("attn_out", &layer.out),
+                ("ffn_up", &layer.up),
+                ("ffn_down", &layer.down),
+            ];
+            for (name, dense) in matrices {
+                let name = format!("v.blk.{index}.{name}");
+                tensors.add_matrix(&name, dense);
+                tensors.add_values(&format!("{name}.bias"), &dense.bias);
+            }
+            tensors.add_norm(&format!("v.blk.{index}.ln1"), &layer.norms[0]);
+            tensors.add_norm(&format!("v.blk.{index}.ln2"), &layer.norms[1]);
+        }
+        for (index, dense) in self.adapter.iter().enumerate() {
+            tensors.add_matrix(&format!("mm.{index}"), dense);
+        }
+        tensors
+    }
+
+    /// The channels of the 32 by 32 positions, stretched over the picture.
+    fn position(&self, [x, y]: [usize; 2], [columns, rows]: [usize; 2]) -> Vec<f32> {
+        let between = |place: usize, count: usize| {
+            let at = (place as f32 + 0.5) * 32.0 / count as f32 - 0.5;
+            let at = at.clamp(0.0, 31.0);
+            (at as usize, (at as usize + 1).min(31), at.fract())
+        };
+        let (left, right, across) = between(x, columns);
+        let (top, bottom, down) = between(y, rows);
+        let at = |row: usize, column: usize| &self.positions[(row * 32 + column) * HIDDEN..];
+        let mix = |a: f32, b: f32, share: f32| a * (1.0 - share) + b * share;
+        let channels = (0..HIDDEN).map(|channel| {
+            let [above, below] = [top, bottom]
+                .map(|row| mix(at(row, left)[channel], at(row, right)[channel], across));
+            mix(above, below, down)
+        });
+        channels.collect()
+    }
+
+    fn apply(&self, pixels: &[u8], [columns, rows]: [usize; 2]) -> Vec<f32> {
+        let places = Vec::from_iter((0..columns * rows).map(|i| [i % columns, i / columns]));
+        let mut hidden = Vec::new();
+        for &[x, y] in &places {
+            let inputs = Vec::from_iter((0..588).map(|i| {
+                let (color, row, column) = (i / 196, i / 14 % 14, i % 14);
+                let pixel = (y * 14 + row) * columns * 14 + x * 14 + column;
+                f32::from(pixels[pixel * 3 + color]) / 127.5 - 1.0
+            }));
+            let position = self.position([x, y], [columns, rows]);
+            hidden.extend(position.iter().enumerate().map(|(channel, position)| {
+                let frames = self.patches.iter();
+                let frames = frames.map(|frame| dot(&frame[channel * 588..][..588], &inputs));
+                position + frames.sum::<f32>()
+            }));
+        }
+        let mut hidden = normalize(&hidden, &self.norms[0]);
+        for (index, layer) in self.layers.iter().enumerate() {
+            let everywhere = index % 4 == 3 || index + 1 == self.layers.len();
+            layer.apply(&mut hidden, &places, everywhere);
+        }
+        let hidden = normalize(&hidden, &self.norms[1]);
+        let mut joined = Vec::new();
+        for y in (0..rows).step_by(2) {
+            for x in (0..columns).step_by(2) {
+                let patches = [[x, y], [x + 1, y], [x, y + 1], [x + 1, y + 1]];
+                let patches = patches.map(|[x, y]| &hidden[(y * columns + x) * HIDDEN..]);
+                joined.extend((0..HIDDEN).flat_map(|i| patches.map(|patch| patch[i])));
+            }
+        }
+        let [first, second, last] = &self.adapter;
+        let joined = Vec::from_iter(first.apply(&joined).into_iter().map(gelu));
+        let joined = Vec::from_iter(second.apply(&joined).into_iter().map(gelu));
+        last.apply(&joined)
+    }
+}
+
+#[test]
+fn a_picture_from_a_file_matches_the_cpu() {
+    let mut random = random(29);
+    let dense = DenseVision::random(5, 128, &mut random);
+    let name = format!("breeze-vision-{}.gguf", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let numbers = [
+        ("clip.vision.block_count", 5),
+        ("clip.vision.feed_forward_length", 128),
+    ];
+    dense.tensors().write(&path, &numbers);
+    let vision = Vision::load(&path, 64);
+    let other_width = Vision::load(&path, 128);
+    fs::remove_file(&path).unwrap();
+    assert!(other_width.is_err());
+
+    let tokens = [17, 2];
+    let patches = tokens.map(|count| 2 * count);
+    let size = patches[0] * patches[1] * 14 * 14 * 3;
+    let pixels = Vec::from_iter((0..size).map(|_| random()));
+    let expected = dense.apply(&pixels, patches);
+    let actual = vision.unwrap().encode(&pixels, tokens).unwrap();
+    assert_eq!(actual.len(), expected.len());
+    for (actual, expected) in actual.iter().zip(&expected) {
+        assert!((actual - expected).abs() < 1e-3, "{actual} vs {expected}");
     }
 }
