@@ -13,7 +13,7 @@ path = "src/main.rs"
 [features]
 default = []
 structured = []
-serve = ["structured"]
+serve = ["structured", "dep:zune-jpeg", "dep:zune-png"]
 
 [dependencies]
 breeze-core = { workspace = true }
@@ -35,6 +35,14 @@ tokenizers = { version = "1.0.0", default-features = false, features = [
     "regex",
     "convert",
 ] }
+# Decoders for the pictures in requests, only for `serve`. The standard library
+# has none, and Inflate and progressive JPEG would take thousands of lines.
+zune-jpeg = { version = "0.5.19", default-features = false, features = [
+    "std",
+], optional = true }
+zune-png = { version = "0.5.4", default-features = false, features = [
+    "std",
+], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 breeze-msl = { workspace = true }
