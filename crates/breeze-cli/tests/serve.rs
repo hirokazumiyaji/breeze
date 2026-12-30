@@ -853,6 +853,7 @@ fn full_queue_returns_429_and_cancel_releases_worker() {
         stream: true,
         token_limit_field: "max_tokens",
         may_fill_context: false,
+        may_miss_pictures: false,
         temperature: None,
         top_p: None,
         reasoning_effort: None,

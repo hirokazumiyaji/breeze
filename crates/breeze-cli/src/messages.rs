@@ -1,8 +1,10 @@
 //! The Messages API, which Claude Code uses.
 
+use std::mem;
+
 use crate::api::{
-    ApiError, ChatRequest, PARAGRAPH, RequestMessage, ResponseToolCall, fields_of, flag, invalid,
-    left_out, number, positive, quoted, read_body, take, take_text,
+    ApiError, ChatRequest, PARAGRAPH, Part, RequestMessage, ResponseToolCall, fields_of, flag,
+    invalid, number, positive, quoted, read_body, take, take_any, take_text, unknown,
 };
 use crate::json::{JsonValue, OrderedJson};
 use crate::muse_tools::Function;
@@ -41,16 +43,21 @@ const SHARED: [&str; 11] = [
 
 /// A part of a message.
 enum Block {
-    Text(String),
+    Part(Part),
     Thinking(String),
     Call(ResponseToolCall),
-    Result { call: String, text: String },
+    Result { call: String, parts: Vec<Part> },
 }
 
 fn read_block(mut block: OrderedJson, tools: &[&Function]) -> Option<Block> {
     let kind = take_text(&mut block, "type")?;
     Some(match kind.as_str() {
-        "text" => Block::Text(take_text(&mut block, "text")?),
+        "text" => Block::Part(Part::Text(take_text(&mut block, "text")?)),
+        "image" => {
+            let mut source = take(&mut block, "source")?;
+            let data = take_any(&mut source, &["data", "url", "file_id"])?;
+            Block::Part(Part::Picture(data))
+        }
         "thinking" => Block::Thinking(take_text(&mut block, "thinking")?),
         "tool_use" => {
             let mut arguments = String::new();
@@ -62,24 +69,25 @@ fn read_block(mut block: OrderedJson, tools: &[&Function]) -> Option<Block> {
             })
         }
         "tool_result" => Block::Result {
-            text: match take(&mut block, "content") {
-                Some(content) => read_texts(content, tools)?.join(PARAGRAPH),
-                None => String::new(),
+            parts: match take(&mut block, "content") {
+                Some(content) => read_parts(content, tools)?,
+                None => Vec::new(),
             },
             call: take_text(&mut block, "tool_use_id")?,
         },
         "tool_reference" => {
             let name = take_text(&mut block, "tool_name")?;
             let tool = tools.iter().find(|tool| tool.name() == name)?;
-            Block::Text(format!("<function>{}</function>", tool.render()))
+            let text = format!("<function>{}</function>", tool.render());
+            Block::Part(Part::Text(text))
         }
-        _ => Block::Text(left_out(&kind)),
+        _ => Block::Part(unknown(&kind)),
     })
 }
 
 fn read_blocks(content: OrderedJson, tools: &[&Function]) -> Option<Vec<Block>> {
     match content {
-        OrderedJson::String(text) => Some(vec![Block::Text(text)]),
+        OrderedJson::String(text) => Some(vec![Block::Part(Part::Text(text))]),
         OrderedJson::Array(blocks) => {
             let read = |block| read_block(block, tools);
             blocks.into_iter().map(read).collect()
@@ -88,13 +96,13 @@ fn read_blocks(content: OrderedJson, tools: &[&Function]) -> Option<Vec<Block>> 
     }
 }
 
-fn read_texts(content: OrderedJson, tools: &[&Function]) -> Option<Vec<String>> {
-    let text = |block| match block {
-        Block::Text(text) => Some(text),
+fn read_parts(content: OrderedJson, tools: &[&Function]) -> Option<Vec<Part>> {
+    let part = |block| match block {
+        Block::Part(part) => Some(part),
         _ => None,
     };
     let blocks = read_blocks(content, tools)?;
-    blocks.into_iter().map(text).collect()
+    blocks.into_iter().map(part).collect()
 }
 
 /// Takes out the section that names the folder for notes on the project, as a reminder.
@@ -119,7 +127,7 @@ fn place(text: &str) -> Option<usize> {
 }
 
 /// The result of a tool and the reminders that Claude Code has put behind it.
-fn split_reminders(mut text: &str) -> Vec<String> {
+fn split_reminders(mut text: &str) -> Vec<Part> {
     let next = [PARAGRAPH, REMINDER[0]].concat();
     let mut parts = Vec::new();
     while let Some(end) = text.rfind(&next) {
@@ -127,21 +135,25 @@ fn split_reminders(mut text: &str) -> Vec<String> {
         if read_reminder(last).is_none() {
             break;
         }
-        parts.insert(0, String::from(last));
+        parts.insert(0, Part::Text(String::from(last)));
         text = &text[..end];
     }
-    parts.insert(0, String::from(text));
+    parts.insert(0, Part::Text(String::from(text)));
     parts
 }
 
 /// The cache only has what comes before the first difference to another conversation. So
 /// what the next one has, too, moves from the question to the instructions.
-fn share_reminders(texts: &mut Vec<String>, shared: &mut Vec<String>) {
+fn share_reminders(parts: &mut Vec<Part>, shared: &mut Vec<String>) {
     // From the end and each kind once, because a file that a tool shows may have some, too.
-    for index in (0..texts.len()).rev() {
-        let kind = place(&texts[index]);
+    for index in (0..parts.len()).rev() {
+        let Part::Text(text) = &mut parts[index] else {
+            continue;
+        };
+        let kind = place(text);
         if kind.is_some() && shared.iter().all(|text| place(text) != kind) {
-            shared.push(texts.remove(index));
+            shared.push(mem::take(text));
+            parts.remove(index);
         }
     }
 }
@@ -174,31 +186,31 @@ fn read_message(
     let content = take(&mut message, "content");
     let blocks = content.and_then(|content| read_blocks(content, tools));
     let blocks = blocks.ok_or_else(|| invalid("messages", "content must be text or blocks"))?;
-    let (mut texts, mut thoughts, mut tool_calls) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut parts, mut thoughts, mut tool_calls) = (Vec::new(), Vec::new(), Vec::new());
     for block in blocks {
         match block {
-            Block::Text(text) => texts.push(text),
+            Block::Part(part) => parts.push(part),
             Block::Thinking(text) => thoughts.push(text),
             Block::Call(call) => tool_calls.push(call),
-            Block::Result { call, text } => messages.push(RequestMessage {
+            Block::Result { call, parts } => messages.push(RequestMessage {
                 tool_call_id: Some(call),
-                ..RequestMessage::new("tool", text)
+                ..RequestMessage::with_parts("tool", parts)
             }),
         }
     }
     if role == "user" && is_beginning(messages, shared) {
         if let Some(result) = messages.last_mut().filter(|last| last.role == "tool") {
-            let mut parts = split_reminders(&result.content);
+            let mut parts = split_reminders(&mem::take(result.last_text()));
             share_reminders(&mut parts, shared);
-            result.content = parts.join(PARAGRAPH);
+            result.extend(parts);
         }
-        share_reminders(&mut texts, shared);
+        share_reminders(&mut parts, shared);
     }
-    if role == "assistant" || !texts.is_empty() {
+    if role == "assistant" || !parts.is_empty() {
         messages.push(RequestMessage {
             reasoning_content: (!thoughts.is_empty()).then(|| thoughts.join(PARAGRAPH)),
             tool_calls,
-            ..RequestMessage::new(role, texts.join(PARAGRAPH))
+            ..RequestMessage::with_parts(role, parts)
         });
     }
     Ok(())
@@ -232,12 +244,13 @@ pub fn parse_messages_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
     }
     let (mut messages, mut shared) = (Vec::new(), Vec::new());
     if let Some(system) = take(&mut parsed, "system") {
-        let texts = read_texts(system, &[]);
-        let mut texts = texts.ok_or_else(|| invalid("system", "system must be text"))?;
+        let parts = read_parts(system, &[]);
+        let mut parts = parts.ok_or_else(|| invalid("system", "system must be text"))?;
         // Claude Code begins with a header that differs in each conversation. The cache only
         // helps texts that begin in the same way.
-        texts.retain(|text| !text.starts_with("x-anthropic-billing-header:"));
-        messages.push(RequestMessage::new("system", texts.join(PARAGRAPH)));
+        let header = "x-anthropic-billing-header:";
+        parts.retain(|part| !matches!(part, Part::Text(text) if text.starts_with(header)));
+        messages.push(RequestMessage::with_parts("system", parts));
     }
     match take(&mut parsed, "messages") {
         Some(OrderedJson::Array(items)) if !items.is_empty() => {
@@ -290,6 +303,7 @@ pub fn parse_messages_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         stream: flag(&fields, "stream", false)?,
         token_limit_field: "max_tokens",
         may_fill_context: true,
+        may_miss_pictures: true,
         temperature: number(&fields, "temperature", 1.0)?,
         top_p: number(&fields, "top_p", 1.0)?,
         reasoning_effort: effort.map(String::from),
@@ -497,10 +511,12 @@ fn calls_and_their_results_are_messages_like_those_of_the_model() {
             {"type":"tool_result","tool_use_id":"1","content":"f"},
             {"type":"tool_result","tool_use_id":"2","content":[
                 {"type":"text","text":"g"},
-                {"type":"image","source":{"type":"base64","data":""}}
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"i"}}
             ]},
             {"type":"tool_result","tool_use_id":"2"},
-            {"type":"text","text":"h"}
+            {"type":"image","source":{"type":"url","url":"j"}},
+            {"type":"text","text":"h"},
+            {"type":"document","source":{}}
         ]}"#,
         "",
     )
@@ -514,6 +530,7 @@ fn calls_and_their_results_are_messages_like_those_of_the_model() {
         tool_call_id: Some(String::from(id)),
         ..RequestMessage::new("tool", content)
     };
+    let picture = |data: &str, text: &str| vec![(String::from(data), String::from(text))];
     let expected = [
         RequestMessage::new("user", "a\n\nb"),
         RequestMessage {
@@ -522,9 +539,15 @@ fn calls_and_their_results_are_messages_like_those_of_the_model() {
             ..RequestMessage::new("assistant", "d")
         },
         result("1", "f"),
-        result("2", "g\n\n[image left out: the model reads text only]"),
+        RequestMessage {
+            pictures: picture("i", ""),
+            ..result("2", "g")
+        },
         result("2", ""),
-        RequestMessage::new("user", "h"),
+        RequestMessage {
+            pictures: picture("j", "h\n\n[document left out: the model cannot read it]"),
+            ..RequestMessage::new("user", "")
+        },
     ];
     assert_eq!(request.messages, expected);
 }
@@ -672,6 +695,44 @@ fn lists_behind_a_result_after_a_summary_join_the_instructions() {
             result(&sent),
         ]
     );
+}
+
+#[test]
+fn lists_join_the_instructions_from_around_a_picture() {
+    let [rules, environment] =
+        ["Codebase and user instructions", "# Environment\n/project"].map(reminder);
+    let picture = r#"{"type":"image","source":{"type":"base64","data":"p"}}"#;
+    let text = |text: &str| format!(r#"{{"type":"text","text":{}}}"#, quoted(text));
+    let message = |blocks: &[&str]| {
+        let blocks = blocks.join(",");
+        format!(r#"{{"role":"user","content":[{blocks}]}}"#)
+    };
+    let shown = |role: &str, text: &str| RequestMessage {
+        pictures: vec![(String::from("p"), String::from(text))],
+        ..RequestMessage::new(role, "")
+    };
+    let first = message(&[&text(&rules), picture, &text(&environment), &text("b")]);
+    let shared = [&*rules, &environment].join("\n\n");
+    assert_eq!(
+        read(&first, r#","system":"a""#).unwrap().messages,
+        [
+            RequestMessage::new("system", "a"),
+            RequestMessage::new("system", &*shared),
+            shown("user", "b"),
+        ]
+    );
+
+    let summary = user(&[AFTER_SUMMARY]);
+    let content = [picture, &text(&environment)].join(",");
+    let result = format!(r#"{{"type":"tool_result","tool_use_id":"1","content":[{content}]}}"#);
+    let work = [&*summary, ANSWER, &message(&[&result, &text(&rules)])].join(",");
+    let messages = read(&work, r#","system":"a""#).unwrap().messages;
+    assert_eq!(messages[1].content, shared);
+    let result = RequestMessage {
+        tool_call_id: Some(String::from("1")),
+        ..shown("tool", "")
+    };
+    assert_eq!(messages[4..], [result]);
 }
 
 #[test]

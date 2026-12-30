@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
+use std::mem;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -16,8 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::api::parse_chat_request;
 use crate::api::{
     ApiError, ChatRequest, CompletionDiagnostics, MAX_QUEUE, Request, ResponseToolCall, Usage,
-    from_base64, invalid, parse_request, response_error, response_failed, response_ok,
-    response_stream_headers,
+    append, from_base64, invalid, left_out, parse_request, response_error, response_failed,
+    response_ok, response_stream_headers,
 };
 use crate::backend::LoadedModel;
 use crate::disk_cache::DiskCache;
@@ -774,15 +775,25 @@ fn chat_messages(
     let mut messages = Vec::with_capacity(request.messages.len());
     let mut pictures = Vec::new();
     for message in &request.messages {
-        let mut parts = vec![ContentPart::Text(String::from(&message.content))];
-        for (data, text) in &message.pictures {
-            let unusable = |reason| format!("a picture cannot be used: {reason}");
-            let picture = read_picture(data, sees);
-            let picture = picture.map_err(|reason| invalid("messages", &unusable(reason)))?;
-            parts.push(ContentPart::Image(Vec::from(picture.numbers())));
-            parts.push(ContentPart::Text(String::from(text)));
-            pictures.push(picture);
+        let (mut parts, mut text) = (Vec::new(), String::from(&message.content));
+        for (data, behind) in &message.pictures {
+            match read_picture(data, sees) {
+                Ok(picture) => {
+                    parts.push(ContentPart::Text(mem::take(&mut text)));
+                    parts.push(ContentPart::Image(Vec::from(picture.numbers())));
+                    pictures.push(picture);
+                }
+                Err(reason) if request.may_miss_pictures => {
+                    append(&mut text, &left_out("image", reason));
+                }
+                Err(reason) => {
+                    let message = format!("a picture cannot be used: {reason}");
+                    return Err(invalid("messages", &message));
+                }
+            }
+            append(&mut text, behind);
         }
+        parts.push(ContentPart::Text(text));
         let content = Some(Content::Parts(parts));
         messages.push(match (message.role.as_str(), &message.tool_call_id) {
             ("system", _) => Message::new(Role::System, content),
@@ -1531,6 +1542,42 @@ fn a_question_shows_its_pictures_only_to_a_model_that_sees() {
             (400, Some("messages"))
         );
         assert_eq!(error.message, format!("a picture cannot be used: {reason}"));
+    }
+}
+
+/// Every request repeats the conversation, so an error would end it.
+#[test]
+fn agents_go_on_without_a_picture_that_cannot_be_used() {
+    let data = include_str!("../../../fixtures/pictures/post.png.base64");
+    let message = |blocks: &str| format!(r#"[{{"role":"user","content":[{blocks}]}}]"#);
+    let messages = |sees: bool, data: &str| {
+        let picture = format!(r#"{{"type":"image","source":{{"type":"base64","data":"{data}"}}}}"#);
+        let text = |text: &str| format!(r#"{{"type":"text","text":"{text}"}}"#);
+        let blocks = message(&[&text("a"), &*picture, &text("b"), &picture].join(","));
+        let body = format!(r#"{{"model":"muse","messages":{blocks}}}"#);
+        let claude = Messages::parse(body.as_bytes(), "").unwrap();
+        let picture = format!(r#"{{"type":"input_image","image_url":"data:,{data}"}}"#);
+        let text = |text: &str| format!(r#"{{"type":"input_text","text":"{text}"}}"#);
+        let parts = message(&[&text("a"), &*picture, &text("b"), &picture].join(","));
+        let body = format!(r#"{{"model":"muse","input":{parts}}}"#);
+        let codex = Responses::parse(body.as_bytes(), "").unwrap();
+        [claude, codex].map(|request| chat_messages(&request, sees).unwrap())
+    };
+    for (messages, pictures) in messages(true, data) {
+        assert!(messages[0].content_text().is_err());
+        assert_eq!(pictures.len(), 2);
+    }
+    for (sees, data, reason) in [
+        (false, data, "the model reads text only"),
+        (true, "https://example.com/a.png", "it is not in base64"),
+        (true, "Zm9v", "it is neither PNG nor JPEG"),
+    ] {
+        let note = format!("[image left out: {reason}]");
+        let expected = format!("a\n\n{note}\n\nb\n\n{note}");
+        for (messages, pictures) in messages(sees, data) {
+            assert_eq!(messages[0].content_text().unwrap(), [&expected]);
+            assert!(pictures.is_empty());
+        }
     }
 }
 
