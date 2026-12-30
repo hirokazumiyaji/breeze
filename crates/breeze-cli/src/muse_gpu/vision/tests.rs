@@ -1,6 +1,6 @@
 use breeze_core::quant::{f16_to_f32, f32_to_f16};
 
-use super::super::open_gpu;
+use super::super::{f32_bytes, open_gpu};
 use super::*;
 
 fn random(seed: u32) -> impl FnMut() -> u8 {
@@ -23,6 +23,7 @@ struct Dense {
     /// The places of the blocks that hold more than zeros, about two in each row. The
     /// reference is fast because they are few.
     blocks: Vec<(usize, [f32; 32])>,
+    bias: Vec<f32>,
 }
 
 impl Dense {
@@ -31,6 +32,7 @@ impl Dense {
         [columns, rows]: [usize; 2],
         random: &mut impl FnMut() -> u8,
     ) -> Self {
+        let bias = random_values(rows, 1.0 / 256.0, random);
         let (mut bytes, mut blocks) = (Vec::new(), Vec::new());
         for index in 0..columns * rows / 32 {
             if usize::from(random()) * columns >= 256 * 2 * 32 {
@@ -70,19 +72,20 @@ impl Dense {
             shape: [columns, rows],
             bytes,
             blocks,
+            bias,
         }
     }
 
     fn upload(&self, gpu: &Gpu) -> Matrix {
-        Matrix::new(gpu, &self.weights, self.shape, &self.bytes)
+        Matrix::new(gpu, &self.weights, self.shape, &self.bytes, &self.bias)
     }
 
     fn apply(&self, inputs: &[f32]) -> Vec<f32> {
-        let [columns, rows] = self.shape;
+        let [columns, _] = self.shape;
         let across = columns / 32;
         let mut outputs = Vec::new();
         for input in inputs.chunks(columns) {
-            let mut output = vec![0.0; rows];
+            let mut output = Vec::from(&self.bias[..]);
             for (index, block) in &self.blocks {
                 output[index / across] += dot(block, &input[index % across * 32..][..32]);
             }
@@ -121,7 +124,9 @@ fn products_match_the_cpu() {
         });
         let size = (tokens * rows * 4) as u64;
         let actual = kernels.gpu.read(&output, size).unwrap();
-        for (actual, expected) in actual.iter().zip(dense.apply(&inputs)) {
+        let biases = dense.bias.iter().cycle();
+        for ((actual, bias), expected) in actual.iter().zip(biases).zip(dense.apply(&inputs)) {
+            let actual = actual + bias;
             assert!((actual - expected).abs() < 1e-2, "{actual} vs {expected}");
         }
     }
@@ -155,7 +160,7 @@ fn attention([q, k, v]: [&[f32]; 3], places: &[[usize; 2]], everywhere: bool) ->
 fn patches_see_their_window_or_the_whole_picture() {
     let kernels = Kernels::new(open_gpu(true).unwrap());
     let [columns, rows] = [34, 4];
-    let patches = Patches::new(&kernels, [columns, rows]);
+    let patches = Patches::new(&kernels, [columns, rows], 64);
     let count = patches.places.len();
     assert_eq!(count, 3 * TILE);
     let mut random = random(19);
@@ -199,6 +204,142 @@ fn patches_see_their_window_or_the_whole_picture() {
                     "{everywhere} {x} {y}: {actual} vs {expected}"
                 );
             }
+        }
+    }
+}
+
+/// The steps of a layer without tiles.
+struct DenseLayer {
+    norms: [Vec<f32>; 2],
+    qkv: [Dense; 3],
+    out: Dense,
+    up: Dense,
+    down: Dense,
+}
+
+impl DenseLayer {
+    fn random(wide: usize, random: &mut impl FnMut() -> u8) -> Self {
+        let square = [HIDDEN, HIDDEN];
+        let norms = [(); 2].map(|()| random_values(2 * HIDDEN, 1.0 / 128.0, random));
+        let mut matrix = |weights, shape| Dense::random(weights, shape, random);
+        Self {
+            norms,
+            qkv: [Weights::Q4_1, Weights::Q4_1, Weights::Q8_0]
+                .map(|weights| matrix(weights, square)),
+            out: matrix(Weights::Q4_1, square),
+            up: matrix(Weights::Q4_1, [HIDDEN, wide]),
+            down: matrix(Weights::Q8_0, [wide, HIDDEN]),
+        }
+    }
+
+    fn upload(&self, kernels: &Kernels) -> Layer {
+        let [first, second] = &self.norms;
+        let norm = |values| kernels.buffer(2 * HIDDEN * 4, &f32_bytes(values));
+        let [q, k, v] = &self.qkv;
+        Layer {
+            norms: [norm(first), norm(second)],
+            qkv: [q, k, v].map(|dense| dense.upload(&kernels.gpu)),
+            out: self.out.upload(&kernels.gpu),
+            up: self.up.upload(&kernels.gpu),
+            down: self.down.upload(&kernels.gpu),
+        }
+    }
+
+    fn apply(&self, hidden: &mut [f32], places: &[[usize; 2]], everywhere: bool) {
+        let normed = normalize(hidden, &self.norms[0]);
+        let turn = |mut values: Vec<f32>| {
+            for (i, value) in values.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let (patch, pair) = (i / (HIDDEN / 2), i % 48);
+                let turns = (places[patch][pair / 24] + 1) as f32;
+                let (sin, cos) = (turns * 10_000_f32.powf(-((pair % 24) as f32) / 24.0)).sin_cos();
+                *value = [
+                    value[0] * cos - value[1] * sin,
+                    value[0] * sin + value[1] * cos,
+                ];
+            }
+            values
+        };
+        let [q, k, v] = self.qkv.each_ref().map(|matrix| matrix.apply(&normed));
+        let (q, k) = (turn(q), turn(k));
+        let answers = attention([&q, &k, &v], places, everywhere);
+        let add = |hidden: &mut [f32], values: Vec<f32>| {
+            for (hidden, value) in hidden.iter_mut().zip(values) {
+                *hidden += value;
+            }
+        };
+        add(hidden, self.out.apply(&answers));
+        let wide = self.up.apply(&normalize(hidden, &self.norms[1]));
+        let wide = Vec::from_iter(wide.into_iter().map(gelu));
+        add(hidden, self.down.apply(&wide));
+    }
+}
+
+fn normalize(hidden: &[f32], norm: &[f32]) -> Vec<f32> {
+    let (scales, biases) = norm.split_at(HIDDEN);
+    let patches = hidden.chunks(HIDDEN).flat_map(|patch| {
+        let mean = patch.iter().sum::<f32>() / HIDDEN as f32;
+        let squares = patch.iter().map(|x| (x - mean) * (x - mean));
+        let deviation = (squares.sum::<f32>() / HIDDEN as f32 + 1e-5).sqrt();
+        let factors = scales.iter().zip(biases);
+        let values = patch.iter().zip(factors);
+        values.map(move |(x, (scale, bias))| (x - mean) / deviation * scale + bias)
+    });
+    patches.collect()
+}
+
+/// With the power series of the error function, which is exact enough up to 4.
+fn gelu(x: f32) -> f32 {
+    let z = f64::from(x.clamp(-5.0, 5.0)) / 2_f64.sqrt();
+    let (mut term, mut sum) = (z, z);
+    for n in 1..100 {
+        term *= -z * z / f64::from(n);
+        sum += term / f64::from(2 * n + 1);
+    }
+    x * (0.5 + sum / std::f64::consts::PI.sqrt()) as f32
+}
+
+#[test]
+fn a_layer_matches_the_cpu() {
+    let kernels = Kernels::new(open_gpu(true).unwrap());
+    let mut random = random(23);
+    let wide = 128;
+    let dense = DenseLayer::random(wide, &mut random);
+    let layer = dense.upload(&kernels);
+    // The last window of the second picture lies in the second chunk.
+    let cases = [([34, 4], [0, 0], true), ([34, 64], [32, 32], false)];
+    for ([columns, rows], [left, top], everywhere) in cases {
+        let patches = Patches::new(&kernels, [columns, rows], wide);
+        let start = random_values(columns * rows * HIDDEN, 1.0 / 64.0, &mut random);
+        let value = |i: usize| {
+            let [x, y] = patches.places[i / HIDDEN];
+            start.get((y * columns + x) * HIDDEN + i % HIDDEN)
+        };
+        let size = patches.places.len() * HIDDEN;
+        let hidden = Vec::from_iter((0..size).map(|i| *value(i).unwrap_or(&0.0)));
+        let bytes = f32_bytes(&hidden);
+        kernels.gpu.queue.write_buffer(&patches.hidden, 0, &bytes);
+        kernels
+            .gpu
+            .submit(|pass| layer.record(&kernels, pass, &patches, everywhere));
+        let actual = kernels.gpu.read(&patches.hidden, patches.hidden.size());
+        let actual = actual.unwrap();
+
+        let compared = |[x, y]: [usize; 2]| x >= left && (top..rows).contains(&y);
+        let compared = (0..patches.places.len()).filter(|&i| compared(patches.places[i]));
+        let compared = Vec::from_iter(compared);
+        let places = Vec::from_iter(compared.iter().map(|&i| patches.places[i]));
+        let of = |values: &[f32]| {
+            let values = compared
+                .iter()
+                .flat_map(|&i| &values[i * HIDDEN..][..HIDDEN]);
+            Vec::from_iter(values.copied())
+        };
+        let mut expected = of(&hidden);
+        dense.apply(&mut expected, &places, everywhere);
+        for (i, (actual, expected)) in of(&actual).iter().zip(&expected).enumerate() {
+            let [x, y] = places[i / HIDDEN];
+            let difference = (actual - expected).abs();
+            assert!(difference < 1e-2, "{x} {y}: {actual} vs {expected}");
         }
     }
 }
