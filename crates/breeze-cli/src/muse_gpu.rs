@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
@@ -18,17 +19,15 @@ use crate::backend::BackendError;
 use crate::generate::{PREFILL_BATCH, PROMPT_TILE, next_batch};
 use crate::muse_backend::{LoadedMuseParts, load_muse_parts};
 use crate::muse_draft::{DraftWeights, SELECTOR_RANK};
-use crate::muse_gguf::load_draft;
+use crate::muse_gguf::{find_file, load_draft};
 use crate::muse_metal::AffineMatrix;
 use crate::muse_tokenizer::MuseTokenizer;
+use crate::pictures::Picture;
 use breeze_msl::AttentionLayout;
 use draft::DraftGpu;
+use vision::Vision;
 
 mod draft;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the encoder is not complete yet")
-)]
 mod vision;
 
 // PollType::Wait checks once per millisecond, which delays every token.
@@ -1527,15 +1526,42 @@ pub struct MuseGpuModel {
     /// How many tokens the full and the sliding layers have room for.
     slots: [usize; 2],
     prefix_cache: bool,
+    vision: Option<Vision>,
+}
+
+/// A picture in the text of a state.
+struct PlacedPicture {
+    start: usize,
+    picture: Picture,
+    /// One for each of its tokens. They only exist while the model reads these.
+    embeddings: Vec<f32>,
 }
 
 /// Recurrent state for the GPU runner (KV caches live on the GPU).
 pub struct MuseGpuState {
     tiles: Vec<Tile>,
     position: usize,
+    pictures: Vec<PlacedPicture>,
 }
 
 impl MuseGpuState {
+    pub(crate) fn set_pictures(&mut self, pictures: Vec<(usize, Picture)>) {
+        let placed = pictures.into_iter().map(|(start, picture)| PlacedPicture {
+            start,
+            picture,
+            embeddings: Vec::new(),
+        });
+        self.pictures = placed.collect();
+    }
+
+    /// The picture with a token at this position, and which of its tokens it is.
+    fn picture(&self, position: usize) -> Option<(&PlacedPicture, usize)> {
+        self.pictures.iter().find_map(|placed| {
+            let index = position.checked_sub(placed.start)?;
+            (index < placed.picture.numbers().len()).then_some((placed, index))
+        })
+    }
+
     pub(crate) fn resume_at(&mut self, tiles: &[Tile], position: usize) {
         self.tiles[..tiles.len()].copy_from_slice(tiles);
         self.position = position;
@@ -1599,7 +1625,17 @@ impl MuseGpuModel {
             capacity,
             slots,
             prefix_cache: sliding.is_some(),
+            vision: None,
         })
+    }
+
+    /// Loads the encoder for pictures that lies next to the model file. Returns whether there
+    /// is one.
+    pub fn load_vision(&mut self, directory: &Path) -> Result<bool, BackendError> {
+        let path = find_file(directory, |name| name.starts_with("mmproj"))?;
+        let load = |path: PathBuf| Vision::load(&path, self.config.hidden_size());
+        self.vision = path.map(load).transpose()?;
+        Ok(self.vision.is_some())
     }
 
     fn softcap(&self, raw: f32) -> f32 {
@@ -1627,11 +1663,30 @@ impl MuseGpuModel {
         if end > self.capacity {
             return Err(ModelError::ContextOverflow);
         }
-        if ids
-            .iter()
-            .any(|&id| id as usize >= self.config.vocab_size())
-        {
+        let mut tokens = (state.position..).zip(ids);
+        let known = tokens.all(|(position, &id)| match state.picture(position) {
+            Some((placed, index)) => placed.picture.numbers()[index] == id,
+            None => (id as usize) < self.config.vocab_size(),
+        });
+        if !known {
             return Err(ModelError::InvalidInput);
+        }
+        Ok(())
+    }
+
+    /// Turns the pictures among the next `count` tokens into embeddings.
+    fn look(&self, state: &mut MuseGpuState, count: usize) -> Result<(), ModelError> {
+        let next = state.position..state.position + count;
+        for placed in &mut state.pictures {
+            let picture = &placed.picture;
+            let end = placed.start + picture.numbers().len();
+            if placed.start >= next.end || end <= next.start {
+                placed.embeddings = Vec::new();
+            } else if placed.embeddings.is_empty() {
+                let vision = self.vision.as_ref().ok_or(ModelError::Unsupported)?;
+                let embeddings = vision.encode(&picture.pixels(), picture.grid());
+                placed.embeddings = embeddings.map_err(|_| ModelError::InvalidState)?;
+            }
         }
         Ok(())
     }
@@ -1643,15 +1698,23 @@ impl MuseGpuModel {
         texts: &[(&MuseGpuState, &[u32])],
         outputs: usize,
     ) -> Result<Vec<f32>, ModelError> {
+        let width = self.config.hidden_size();
         let mut hidden = Vec::new();
-        for &id in texts.iter().flat_map(|(_, ids)| *ids) {
-            let embed = self.embed.row(id as usize, self.config.hidden_size())?;
-            let total = embed.iter().map(|v| v * v).sum::<f32>();
-            let inv = (total / embed.len() as f32 + self.config.rms_norm_eps())
-                .sqrt()
-                .recip();
-            for value in embed {
-                hidden.extend_from_slice(&(value * inv).to_le_bytes());
+        for (state, ids) in texts {
+            for (position, &id) in (state.position..).zip(*ids) {
+                let embed = match state.picture(position) {
+                    Some((placed, index)) => {
+                        Vec::from(&placed.embeddings[index * width..][..width])
+                    }
+                    None => self.embed.row(id as usize, width)?,
+                };
+                let total = embed.iter().map(|v| v * v).sum::<f32>();
+                let inv = (total / embed.len() as f32 + self.config.rms_norm_eps())
+                    .sqrt()
+                    .recip();
+                for value in embed {
+                    hidden.extend_from_slice(&(value * inv).to_le_bytes());
+                }
             }
         }
         let texts = Vec::from_iter(texts.iter().map(|(state, ids)| (*state, ids.len())));
@@ -1674,6 +1737,7 @@ impl MuseGpuModel {
             let tokens;
             (tokens, rest) = rest.split_at(next_batch(rest.len()));
             let outputs = if rest.is_empty() { outputs } else { 0 };
+            self.look(state, tokens.len())?;
             raw = self.pass(&[(state, tokens)], outputs)?;
             state.position += tokens.len();
         }
@@ -1715,6 +1779,7 @@ impl Model for MuseGpuModel {
         Ok(MuseGpuState {
             tiles: tiles.map(|tile| [tile; 2]).collect(),
             position: 0,
+            pictures: Vec::new(),
         })
     }
 

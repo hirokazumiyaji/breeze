@@ -293,7 +293,7 @@ fn parse_header(file: File, len: u64) -> Result<GgufFile, BackendError> {
     })
 }
 
-fn find_file(
+pub(crate) fn find_file(
     directory: &Path,
     wanted: impl Fn(&str) -> bool,
 ) -> Result<Option<PathBuf>, BackendError> {

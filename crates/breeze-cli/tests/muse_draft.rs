@@ -15,8 +15,8 @@ const F32: u32 = 0;
 const Q4_K: u32 = 12;
 const BF16: u32 = 30;
 
-/// Writes tensors given as name, type, columns and rows. Matrices are random.
-fn write_gguf(path: &Path, numbers: &[(&str, u32)], tensors: &[(String, u32, usize, usize)]) {
+/// Writes tensors given as name, type, columns, rows and contents.
+fn write_file(path: &Path, numbers: &[(&str, u32)], tensors: &[(&str, u32, [usize; 2], Vec<u8>)]) {
     let text = |file: &mut Vec<u8>, value: &str| {
         file.extend((value.len() as u64).to_le_bytes());
         file.extend(value.as_bytes());
@@ -33,17 +33,28 @@ fn write_gguf(path: &Path, numbers: &[(&str, u32)], tensors: &[(String, u32, usi
         text(&mut file, key);
         words(&mut file, &[4, *value]);
     }
-    let mut data = Vec::new();
+    let mut data: Vec<u8> = Vec::new();
+    for (name, kind, [columns, rows], contents) in tensors {
+        text(&mut file, name);
+        words(&mut file, &[2, *columns as u32, 0, *rows as u32, 0]);
+        words(&mut file, &[*kind, data.len() as u32, 0]);
+        data.extend(contents);
+    }
+    file.resize(file.len().next_multiple_of(32), 0);
+    file.extend(data);
+    fs::write(path, file).unwrap();
+}
+
+/// Writes tensors given as name, type, columns and rows. Matrices are random.
+fn write_gguf(path: &Path, numbers: &[(&str, u32)], tensors: &[(String, u32, usize, usize)]) {
     let mut seed = 17_u32;
     let mut random = || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         (seed >> 24) as u8
     };
-    for (name, kind, columns, rows) in tensors {
-        text(&mut file, name);
-        words(&mut file, &[2, *columns as u32, 0, *rows as u32, 0]);
-        words(&mut file, &[*kind, data.len() as u32, 0]);
+    let filled = tensors.iter().map(|(name, kind, columns, rows)| {
         let count = columns * rows;
+        let mut data = Vec::new();
         match *kind {
             F32 => data.extend((0..count).flat_map(|_| 1.0_f32.to_le_bytes())),
             BF16 => data.extend((0..count).flat_map(|_| {
@@ -57,10 +68,9 @@ fn write_gguf(path: &Path, numbers: &[(&str, u32)], tensors: &[(String, u32, usi
                 }
             }
         }
-    }
-    file.resize(file.len().next_multiple_of(32), 0);
-    file.extend(data);
-    fs::write(path, file).unwrap();
+        (&name[..], *kind, [*columns, *rows], data)
+    });
+    write_file(path, numbers, &Vec::from_iter(filled));
 }
 
 fn layer(index: usize, tensors: &[(&str, u32, usize, usize)]) -> Vec<(String, u32, usize, usize)> {
@@ -70,9 +80,9 @@ fn layer(index: usize, tensors: &[(&str, u32, usize, usize)]) -> Vec<(String, u3
     tensors.iter().map(named).collect()
 }
 
-fn write_target(directory: &Path, output_kind: u32) {
+fn write_target(directory: &Path, [embedding_kind, output_kind]: [u32; 2]) {
     let mut tensors = vec![
-        ("token_embd.weight".into(), Q4_K, 256, 14),
+        ("token_embd.weight".into(), embedding_kind, 256, 14),
         ("output.weight".into(), output_kind, 256, 14),
         ("output_norm.weight".into(), F32, 256, 1),
     ];
@@ -153,7 +163,7 @@ fn tiny_model(test: &str) -> PathBuf {
     fs::write(directory.join("config.json"), config).unwrap();
     let tokenizer = "tokenizer.json";
     fs::copy(fixture.join(tokenizer), directory.join(tokenizer)).unwrap();
-    write_target(&directory, Q4_K);
+    write_target(&directory, [Q4_K, Q4_K]);
     directory
 }
 
@@ -187,9 +197,9 @@ fn draft_model_follows_the_context_and_keeps_the_output() {
     let expected = generate(load_muse_gpu(&directory, 640).unwrap().model);
 
     write_draft(&directory, 13);
-    write_target(&directory, F32);
+    write_target(&directory, [Q4_K, F32]);
     assert!(load_muse_gpu(&directory, 640).is_err());
-    write_target(&directory, Q4_K);
+    write_target(&directory, [Q4_K, Q4_K]);
     let mut model = load_muse_gpu(&directory, 640).unwrap().model;
     let mut guess = |prompt: &[u32], size| {
         let mut state = model.start().unwrap();
@@ -563,4 +573,150 @@ fn requests_at_the_same_time_match_cold_runs() {
         }
     });
     fs::remove_dir_all(&directory).unwrap();
+}
+
+#[cfg(feature = "serve")]
+mod pictures {
+    use breeze_cli::generate::Prompt;
+    use breeze_cli::pictures::Picture;
+    use breeze_cli::sampling::{Reply, Sampling};
+    use breeze_models::ModelError;
+
+    use super::*;
+
+    /// Writes an encoder that turns a white square into the first word and a black one into the
+    /// second.
+    fn write_vision(directory: &Path, words: [Vec<f32>; 2]) {
+        type Contents<'a> = &'a dyn Fn(usize, usize) -> f32;
+        let tensor = |name, kind, [columns, rows]: [usize; 2], value: Contents| {
+            let skipped = if kind == BF16 { 2 } else { 0 };
+            let values = (0..rows * columns).map(|i| value(i / columns, i % columns));
+            let bytes = values.flat_map(|value| value.to_le_bytes().into_iter().skip(skipped));
+            (name, kind, [columns, rows], bytes.collect())
+        };
+        let tensors = [
+            // White makes the first channel of a patch high, and black the second.
+            tensor("v.patch_embd.weight", F32, [588, 1536], &|row, _| {
+                f32::from(row == 0) - f32::from(row == 1)
+            }),
+            tensor("v.patch_embd.weight.1", F32, [588, 1536], &|_, _| 0.0),
+            tensor("v.position_embd.weight", F32, [1536, 1024], &|_, _| 0.0),
+            tensor("v.pre_ln.weight", F32, [1536, 1], &|_, _| 1.0),
+            tensor("v.pre_ln.bias", F32, [1536, 1], &|_, _| 0.0),
+            // The norm alone would make them as high as the root of 768.
+            tensor("v.post_ln.weight", F32, [1536, 1], &|_, _| {
+                768_f32.sqrt().recip()
+            }),
+            tensor("v.post_ln.bias", F32, [1536, 1], &|_, _| 0.0),
+            // Each of the four patches of a token brings 2. GELU keeps an 8 and drops a -8.
+            tensor("mm.0.weight", BF16, [6144, 64], &|row, column| {
+                2.0 * f32::from(column / 4 == row)
+            }),
+            tensor("mm.1.weight", BF16, [64, 64], &|row, column| {
+                f32::from(column == row)
+            }),
+            tensor("mm.2.weight", BF16, [64, 256], &|row, column| {
+                words.get(column).map_or(0.0, |word| word[row] / 8.0)
+            }),
+        ];
+        let numbers = [
+            ("clip.vision.block_count", 0),
+            ("clip.vision.feed_forward_length", 64),
+        ];
+        write_file(&directory.join("mmproj-tiny.gguf"), &numbers, &tensors);
+    }
+
+    /// A model that must see the words 5 and 9 where a picture is white or black.
+    fn seeing_model(test: &str) -> (PathBuf, MuseGpuModel) {
+        let directory = tiny_model(test);
+        // The encoder can only hold these words exactly.
+        write_target(&directory, [BF16, Q4_K]);
+        let words = load_muse_parts(&directory).unwrap().weights.embed_tokens;
+        write_vision(&directory, [5, 9].map(|id| words.row(id, 256).unwrap()));
+        let loaded = load_muse_gpu_with_cache(&directory, 1000, Some(1000));
+        let mut model = loaded.unwrap().model;
+        assert!(model.load_vision(&directory).unwrap());
+        (directory, model)
+    }
+
+    fn pictures() -> [Picture; 2] {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pictures");
+        ["board.png", "post.png"].map(|name| {
+            let file = fs::read(folder.join(name)).unwrap();
+            Picture::read(file).unwrap()
+        })
+    }
+
+    /// A text with both pictures after `start` words, and the same with words in their place.
+    fn chats(start: usize) -> [Vec<u32>; 2] {
+        let filler: Vec<u32> = (0..600).map(|i| (i * 7 + i / 5) % 13).collect();
+        let chat = |board: &[u32], post: &[u32]| {
+            [&filler[..start], board, &[3], post, &filler[..100]].concat()
+        };
+        let [board, post] = pictures();
+        [
+            chat(board.numbers(), post.numbers()),
+            chat(&[9, 5, 5, 5, 9, 9], &[5, 9, 5]),
+        ]
+    }
+
+    #[test]
+    fn pictures_stand_between_the_words() {
+        let (directory, mut model) = seeing_model("pictures");
+        // The end of a tile, or that of a batch, may lie inside a picture. So may the end of
+        // the text that the KV cache has.
+        for start in [1, 60, 510] {
+            let [shown, words] = chats(start);
+            for cached in [0, start + 2, start + 8] {
+                let mut read = |text: &[u32], pictures: Vec<Picture>| {
+                    let mut state = model.start().unwrap();
+                    state.show([start, start + 7].into_iter().zip(pictures).collect());
+                    state.resume(&scattered(&Vec::from_iter(0..16)), cached);
+                    let (last, others) = text[cached..].split_last().unwrap();
+                    model.prefill(&mut state, others)?;
+                    let logits = model.advance(&mut state, &[*last])?;
+                    Ok::<_, ModelError>(Vec::from(logits.values()))
+                };
+                let expected = read(&words, Vec::new());
+                assert!(expected.is_ok());
+                let seen = read(&shown, Vec::from(pictures()));
+                assert_eq!(seen, expected, "{cached} of {start}");
+                let [board, post] = pictures();
+                for wrong in [vec![], vec![post, board]] {
+                    assert_eq!(read(&shown, wrong), Err(ModelError::InvalidInput));
+                }
+            }
+        }
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn the_cache_knows_pictures_again() {
+        let (directory, model) = seeing_model("again");
+        let worker = Worker::new(model);
+        let run = |ids: &[u32], pictures: Vec<Picture>| {
+            let (prompt, reply) = (Prompt { ids, pictures }, Reply::new(&Sampling::GREEDY));
+            let cancel = AtomicBool::new(false);
+            let result = worker.run_sampled(prompt, 40, &[], reply, &cancel, &mut |_| true);
+            let (out, timings) = result.unwrap();
+            (timings.cached_prompt_tokens, out.tokens)
+        };
+        let [shown, words] = chats(100);
+        let (_, expected) = run(&words, Vec::new());
+        for cached in [64, shown.len() - 1] {
+            let (hit, reply) = run(&shown, Vec::from(pictures()));
+            assert_eq!((hit, &reply), (cached, &expected));
+        }
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn only_a_folder_with_an_encoder_makes_a_model_see() {
+        let directory = tiny_model("blind");
+        let mut model = load_muse_gpu(&directory, 100).unwrap().model;
+        assert!(!model.load_vision(&directory).unwrap());
+        fs::write(directory.join("mmproj-tiny.gguf"), "GGUF").unwrap();
+        assert!(model.load_vision(&directory).is_err());
+        fs::remove_dir_all(&directory).unwrap();
+    }
 }

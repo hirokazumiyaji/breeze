@@ -2,6 +2,8 @@
 
 use std::f64::consts::PI;
 
+use crate::convert::Sha256;
+
 #[cfg(feature = "serve")]
 mod files;
 
@@ -20,10 +22,21 @@ const PIXELS: usize = 28;
 /// small letters on a screen are misread.
 const MOST_TOKENS: usize = 1536;
 
+/// No word has a number from here on.
+pub(crate) const FIRST_NUMBER: u32 = 1 << 31;
+
+/// Where the pictures of a text begin. Between two of them there are always words.
+pub(crate) fn places(text: &[u32]) -> impl Iterator<Item = usize> {
+    let pairs = text.windows(2).enumerate();
+    let starts = pairs.filter(|(_, ids)| ids[0] < FIRST_NUMBER && ids[1] >= FIRST_NUMBER);
+    starts.map(|(index, _)| index + 1)
+}
+
 /// A picture in a file that can be decoded.
 pub struct Picture {
     file: Vec<u8>,
     grid: [usize; 2],
+    numbers: Vec<u32>,
 }
 
 impl Picture {
@@ -31,12 +44,27 @@ impl Picture {
     pub fn read(file: Vec<u8>) -> Result<Self, &'static str> {
         let (sides, _) = files::decode(&file)?;
         let grid = grid(sides);
-        Ok(Self { file, grid })
+        let mut hasher = Sha256::new();
+        hasher.update(&file);
+        let digest = hasher.finalize();
+        let words = digest.as_chunks::<4>().0.iter();
+        let numbers = words.map(|word| FIRST_NUMBER | u32::from_le_bytes(*word));
+        let numbers = numbers.cycle().take(grid[0] * grid[1]).collect();
+        Ok(Self {
+            file,
+            grid,
+            numbers,
+        })
     }
 
     /// How many tokens it takes across and down.
     pub fn grid(&self) -> [usize; 2] {
         self.grid
+    }
+
+    /// What stands for its tokens in a text. The KV cache tells pictures apart by them.
+    pub fn numbers(&self) -> &[u32] {
+        &self.numbers
     }
 
     /// The RGB values of the pixels that its tokens cover.
@@ -161,6 +189,16 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn numbers_tell_pictures_apart() {
+        let numbers = |name| Vec::from(Picture::read(fixture(name)).unwrap().numbers());
+        let [tall, clear] = ["tall.png", "clear.png"].map(numbers);
+        assert_eq!(numbers("tall.png"), tall);
+        assert_ne!(clear[0], tall[0]);
+        let text = [&[1, 2], &tall[..], &[3], &clear, &[4]].concat();
+        assert_eq!(Vec::from_iter(places(&text)), [2, 5]);
     }
 
     /// The expected values come from the preprocessor of llama.cpp with the same limit.

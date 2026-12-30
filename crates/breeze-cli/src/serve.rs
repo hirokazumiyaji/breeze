@@ -20,7 +20,7 @@ use crate::api::{
 };
 use crate::backend::LoadedModel;
 use crate::disk_cache::DiskCache;
-use crate::generate::{FinishReason, GenerateError, StateCursor, TOUCH, Worker};
+use crate::generate::{FinishReason, GenerateError, Prompt, StateCursor, TOUCH, Worker};
 use crate::messages::Messages;
 use crate::muse_backend::{is_muse_model, load_muse};
 use crate::muse_gguf::recommended_sampling;
@@ -842,7 +842,7 @@ impl ChatBackend for WorkerBackend {
         let mut decoder = Utf8Decoder::new();
         let mut decode_error = None;
         let result = self.worker.run_sampled(
-            &prompt,
+            Prompt::text(&prompt),
             max_tokens,
             &stops,
             Reply::new(&request.sampling(&Sampling::GREEDY)),
@@ -1002,7 +1002,7 @@ where
         let mut calls = 0_usize;
         let result = self.worker.stream_muse(
             &self.tokenizer,
-            &prompt,
+            Prompt::text(&prompt),
             max_tokens,
             reply,
             cancel,

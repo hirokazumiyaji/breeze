@@ -19,6 +19,7 @@ use crate::muse_tokenizer::MUSE_EOT_ID;
 use crate::muse_tokenizer::{
     MUSE_START_ID, MuseTokenizer, MuseTokenizerError, ReplyDecoder, ReplyText, stop_token_ids,
 };
+use crate::pictures::{FIRST_NUMBER, Picture, places};
 use crate::requests::Requests;
 use crate::sampling::{Reply, Sampling};
 #[cfg(feature = "structured")]
@@ -144,6 +145,9 @@ pub trait StateCursor {
     /// Go on after `position` tokens that the KV cache has. Each of these tiles holds
     /// the next `PROMPT_TILE` tokens of the text, see `Model::shared_cache`.
     fn resume(&mut self, _tiles: &[Tile], _position: usize) {}
+
+    /// The text has pictures, which begin at these positions.
+    fn show(&mut self, _pictures: Vec<(usize, Picture)>) {}
 }
 
 impl StateCursor for Qwen4State {
@@ -173,6 +177,10 @@ impl StateCursor for crate::muse_gpu::MuseGpuState {
 
     fn resume(&mut self, tiles: &[Tile], position: usize) {
         self.resume_at(tiles, position);
+    }
+
+    fn show(&mut self, pictures: Vec<(usize, Picture)>) {
+        self.set_pictures(pictures);
     }
 }
 
@@ -228,8 +236,25 @@ struct Input<'a> {
     reply: Reply,
 }
 
+pub struct Prompt<'a> {
+    pub ids: &'a [u32],
+    /// In the order of their numbers in `ids`.
+    pub pictures: Vec<Picture>,
+}
+
+impl<'a> Prompt<'a> {
+    /// A prompt without pictures.
+    pub fn text(ids: &'a [u32]) -> Self {
+        Self {
+            ids,
+            pictures: Vec::new(),
+        }
+    }
+}
+
 /// Finds the latest copy of the longest possible end of `text`. Returns how many
-/// tokens match, and the last token with guesses for the next ones.
+/// tokens match, and the last token with guesses for the next ones. They end where a picture
+/// begins, because replies have none.
 fn lookup(text: &[u32], limit: usize) -> (usize, Vec<u32>) {
     const MAX_MATCH: usize = 16;
     let last = text.len() - 1;
@@ -244,8 +269,9 @@ fn lookup(text: &[u32], limit: usize) -> (usize, Vec<u32>) {
     }
     // A copy that reaches the end of the text goes on with its own beginning.
     let copied = text[start..last].iter().cycle().skip(1);
-    let guesses = text[last..].iter().chain(copied).take(limit);
-    (longest, guesses.copied().collect())
+    let guesses = copied.take_while(|id| **id < FIRST_NUMBER);
+    let ids = text[last..].iter().chain(guesses).take(limit);
+    (longest, ids.copied().collect())
 }
 
 /// What a reply needs to go on in a pass.
@@ -792,13 +818,13 @@ where
         cancel: &AtomicBool,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Generated, GenerationTimings), GenerateError> {
-        let reply = Reply::new(&Sampling::GREEDY);
+        let (prompt, reply) = (Prompt::text(prompt), Reply::new(&Sampling::GREEDY));
         self.run_sampled(prompt, max_tokens, stop_ids, reply, cancel, on_token)
     }
 
     pub fn run_sampled(
         &self,
-        prompt: &[u32],
+        prompt: Prompt<'_>,
         max_tokens: usize,
         stop_ids: &[u32],
         reply: Reply,
@@ -806,6 +832,10 @@ where
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Generated, GenerationTimings), GenerateError> {
         let started = Instant::now();
+        let Prompt {
+            ids: prompt,
+            pictures,
+        } = prompt;
         if prompt.len().saturating_add(max_tokens) > self.context {
             return Err(GenerateError::ContextOverflow);
         }
@@ -822,7 +852,8 @@ where
         let shared = prompt.split_last().map_or(&[][..], |(_, shared)| shared);
         let mut seat = self.seat(shared, (prompt.len(), max_tokens), cancel);
         let result = (|| {
-            let state = seat.start()?;
+            let mut state = seat.start()?;
+            state.show(places(prompt).zip(pictures).collect());
             seat.cached = state.cursor();
             let input = Input {
                 started,
@@ -847,7 +878,7 @@ where
     pub(crate) fn stream_muse(
         &self,
         tokenizer: &MuseTokenizer,
-        prompt: &[u32],
+        prompt: Prompt<'_>,
         max_tokens: usize,
         reply: Reply,
         cancel: &AtomicBool,
@@ -855,8 +886,9 @@ where
     ) -> Result<(Generated, GenerationTimings), GenerateError> {
         let failed = |error: MuseTokenizerError| GenerateError::Decode(error.to_string());
         let mut decoder = ReplyDecoder::new(tokenizer);
+        let ids = prompt.ids;
         // The prompt opens the first message.
-        let header = prompt.rsplit(|id| *id == MUSE_START_ID).next();
+        let header = ids.rsplit(|id| *id == MUSE_START_ID).next();
         let header = header.unwrap_or_default();
         for id in header {
             decoder.step(*id).map_err(failed)?;
@@ -880,7 +912,7 @@ where
             return Err(failed(error));
         }
         let (generated, timings) = result?;
-        let start = prompt.len() - header.len();
+        let start = ids.len() - header.len();
         let reply = [header, &generated.tokens].concat();
         tokenizer.remember(start, &reply).map_err(failed)?;
         let tail = decoder
@@ -1104,6 +1136,12 @@ fn lookup_copies_the_latest_text_after_the_longest_match() {
     assert_eq!(lookup(&text, 3), (3, vec![3, 4, 9]));
     assert_eq!(lookup(&text[..10], 8), (1, vec![3, 5, 8, 3, 5, 8, 3, 5]));
     assert_eq!(lookup(&text[..9], 8), (0, vec![8]));
+}
+
+#[test]
+fn guesses_end_where_a_picture_begins() {
+    let text = [1, 2, 3, FIRST_NUMBER, FIRST_NUMBER + 7, 4, 1, 2];
+    assert_eq!(lookup(&text, 8), (2, vec![2, 3]));
 }
 
 #[test]
@@ -1439,7 +1477,8 @@ fn guesses_save_work_without_changing_what_is_likely() {
     };
     let cancel = AtomicBool::new(false);
     let reply = Reply::new(&sampling);
-    let result = worker.run_sampled(&[7], 8000, &[], reply, &cancel, &mut |_| true);
+    let prompt = Prompt::text(&[7]);
+    let result = worker.run_sampled(prompt, 8000, &[], reply, &cancel, &mut |_| true);
     let tokens = result.unwrap().0.tokens;
     let even = tokens.iter().filter(|token| **token % 2 == 0).count();
     assert!((3600..4400).contains(&even), "{even}");
