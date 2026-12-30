@@ -27,7 +27,6 @@ const MAX_HEADER_BYTES: usize = 256 * 1024 * 1024;
 const GGML_TYPE_F32: u32 = 0;
 const GGML_TYPE_Q4_K: u32 = 12;
 const GGML_TYPE_BF16: u32 = 30;
-const Q4_K_BLOCK_BYTES: u64 = 144;
 const Q4_K_BLOCK_ELEMENTS: u64 = 256;
 
 const DRAFT_CONV_TAPS: usize = 2;
@@ -224,29 +223,24 @@ fn parse_header(file: File, len: u64) -> Result<GgufFile, BackendError> {
         let kind = reader.u32()?;
         let offset = reader.u64()?;
         let elements = tensor_element_count(&dims)?;
-        let size = match kind {
-            GGML_TYPE_F32 => elements
-                .checked_mul(4)
-                .ok_or_else(|| BackendError::Json(String::from("GGUF tensor size overflow")))?,
-            GGML_TYPE_BF16 => elements
-                .checked_mul(2)
-                .ok_or_else(|| BackendError::Json(String::from("GGUF tensor size overflow")))?,
-            GGML_TYPE_Q4_K => {
-                if elements % Q4_K_BLOCK_ELEMENTS != 0 {
-                    return Err(BackendError::Json(String::from(
-                        "GGUF Q4_K tensor dimension is not a multiple of 256",
-                    )));
-                }
-                (elements / Q4_K_BLOCK_ELEMENTS)
-                    .checked_mul(Q4_K_BLOCK_BYTES)
-                    .ok_or_else(|| BackendError::Json(String::from("GGUF tensor size overflow")))?
-            }
+        let (block_elements, block_bytes) = match kind {
+            GGML_TYPE_F32 => (1, 4),
+            GGML_TYPE_BF16 => (1, 2),
+            GGML_TYPE_Q4_K => (Q4_K_BLOCK_ELEMENTS, 144),
             other => {
                 return Err(BackendError::Json(format!(
                     "unsupported GGUF tensor type {other} in {name}"
                 )));
             }
         };
+        if !elements.is_multiple_of(block_elements) {
+            return Err(BackendError::Json(format!(
+                "GGUF tensor {name} does not consist of whole blocks"
+            )));
+        }
+        let size = (elements / block_elements)
+            .checked_mul(block_bytes)
+            .ok_or_else(|| BackendError::Json(String::from("GGUF tensor size overflow")))?;
         if tensors
             .insert(
                 name,
@@ -362,6 +356,32 @@ impl GgufFile {
         parse_header(file, len)
     }
 
+    fn number(&self, key: &str) -> Result<usize, BackendError> {
+        let number = self.numbers.get(key).map(|&number| number as usize);
+        number.ok_or_else(|| BackendError::Json(format!("GGUF file has no {key}")))
+    }
+
+    /// The columns and the rows of a matrix.
+    fn shape(&self, name: &str) -> Result<[usize; 2], BackendError> {
+        let tensor = self
+            .tensors
+            .get(name)
+            .ok_or(BackendError::Model(ModelError::MissingTensor))?;
+        match tensor.dims[..] {
+            [columns, rows] => Ok([columns, rows].map(|count| count as usize)),
+            _ => Err(BackendError::Model(ModelError::InvalidTensor)),
+        }
+    }
+
+    /// The type of a matrix and its rows as the file stores them.
+    fn rows(&self, name: &str, shape: [usize; 2]) -> Result<(u32, Vec<u8>), BackendError> {
+        if self.shape(name)? != shape {
+            return Err(BackendError::Model(ModelError::InvalidTensor));
+        }
+        let kind = self.tensors[name].kind;
+        Ok((kind, self.read_tensor(name, kind)?))
+    }
+
     fn read_tensor(&self, name: &str, expected_kind: u32) -> Result<Vec<u8>, BackendError> {
         let tensor = self
             .tensors
@@ -434,23 +454,14 @@ impl GgufFile {
         columns: usize,
         rotary_head: Option<usize>,
     ) -> Result<MuseGgufMatrix, BackendError> {
-        let tensor = self
-            .tensors
-            .get(name)
-            .ok_or(BackendError::Model(ModelError::MissingTensor))?;
-        if tensor.dims.len() != 2
-            || tensor.dims[0] != columns as u64
-            || tensor.dims[1] != rows as u64
-            || (tensor.kind == GGML_TYPE_Q4_K
-                && !(columns as u64).is_multiple_of(Q4_K_BLOCK_ELEMENTS))
-        {
+        let (kind, mut bytes) = self.rows(name, [columns, rows])?;
+        if kind == GGML_TYPE_Q4_K && !(columns as u64).is_multiple_of(Q4_K_BLOCK_ELEMENTS) {
             return Err(BackendError::Model(ModelError::InvalidTensor));
         }
-        let mut bytes = self.read_tensor(name, tensor.kind)?;
         if let Some(head_dim) = rotary_head {
             split_rotary_pairs(&mut bytes, rows, head_dim)?;
         }
-        match tensor.kind {
+        match kind {
             GGML_TYPE_Q4_K => MuseGgufMatrix::from_q4k(rows, columns, bytes),
             GGML_TYPE_BF16 => MuseGgufMatrix::from_bf16(rows, columns, bytes),
             GGML_TYPE_F32 => {
@@ -625,18 +636,14 @@ pub fn load_draft(
         return Ok(None);
     };
     let gguf = GgufFile::open(&path)?;
-    let number = |key| {
-        let missing = || BackendError::Json(format!("draft model has no {key}"));
-        gguf.numbers.get(key).copied().ok_or_else(missing)
-    };
-    let layers = number("dflash.block_count")? as usize;
-    let mask_token = number("tokenizer.ggml.mask_token_id")?;
+    let layers = gguf.number("dflash.block_count")?;
+    let mask_token = gguf.number("tokenizer.ggml.mask_token_id")?;
     let target_layers = gguf.draft_target_layers.iter();
     let target_layers: Vec<_> = target_layers.map(|&layer| layer as usize).collect();
     let hidden = config.hidden_size();
     let vocab = config.vocab_size();
     let count = config.num_hidden_layers();
-    if mask_token as usize >= vocab || target_layers.iter().any(|&layer| layer >= count) {
+    if mask_token >= vocab || target_layers.iter().any(|&layer| layer >= count) {
         return Err(BackendError::Json(String::from(
             "draft model needs tokens or layers that its target does not have",
         )));
@@ -644,7 +651,7 @@ pub fn load_draft(
     let captured = target_layers.len() * hidden;
     Ok(Some(DraftWeights {
         target_layers,
-        mask_token,
+        mask_token: mask_token as u32,
         features: gguf.quantized_matrix("fc.weight", hidden, captured)?,
         feature_norm: gguf.f32_values("enc.output_norm.weight", hidden)?,
         layers: crate::muse_backend::map_layers(0..layers, |i| gguf.draft_layer(i, config))?,
