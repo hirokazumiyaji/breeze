@@ -1,6 +1,3 @@
-#include <metal_stdlib>
-using namespace metal;
-
 // attention() in lib.rs defines Cached, DRAFT and LANES ahead of this source.
 typedef vec<Cached, 2> Cached2;
 typedef vec<Cached, 4> Cached4;
@@ -65,19 +62,6 @@ static Queries queries(uint unit, uint tile, constant Params &params, constant B
         outputs + (tile * batch.splits * units + unit) * PARTIAL,
         units * PARTIAL,
     };
-}
-
-// The two elements that a lane holds of an 8 by 8 matrix.
-template <typename T>
-static thread vec<T, 2> &held(thread simdgroup_matrix<T, 8, 8> &matrix) {
-    return reinterpret_cast<thread vec<T, 2> &>(matrix.thread_elements());
-}
-
-template <typename T>
-static simdgroup_matrix<T, 8, 8> matrix_of(vec<T, 2> values) {
-    simdgroup_matrix<T, 8, 8> matrix;
-    held(matrix) = values;
-    return matrix;
 }
 
 // qk_rope_kv.wgsl orders the channels so that every lane reads neighbors.
