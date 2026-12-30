@@ -16,7 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::api::parse_chat_request;
 use crate::api::{
     ApiError, ChatRequest, CompletionDiagnostics, MAX_QUEUE, Request, ResponseToolCall, Usage,
-    parse_request, response_error, response_failed, response_ok, response_stream_headers,
+    from_base64, invalid, parse_request, response_error, response_failed, response_ok,
+    response_stream_headers,
 };
 use crate::backend::LoadedModel;
 use crate::disk_cache::DiskCache;
@@ -27,10 +28,14 @@ use crate::muse_gguf::recommended_sampling;
 use crate::muse_tokenizer::{MuseTokenizer, ReasoningEffort, ReplyText};
 use crate::muse_tools::read_arguments;
 use crate::options::parse_size;
+use crate::pictures::Picture;
 use crate::responses::Responses;
 use crate::sampling::{Reply, Sampling};
 use crate::sse::ChatCompletions;
-use crate::tokenizer::{Message, TokenId, ToolCall, Utf8Decoder, encode_chat, stop_token_ids};
+use crate::tokenizer::{
+    Content, ContentPart, Message, Role, TokenId, ToolCall, Utf8Decoder, encode_chat,
+    stop_token_ids,
+};
 use breeze_models::Model;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -754,31 +759,52 @@ fn invalid_request(error: impl std::fmt::Display) -> ApiError {
     ApiError::new(400, "invalid_request_error", error.to_string())
 }
 
-fn chat_messages(request: &ChatRequest) -> Result<Vec<Message>, ApiError> {
+fn read_picture(data: &str, sees: bool) -> Result<Picture, &'static str> {
+    if !sees {
+        return Err("the model reads text only");
+    }
+    Picture::read(from_base64(data).ok_or("it is not in base64")?)
+}
+
+/// The messages and the pictures in them, for a model that may see pictures.
+fn chat_messages(
+    request: &ChatRequest,
+    sees: bool,
+) -> Result<(Vec<Message>, Vec<Picture>), ApiError> {
     let mut messages = Vec::with_capacity(request.messages.len());
+    let mut pictures = Vec::new();
     for message in &request.messages {
-        let content = message.content.as_str();
+        let mut parts = vec![ContentPart::Text(String::from(&message.content))];
+        for (data, text) in &message.pictures {
+            let unusable = |reason| format!("a picture cannot be used: {reason}");
+            let picture = read_picture(data, sees);
+            let picture = picture.map_err(|reason| invalid("messages", &unusable(reason)))?;
+            parts.push(ContentPart::Image(Vec::from(picture.numbers())));
+            parts.push(ContentPart::Text(String::from(text)));
+            pictures.push(picture);
+        }
+        let content = Some(Content::Parts(parts));
         messages.push(match (message.role.as_str(), &message.tool_call_id) {
-            ("system", _) => Message::system(content),
-            ("developer", _) => Message::developer(content),
-            ("user", _) => Message::user(content),
+            ("system", _) => Message::new(Role::System, content),
+            ("developer", _) => Message::new(Role::Developer, content),
+            ("user", _) => Message::new(Role::User, content),
             ("assistant", _) => {
                 let mut calls = Vec::with_capacity(message.tool_calls.len());
                 for call in &message.tool_calls {
                     let read = ToolCall::new(call.name.as_str(), &call.arguments);
                     calls.push(read.map_err(invalid_request)?.with_id(call.id.as_str()));
                 }
-                let reply = Message::assistant(content).with_tool_calls(calls);
+                let reply = Message::new(Role::Assistant, content).with_tool_calls(calls);
                 match &message.reasoning_content {
                     Some(reasoning) => reply.with_reasoning(reasoning.as_str()),
                     None => reply,
                 }
             }
-            ("tool", Some(id)) => Message::tool(content, id.as_str()),
+            ("tool", Some(id)) => Message::new(Role::Tool, content).with_tool_call_id(id.as_str()),
             _ => return Err(ApiError::new(400, "invalid_request_error", "invalid role")),
         });
     }
-    Ok(messages)
+    Ok((messages, pictures))
 }
 
 /// How many tokens the reply may have.
@@ -830,7 +856,7 @@ impl ChatBackend for WorkerBackend {
         if !request.tools.is_empty() {
             return Err(invalid_request("tools require Muse").with_param("tools"));
         }
-        let messages = chat_messages(request)?;
+        let (messages, _) = chat_messages(request, false)?;
         let encoded = encode_chat(&messages, &[])
             .map_err(|error| ApiError::new(400, "invalid_request_error", error.to_string()))?;
         let mut prompt = Vec::with_capacity(encoded.len());
@@ -901,9 +927,11 @@ impl ChatBackend for WorkerBackend {
     }
 }
 
-/// Streaming backend for a loaded Muse Glimmer text model.
+/// Streaming backend for a loaded Muse Glimmer model.
 pub struct MuseBackend<M: Model> {
     worker: Worker<M>,
+    /// Whether the model can turn pictures into tokens.
+    sees: bool,
     tokenizer: MuseTokenizer,
     model_id: String,
     reasoning_effort: ReasoningEffort,
@@ -923,6 +951,7 @@ where
     pub fn new_loaded(model: M, tokenizer: MuseTokenizer, model_id: String) -> Self {
         Self {
             worker: Worker::new(model),
+            sees: false,
             tokenizer,
             model_id,
             reasoning_effort: ReasoningEffort::default(),
@@ -935,6 +964,12 @@ where
             self.tokenizer = self.tokenizer.with_own_texts(disk.own_texts());
         }
         self.worker = self.worker.with_disk_cache(disk);
+        self
+    }
+
+    /// Set whether the model has an encoder for pictures.
+    pub fn with_pictures(mut self, sees: bool) -> Self {
+        self.sees = sees;
         self
     }
 
@@ -969,7 +1004,7 @@ where
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(OutputEvent) -> bool,
     ) -> Result<Completion, ApiError> {
-        let messages = chat_messages(request)?;
+        let (messages, pictures) = chat_messages(request, self.sees)?;
         let requested = match &request.reasoning_effort {
             Some(name) => Some(name.parse::<ReasoningEffort>().map_err(|error| {
                 ApiError::new(400, "invalid_request_error", error).with_param("reasoning_effort")
@@ -1002,7 +1037,10 @@ where
         let mut calls = 0_usize;
         let result = self.worker.stream_muse(
             &self.tokenizer,
-            Prompt::text(&prompt),
+            Prompt {
+                ids: &prompt,
+                pictures,
+            },
             max_tokens,
             reply,
             cancel,
@@ -1300,10 +1338,18 @@ pub fn run_cli(args: &[String]) -> i32 {
                     arguments.context,
                     arguments.prefix_cache.then_some(sliding),
                 ) {
-                    Ok(loaded) => {
+                    Ok(mut loaded) => {
+                        let sees = match loaded.model.load_vision(&arguments.model) {
+                            Ok(sees) => sees,
+                            Err(error) => {
+                                eprintln!("cannot load the file for pictures: {error}");
+                                return 1;
+                            }
+                        };
                         return start_muse_server(
                             Box::new(
                                 MuseBackend::new_loaded(loaded.model, loaded.tokenizer, model_id)
+                                    .with_pictures(sees)
                                     .with_reasoning_effort(effort)
                                     .with_sampling(sampling)
                                     .with_disk_cache(disk),
@@ -1447,6 +1493,45 @@ fn a_follow_up_finds_what_muse_split_unlike_the_tokenizer() {
     let second = ask(&backend, &format!("{question},{answer},{question}"));
     let end = first.prompt_ids.len() + reply.len();
     assert_eq!(second.cached_prompt_tokens, end);
+}
+
+#[test]
+fn a_question_shows_its_pictures_only_to_a_model_that_sees() {
+    let look = |sees: bool, data: &str| {
+        let address = format!(r#"{{"url":"data:image/png;base64,{data}"}}"#);
+        let picture = format!(r#"{{"type":"image_url","image_url":{address}}}"#);
+        let text = r#"{"type":"text","text":"a"}"#;
+        let message = format!(r#"{{"role":"user","content":[{text},{picture},{text}]}}"#);
+        let body = format!(r#"{{"model":"muse","messages":[{message}]}}"#);
+        let request = parse_chat_request(body.as_bytes(), "muse").unwrap();
+        let backend = MuseBackend::new_loaded(
+            crate::generate::ScriptedModel::new(|_: &[u32], _| crate::muse_tokenizer::REPLY.into()),
+            crate::muse_tokenizer::reply_tokenizer(),
+            String::from("muse"),
+        );
+        let backend = backend.with_pictures(sees);
+        let completion = backend.generate(&request, &AtomicBool::new(false), &mut |_| true)?;
+        Ok::<_, ApiError>(completion.diagnostics.unwrap().prompt_ids)
+    };
+    let data = include_str!("../../../fixtures/pictures/post.png.base64");
+    let file = include_bytes!("../../../fixtures/pictures/post.png");
+    let picture = Picture::read(Vec::from(file)).unwrap();
+    let (before, behind) = ([200_023, 0, 200_080], [200_081, 0, 200_008]);
+    let shown = [&before[..], picture.numbers(), &behind].concat();
+    let prompt = look(true, data).unwrap();
+    assert!(prompt.windows(shown.len()).any(|ids| ids == shown));
+    for (sees, data, reason) in [
+        (false, data, "the model reads text only"),
+        (true, "?", "it is not in base64"),
+        (true, "Zm9v", "it is neither PNG nor JPEG"),
+    ] {
+        let error = look(sees, data).unwrap_err();
+        assert_eq!(
+            (error.status, error.param.as_deref()),
+            (400, Some("messages"))
+        );
+        assert_eq!(error.message, format!("a picture cannot be used: {reason}"));
+    }
 }
 
 #[test]

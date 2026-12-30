@@ -528,7 +528,7 @@ fn rejects_unsupported_modes_content_tools_and_arguments() {
     assert!(encode_chat_with_mode(&messages, &[], ReasoningMode::NonThinking).is_ok());
     let media = vec![Message::new(
         Role::User,
-        Some(Content::Parts(vec![ContentPart::Image])),
+        Some(Content::Parts(vec![ContentPart::Image(vec![7])])),
     )];
     assert_eq!(
         encode_chat(&media, &[]).expect_err("media must be rejected"),

@@ -1,4 +1,4 @@
-//! Muse Glimmer 1.5 BPE tokenizer and chat rendering without images and video.
+//! Muse Glimmer 1.5 BPE tokenizer and chat rendering without video.
 //!
 //! The pinned Muse Glimmer tokenizer is a 200k-token byte-level BPE vocabulary
 //! with 2048 added tokens and Unicode regex pre-tokenization. Ordinary
@@ -15,8 +15,10 @@ use tokenizers::{DecodeOptions, EncodeOptions};
 
 #[cfg(feature = "serve")]
 use crate::muse_tools::render_call_start;
-use crate::muse_tools::{Function, escape_header, render_call, render_functions, render_result};
-use crate::tokenizer::{Message, Role, TokenId, TokenizerError};
+use crate::muse_tools::{
+    Function, RESULT_END, escape_header, render_call, render_functions, render_result_start,
+};
+use crate::tokenizer::{Content, ContentPart, Message, Role, TokenId, TokenizerError};
 
 pub const MUSE_VOCAB_SIZE: u32 = 202_048;
 pub const MUSE_BOS_ID: u32 = 200_000;
@@ -132,6 +134,7 @@ impl MuseTokenizer {
             ids.extend(match piece {
                 Piece::Special(token) => self.encode_with(token, false)?,
                 Piece::Text(text) => self.encode_text(ids.len(), text)?,
+                Piece::Picture(numbers) => numbers.iter().map(|id| TokenId::new(*id)).collect(),
             });
         }
         Ok(ids)
@@ -253,6 +256,8 @@ impl MuseTokenizer {
 pub enum Piece {
     Special(&'static str),
     Text(String),
+    /// The numbers that stand for its tokens.
+    Picture(Vec<u32>),
 }
 
 /// How long the model reasons before it answers. The official chat template
@@ -280,11 +285,43 @@ impl std::str::FromStr for ReasoningEffort {
     }
 }
 
+fn unsupported(error: impl std::fmt::Display) -> MuseTokenizerError {
+    MuseTokenizerError::Unsupported(error.to_string())
+}
+
 fn message_text(message: &Message) -> Result<String, MuseTokenizerError> {
-    let parts = message
-        .content_text()
-        .map_err(|error| MuseTokenizerError::Unsupported(error.to_string()))?;
-    Ok(parts.join(""))
+    Ok(message.content_text().map_err(unsupported)?.join(""))
+}
+
+/// The texts of a message and its pictures between them.
+fn message_pieces(
+    message: &Message,
+    start: String,
+    end: &str,
+) -> Result<Vec<Piece>, MuseTokenizerError> {
+    let (mut pieces, mut text) = (Vec::new(), start);
+    match message.content() {
+        None => {}
+        Some(Content::Text(more)) => text.push_str(more),
+        Some(Content::Parts(parts)) => {
+            for part in parts {
+                match part {
+                    ContentPart::Text(more) => text.push_str(more),
+                    ContentPart::Image(numbers) => pieces.extend([
+                        Piece::Text(take(&mut text)),
+                        Piece::Special("<|image_start|>"),
+                        Piece::Picture(Vec::from(&numbers[..])),
+                        Piece::Special("<|image_end|>"),
+                    ]),
+                    ContentPart::Video | ContentPart::Audio => {
+                        return Err(unsupported(TokenizerError::UnsupportedContent));
+                    }
+                }
+            }
+        }
+    }
+    pieces.push(Piece::Text(text + end));
+    Ok(pieces)
 }
 
 fn push_message(
@@ -293,16 +330,25 @@ fn push_message(
     body: impl Into<String>,
     end: &'static str,
 ) {
+    push_pieces(output, header, [Piece::Text(body.into())], end);
+}
+
+fn push_pieces(
+    output: &mut Vec<Piece>,
+    header: impl Into<String>,
+    body: impl IntoIterator<Item = Piece>,
+    end: &'static str,
+) {
     output.extend([
         Piece::Special("<|start|>"),
         Piece::Text(header.into()),
         Piece::Special("<|message|>"),
-        Piece::Text(body.into()),
-        Piece::Special(end),
     ]);
+    output.extend(body);
+    output.push(Piece::Special(end));
 }
 
-/// Render Muse Glimmer 1.5's chat template without images and video.
+/// Render Muse Glimmer 1.5's chat template without video.
 pub fn render_chat(
     messages: &[Message],
     tools: &[Function],
@@ -368,12 +414,13 @@ pub fn render_chat(
     ));
     push_message(&mut output, "system", system_parts.join("\n\n"), "<|eot|>");
     for (index, message) in rest.iter().enumerate() {
-        let body = message_text(message)?;
+        let body = || message_pieces(message, String::new(), "");
         match message.role_ref() {
-            Role::System => push_message(&mut output, "system", body, "<|eot|>"),
-            Role::Developer => push_message(&mut output, "developer", body, "<|eot|>"),
-            Role::User => push_message(&mut output, "user", body, "<|eot|>"),
+            Role::System => push_pieces(&mut output, "system", body()?, "<|eot|>"),
+            Role::Developer => push_pieces(&mut output, "developer", body()?, "<|eot|>"),
+            Role::User => push_pieces(&mut output, "user", body()?, "<|eot|>"),
             Role::Assistant => {
+                let body = message_text(message)?;
                 let reasoning = message.reasoning_text();
                 if let Some(text) = reasoning
                     && !text.is_empty()
@@ -407,8 +454,9 @@ pub fn render_chat(
                         ))
                     })?;
                 let header = format!("tool {}", escape_header(call.name()));
-                let body = render_result(call.name(), &body);
-                push_message(&mut output, header, body, "<|eot|>");
+                let start = render_result_start(call.name());
+                let body = message_pieces(message, start, RESULT_END)?;
+                push_pieces(&mut output, header, body, "<|eot|>");
             }
         }
     }
@@ -549,7 +597,9 @@ pub(crate) fn reply_tokenizer() -> MuseTokenizer {
             {"id":200007,"content":"<|eom|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
             {"id":200008,"content":"<|eot|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
             {"id":200022,"content":"<|start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
-            {"id":200023,"content":"<|message|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}
+            {"id":200023,"content":"<|message|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+            {"id":200080,"content":"<|image_start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+            {"id":200081,"content":"<|image_end|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}
         ],
         "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
         "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
@@ -557,7 +607,8 @@ pub(crate) fn reply_tokenizer() -> MuseTokenizer {
             "a":0,"ã":1,"ģ":2,"Ĥ":3,"aã":4,"assistant":5," to=self":6," to=commentary":7," to=user":8,"5":9,
             " to=now":10,"<atem:function_calls>\n<atem:invoke name=\"now\">\n":11,"</atem:invoke>\n</atem:function_calls>":12,
             "<atem:parameter name=\"at\">7</atem:parameter>\n</atem:invoke>\n</atem:function_calls>":13,
-            "<|eom|>":200007,"<|eot|>":200008,"<|start|>":200022,"<|message|>":200023
+            "<|eom|>":200007,"<|eot|>":200008,"<|start|>":200022,"<|message|>":200023,
+            "<|image_start|>":200080,"<|image_end|>":200081
         },"merges":[]}
     }"#,
     )

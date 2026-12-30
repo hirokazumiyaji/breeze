@@ -6,7 +6,7 @@ use breeze_cli::muse_tokenizer::{
     ReasoningEffort, is_stop_token, is_valid_token, stop_token_ids,
 };
 use breeze_cli::muse_tools::Function;
-use breeze_cli::tokenizer::{Message, TokenId, ToolCall};
+use breeze_cli::tokenizer::{Content, ContentPart, Message, Role, TokenId, ToolCall};
 
 fn tokenizer() -> MuseTokenizer {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse/tokenizer.json");
@@ -28,8 +28,9 @@ fn render_chat(
         effort,
     )?;
     let texts = pieces.iter().map(|piece| match piece {
-        Piece::Special(text) => text,
-        Piece::Text(text) => &text[..],
+        Piece::Special(text) => String::from(*text),
+        Piece::Text(text) => String::from(text),
+        Piece::Picture(numbers) => format!("{numbers:?}"),
     });
     Ok(texts.collect())
 }
@@ -178,6 +179,32 @@ fn a_tool_result_belongs_to_the_latest_call_with_its_id() {
     }
     messages.push(Message::tool("done", "call_2"));
     assert!(render(&messages).is_err());
+}
+
+#[test]
+fn pictures_stand_between_the_texts_of_a_message() {
+    let text = |text: &str| ContentPart::Text(String::from(text));
+    let picture = |number| ContentPart::Image(vec![number; 2]);
+    let message = |role, parts| Message::new(role, Some(Content::Parts(parts)));
+    let question = [text("a"), picture(7), picture(8), text("b"), text("c")];
+    let messages = [
+        message(Role::User, Vec::from(question)),
+        Message::assistant("").with_tool_calls(vec![call("call_1", "read", "{}")]),
+        message(Role::Tool, vec![picture(9)]).with_tool_call_id("call_1"),
+    ];
+    let render =
+        |messages: &[Message]| render_chat(messages, &[], true, None, &ReasoningEffort::Low);
+    let rendered = render(&messages).unwrap();
+    let [seven, eight, nine] =
+        [7, 8, 9].map(|number| format!("<|image_start|>[{number}, {number}]<|image_end|>"));
+    for expected in [
+        format!("<|start|>user<|message|>a{seven}{eight}bc<|eot|>"),
+        format!("<|message|><tool_output name=\"read\">\n{nine}\n</tool_output><|eot|>"),
+    ] {
+        assert!(rendered.contains(&expected), "{rendered}");
+    }
+    assert!(render(&[message(Role::System, vec![picture(7)])]).is_err());
+    assert!(render(&[message(Role::User, vec![ContentPart::Audio])]).is_err());
 }
 
 /// Agents read and write files with such texts.

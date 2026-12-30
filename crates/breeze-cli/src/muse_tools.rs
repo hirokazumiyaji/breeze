@@ -158,12 +158,13 @@ pub(crate) fn render_call(call: &ToolCall, functions: &[Function]) -> String {
     format!("{start}{parameters}</atem:invoke>\n</atem:function_calls>")
 }
 
-pub(crate) fn render_result(name: &str, result: &str) -> String {
-    format!(
-        "<tool_output name=\"{}\">\n{result}\n</tool_output>",
-        escape_attribute(name)
-    )
+/// What stands before the result of a function.
+pub(crate) fn render_result_start(name: &str) -> String {
+    format!("<tool_output name=\"{}\">\n", escape_attribute(name))
 }
+
+/// What stands behind the result of a function.
+pub(crate) const RESULT_END: &str = "\n</tool_output>";
 
 /// What the schema of a function says about its arguments.
 fn properties<'a>(

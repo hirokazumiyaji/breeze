@@ -442,8 +442,37 @@ fn agents_send_text_parts_a_second_system_message_and_hints() {
         .map(|message| message.content.as_str())
         .collect();
     assert_eq!(contents, ["be brief", "summary", "x", ""]);
-    let error = parse(r#"[{"type":"image_url","image_url":{"url":"a"}}]"#).expect_err("reject");
-    assert_eq!(error.param.as_deref(), Some("messages"));
+}
+
+#[test]
+fn a_question_may_have_pictures_between_its_texts() {
+    let parse = |content: &str| {
+        let message = format!(r#"{{"role":"user","content":{content}}}"#);
+        let body = format!(r#"{{"model":"test-model","messages":[{message}]}}"#);
+        parse_chat_request(body.as_bytes(), "test-model")
+    };
+    let request = parse(
+        r#"[
+            {"type":"text","text":"a"},
+            {"type":"image_url","image_url":{"url":"b","detail":"high"}},
+            {"type":"text","text":"c"},
+            {"type":"text","text":"d"},
+            {"type":"image_url","image_url":{"url":"e"}}
+        ]"#,
+    );
+    let message = request.unwrap().messages.remove(0);
+    let pictures = [("b", "cd"), ("e", "")];
+    let pictures = pictures.map(|(data, text)| (String::from(data), String::from(text)));
+    assert_eq!(
+        (message.content.as_str(), message.pictures),
+        ("a", Vec::from(pictures))
+    );
+    assert!(parse(r#"[{"type":"image_url","image_url":{"url":"a"}}]"#).is_ok());
+    for part in [r#""image_url","image_url":{}"#, r#""input_audio""#] {
+        let content = format!(r#"[{{"type":"text","text":"a"}},{{"type":{part}}}]"#);
+        let error = parse(&content).unwrap_err();
+        assert_eq!(error.param.as_deref(), Some("messages"));
+    }
 }
 
 #[test]

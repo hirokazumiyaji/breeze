@@ -301,10 +301,11 @@ pub enum Role {
     Tool,
 }
 
-/// One content part. Only text parts are supported by Breeze.
+/// One content part. Qwen only supports text parts, and Muse also images.
 pub enum ContentPart {
     Text(String),
-    Image,
+    /// The numbers that stand for its tokens.
+    Image(Vec<u32>),
     Video,
     Audio,
 }
@@ -389,6 +390,10 @@ impl Message {
         &self.role
     }
 
+    pub(crate) fn content(&self) -> Option<&Content> {
+        self.content.as_ref()
+    }
+
     pub(crate) fn content_text(&self) -> Result<Vec<&str>, TokenizerError> {
         collect_text_parts(self.content.as_ref())
     }
@@ -432,7 +437,7 @@ fn collect_text_parts(content: Option<&Content>) -> Result<Vec<&str>, TokenizerE
                                 parts.push(text.as_str());
                             }
                         }
-                        ContentPart::Image | ContentPart::Video | ContentPart::Audio => {
+                        ContentPart::Image(_) | ContentPart::Video | ContentPart::Audio => {
                             return Err(TokenizerError::UnsupportedContent);
                         }
                     }
