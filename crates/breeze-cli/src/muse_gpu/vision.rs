@@ -1,11 +1,19 @@
 //! Turns pictures into embeddings for Muse.
 
+use std::iter;
+use std::path::Path;
+
+use breeze_core::quant::{bf16_to_f32, f32_to_f16};
+use breeze_models::ModelError;
 use breeze_msl::Weights;
 
 use super::{
     Gpu, binding, compute_layout, create_buffer, f32_bytes, make_bind_group, module_pipeline,
-    record_pass, storage_entry, uniform_buffer, uniform_entry, upload_f32,
+    open_gpu, record_pass, storage_entry, uniform_buffer, uniform_entry, upload_f32,
 };
+use crate::backend::BackendError;
+use crate::muse_backend::map_layers;
+use crate::muse_gguf::{GGML_TYPE_BF16, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0, GgufFile};
 
 #[cfg(test)]
 mod tests;
@@ -16,8 +24,12 @@ const HEADS: usize = 16;
 /// Half of the pairs of channels of a head turn by the column of a patch, the others
 /// by its row.
 const PAIRS: usize = HIDDEN / HEADS / 4;
-/// How many patches a window has across and down.
+/// How many patches a window has across and down. The encoder knows as many positions.
 const WINDOW: usize = 32;
+/// How many pixels a patch has across and down.
+const PATCH: usize = 14;
+/// The values of the pixels of a patch.
+const PIXELS: usize = 3 * PATCH * PATCH;
 /// The rows and the tokens of a product come in tiles of this size.
 const TILE: usize = 64;
 /// How many patches the wide projections take at a time, which bounds their memory.
@@ -35,10 +47,12 @@ struct Kernels {
     /// For FP16 weights, Q4_1 and Q8_0.
     products: [Kernel; 3],
     attention: Kernel,
+    begin: Kernel,
     norm: Kernel,
     split: Kernel,
     add: Kernel,
     gelu: Kernel,
+    merge: Kernel,
 }
 
 impl Kernels {
@@ -62,10 +76,12 @@ impl Kernels {
             products: [Weights::Half, Weights::Q4_1, Weights::Q8_0]
                 .map(|weights| kernel(&breeze_msl::prefill(device, &weights), "prefill", 2)),
             attention: kernel(&attention, "window_attention", 4),
+            begin: kernel(&steps, "begin", 4),
             norm: kernel(&steps, "norm", 2),
             split: kernel(&steps, "split", 4),
             add: kernel(&steps, "add", 2),
             gelu: kernel(&steps, "gelu", 2),
+            merge: kernel(&steps, "merge", 3),
             gpu,
         }
     }
@@ -327,6 +343,189 @@ impl Patches {
             places,
         }
     }
+}
+
+/// Reads the tensors of the encoder into buffers.
+struct Loader<'a> {
+    file: GgufFile,
+    gpu: &'a Gpu,
+}
+
+impl Loader<'_> {
+    fn matrix(&self, name: &str, shape: [usize; 2], bias: &[f32]) -> Result<Matrix, BackendError> {
+        let (kind, bytes) = self.file.rows(&format!("{name}.weight"), shape)?;
+        let is_whole = shape[0].is_multiple_of(32) && shape[1].is_multiple_of(TILE);
+        let (weights, bytes) = match kind {
+            GGML_TYPE_Q4_1 if is_whole => (Weights::Q4_1, bytes),
+            GGML_TYPE_Q8_0 if is_whole => (Weights::Q8_0, bytes),
+            GGML_TYPE_BF16 if is_whole => {
+                let values = bytes.as_chunks::<2>().0.iter();
+                let values = values.map(|&bits| bf16_to_f32(u16::from_le_bytes(bits)));
+                (Weights::Half, halves(values).collect())
+            }
+            _ => return Err(BackendError::Model(ModelError::InvalidTensor)),
+        };
+        Ok(Matrix::new(self.gpu, &weights, shape, &bytes, bias))
+    }
+
+    /// The sum of the matrices for two frames, because both show the picture.
+    fn patches(&self) -> Result<Matrix, BackendError> {
+        let frame = |name| self.file.f32_values(name, PIXELS * HIDDEN);
+        let [first, second] = ["v.patch_embd.weight", "v.patch_embd.weight.1"].map(frame);
+        let (first, second) = (first?, second?);
+        let columns = PIXELS.next_multiple_of(32);
+        let mut bytes = Vec::with_capacity(columns * HIDDEN * 2);
+        for (first, second) in first.chunks(PIXELS).zip(second.chunks(PIXELS)) {
+            let row = first.iter().zip(second).map(|(a, b)| a + b);
+            bytes.extend(halves(row.chain(iter::repeat(0.0)).take(columns)));
+        }
+        let (shape, bias) = ([columns, HIDDEN], [0.0; HIDDEN]);
+        Ok(Matrix::new(self.gpu, &Weights::Half, shape, &bytes, &bias))
+    }
+
+    fn norm(&self, name: &str) -> Result<wgpu::Buffer, BackendError> {
+        let mut factors = self.file.f32_values(&format!("{name}.weight"), HIDDEN)?;
+        factors.extend(self.file.f32_values(&format!("{name}.bias"), HIDDEN)?);
+        Ok(upload_f32(&self.gpu.device, &self.gpu.queue, &factors))
+    }
+
+    fn layer(&self, index: usize, wide: usize) -> Result<Layer, BackendError> {
+        let matrix = |name, shape: [usize; 2]| {
+            let name = format!("v.blk.{index}.{name}");
+            let bias = self.file.f32_values(&format!("{name}.bias"), shape[1])?;
+            self.matrix(&name, shape, &bias)
+        };
+        let square = |name| matrix(name, [HIDDEN, HIDDEN]);
+        let norm = |name| self.norm(&format!("v.blk.{index}.{name}"));
+        Ok(Layer {
+            norms: [norm("ln1")?, norm("ln2")?],
+            qkv: [square("attn_q")?, square("attn_k")?, square("attn_v")?],
+            out: square("attn_out")?,
+            up: matrix("ffn_up", [HIDDEN, wide])?,
+            down: matrix("ffn_down", [wide, HIDDEN])?,
+        })
+    }
+}
+
+/// The encoder of pictures that comes with Muse.
+pub(super) struct Vision {
+    kernels: Kernels,
+    patches: Matrix,
+    positions: wgpu::Buffer,
+    /// The norms of all layers together: ahead of the first and after the last.
+    norms: [wgpu::Buffer; 2],
+    layers: Vec<Layer>,
+    /// Channels of the wide projections in the layers.
+    wide: usize,
+    /// Turns 2 by 2 patches into an embedding.
+    adapter: [Matrix; 3],
+}
+
+impl Vision {
+    /// Embeddings have `width` channels.
+    pub(super) fn load(path: &Path, width: usize) -> Result<Self, BackendError> {
+        let kernels = Kernels::new(open_gpu(true)?);
+        let gpu = &kernels.gpu;
+        let file = GgufFile::open(path)?;
+        let loader = Loader { file, gpu };
+        let layers = loader.file.number("clip.vision.block_count")?;
+        let wide = loader.file.number("clip.vision.feed_forward_length")?;
+        let positions = loader
+            .file
+            .f32_values("v.position_embd.weight", WINDOW * WINDOW * HIDDEN)?;
+        let [_, middle] = loader.file.shape("mm.0.weight")?;
+        let adapter = |name, shape: [usize; 2]| loader.matrix(name, shape, &vec![0.0; shape[1]]);
+        Ok(Self {
+            patches: loader.patches()?,
+            positions: upload_f32(&gpu.device, &gpu.queue, &positions),
+            norms: [loader.norm("v.pre_ln")?, loader.norm("v.post_ln")?],
+            layers: map_layers(0..layers, |index| loader.layer(index, wide))?,
+            wide,
+            adapter: [
+                adapter("mm.0", [4 * HIDDEN, middle])?,
+                adapter("mm.1", [middle, middle])?,
+                adapter("mm.2", [middle, width])?,
+            ],
+            kernels,
+        })
+    }
+
+    /// Returns an embedding for each 28 by 28 pixels, row by row. A pixel has a value
+    /// for red, green and blue, and `tokens` counts the embeddings across and down.
+    pub(super) fn encode(
+        &self,
+        pixels: &[u8],
+        tokens: [usize; 2],
+    ) -> Result<Vec<f32>, BackendError> {
+        let kernels = &self.kernels;
+        let [columns, rows] = tokens.map(|count| 2 * count);
+        let patches = Patches::new(kernels, [columns, rows], self.wide);
+        let count = patches.places.len();
+        let values: [u16; 256] =
+            std::array::from_fn(|value| f32_to_f16((value as f32 / 255.0 - 0.5) / 0.5));
+        let input = pack(self.patches.columns, count, |patch, column| {
+            let [x, y] = patches.places[patch];
+            let color = column / (PATCH * PATCH);
+            let (down, across) = (column / PATCH % PATCH, column % PATCH);
+            let pixel = (y * PATCH + down) * columns * PATCH + x * PATCH + across;
+            // There are no pixels for the empty places, which lie below the picture.
+            let value = pixels.get(pixel * 3 + color);
+            value.map_or(0, |&value| values[usize::from(value)])
+        });
+        let input = kernels.buffer(input.len(), &input);
+        kernels.gpu.submit(|pass| {
+            let [input, projected, norm, places, positions, hidden] = [
+                &input,
+                &patches.projected,
+                &self.norms[0],
+                &patches.place_buffer,
+                &self.positions,
+                &patches.hidden,
+            ]
+            .map(|buffer| buffer.slice(..));
+            kernels.product(pass, &self.patches, input, projected, count);
+            let buffers = [projected, norm, places, positions, hidden];
+            kernels.record(pass, &kernels.begin, &buffers, &[columns, rows], [count, 1]);
+        });
+        for (index, layer) in self.layers.iter().enumerate() {
+            let everywhere = index % 4 == 3 || index + 1 == self.layers.len();
+            kernels
+                .gpu
+                .submit(|pass| layer.record(kernels, pass, &patches, everywhere));
+        }
+
+        let [first, second, last] = &self.adapter;
+        let tokens = tokens[0] * tokens[1];
+        let padded = tokens.next_multiple_of(TILE);
+        let joined = kernels.buffer(padded * first.columns * 2, &[]);
+        let middle = kernels.buffer(padded * first.rows * 4, &[]);
+        let middle_packed = kernels.buffer(padded * first.rows * 2, &[]);
+        let output = kernels.buffer(padded * last.rows * 4, &[]);
+        kernels.gpu.submit(|pass| {
+            let buffers = [
+                &patches.hidden,
+                &self.norms[1],
+                &patches.place_buffer,
+                &joined,
+            ]
+            .map(|buffer| buffer.slice(..));
+            kernels.record(pass, &kernels.merge, &buffers, &[columns, rows], [count, 1]);
+            let mut input = joined.slice(..);
+            for matrix in [first, second] {
+                kernels.product(pass, matrix, input, middle.slice(..), tokens);
+                let buffers =
+                    [&middle, &matrix.bias, &middle_packed].map(|buffer| buffer.slice(..));
+                kernels.record(pass, &kernels.gelu, &buffers, &[matrix.rows], [tokens, 1]);
+                input = middle_packed.slice(..);
+            }
+            kernels.product(pass, last, input, output.slice(..), tokens);
+        });
+        kernels.gpu.read(&output, (tokens * last.rows * 4) as u64)
+    }
+}
+
+fn halves(values: impl Iterator<Item = f32>) -> impl Iterator<Item = u8> {
+    values.flat_map(|value| f32_to_f16(value).to_le_bytes())
 }
 
 /// Puts FP16 values in the order in which a product reads its inputs.

@@ -3,7 +3,8 @@
 //! Supports the GGUF v3 container used by Unsloth's Muse Glimmer 1.5
 //! `UD-Q4_K_XL` export and its DFlash2 draft model: F32 norms with GGML Q4_K
 //! and BF16 matrices. The Q4_K payload is kept packed and dequantized per row
-//! during matvec.
+//! during matvec. The picture encoder has a file of its own with Q4_1 and Q8_0
+//! matrices, which only Metal kernels read.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -25,8 +26,10 @@ use crate::sampling::Sampling;
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const MAX_HEADER_BYTES: usize = 256 * 1024 * 1024;
 const GGML_TYPE_F32: u32 = 0;
+pub(crate) const GGML_TYPE_Q4_1: u32 = 3;
+pub(crate) const GGML_TYPE_Q8_0: u32 = 8;
 const GGML_TYPE_Q4_K: u32 = 12;
-const GGML_TYPE_BF16: u32 = 30;
+pub(crate) const GGML_TYPE_BF16: u32 = 30;
 const Q4_K_BLOCK_ELEMENTS: u64 = 256;
 
 const DRAFT_CONV_TAPS: usize = 2;
@@ -39,7 +42,7 @@ struct GgufTensor {
     size: u64,
 }
 
-struct GgufFile {
+pub(crate) struct GgufFile {
     file: File,
     data_start: u64,
     tensors: BTreeMap<String, GgufTensor>,
@@ -226,6 +229,8 @@ fn parse_header(file: File, len: u64) -> Result<GgufFile, BackendError> {
         let (block_elements, block_bytes) = match kind {
             GGML_TYPE_F32 => (1, 4),
             GGML_TYPE_BF16 => (1, 2),
+            GGML_TYPE_Q4_1 => (32, 20),
+            GGML_TYPE_Q8_0 => (32, 34),
             GGML_TYPE_Q4_K => (Q4_K_BLOCK_ELEMENTS, 144),
             other => {
                 return Err(BackendError::Json(format!(
@@ -347,7 +352,7 @@ fn split_rotary_pairs(data: &mut [u8], rows: usize, head_dim: usize) -> Result<(
 }
 
 impl GgufFile {
-    fn open(path: &Path) -> Result<Self, BackendError> {
+    pub(crate) fn open(path: &Path) -> Result<Self, BackendError> {
         let file = File::open(path).map_err(|error| BackendError::Io(error.to_string()))?;
         let len = file
             .metadata()
@@ -356,13 +361,13 @@ impl GgufFile {
         parse_header(file, len)
     }
 
-    fn number(&self, key: &str) -> Result<usize, BackendError> {
+    pub(crate) fn number(&self, key: &str) -> Result<usize, BackendError> {
         let number = self.numbers.get(key).map(|&number| number as usize);
         number.ok_or_else(|| BackendError::Json(format!("GGUF file has no {key}")))
     }
 
     /// The columns and the rows of a matrix.
-    fn shape(&self, name: &str) -> Result<[usize; 2], BackendError> {
+    pub(crate) fn shape(&self, name: &str) -> Result<[usize; 2], BackendError> {
         let tensor = self
             .tensors
             .get(name)
@@ -374,7 +379,11 @@ impl GgufFile {
     }
 
     /// The type of a matrix and its rows as the file stores them.
-    fn rows(&self, name: &str, shape: [usize; 2]) -> Result<(u32, Vec<u8>), BackendError> {
+    pub(crate) fn rows(
+        &self,
+        name: &str,
+        shape: [usize; 2],
+    ) -> Result<(u32, Vec<u8>), BackendError> {
         if self.shape(name)? != shape {
             return Err(BackendError::Model(ModelError::InvalidTensor));
         }
@@ -403,7 +412,7 @@ impl GgufFile {
         Ok(bytes)
     }
 
-    fn f32_values(&self, name: &str, expected: usize) -> Result<Vec<f32>, BackendError> {
+    pub(crate) fn f32_values(&self, name: &str, expected: usize) -> Result<Vec<f32>, BackendError> {
         Self::decode_f32(&self.read_tensor(name, GGML_TYPE_F32)?, expected)
     }
 
