@@ -30,6 +30,7 @@ pub mod muse_metal_forward;
 pub mod muse_tokenizer;
 pub mod muse_tools;
 pub mod options;
+pub mod pictures;
 mod requests;
 #[cfg(feature = "serve")]
 pub mod responses;
