@@ -13,7 +13,7 @@ use breeze_models::Model;
 use breeze_models::qwen4::forward::Qwen4State;
 
 use crate::backend::{BackendError, load_source_with_budget, load_source_with_hardware};
-use crate::generate::{FinishReason, GenerateError, StateCursor, Worker};
+use crate::generate::{FinishReason, GenerateError, Prompt, StateCursor, Worker};
 use crate::muse_backend::{is_muse_model, load_muse};
 use crate::muse_gguf::recommended_sampling;
 use crate::muse_tokenizer::{MuseTokenizer, ReasoningEffort, ReplyText};
@@ -354,7 +354,7 @@ where
         let mut write_error = None;
         let result = worker.stream_muse(
             tokenizer,
-            &prompt,
+            Prompt::text(&prompt),
             arguments.max_tokens,
             Reply::new(sampling),
             &cancel,

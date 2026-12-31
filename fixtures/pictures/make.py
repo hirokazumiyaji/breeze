@@ -25,3 +25,10 @@ for name, picture, tokens in [
         pixels.write(picture.resize(size, Image.Resampling.LANCZOS).tobytes())
 
 Image.new("1", (8001, 1)).save("long.png")
+
+# Every square is a token.
+for name, rows in [("board.png", ["#..", ".##"]), ("post.png", [".", "#", "."])]:
+    squares = [255 * (square == ".") for row in rows for square in row]
+    board = Image.frombytes("L", (len(rows[0]), len(rows)), bytes(squares))
+    board = board.resize([28 * side for side in board.size], Image.Resampling.NEAREST)
+    board.save(name)
