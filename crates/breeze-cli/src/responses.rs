@@ -3,8 +3,8 @@
 use std::mem;
 
 use crate::api::{
-    ApiError, ChatRequest, PARAGRAPH, RequestMessage, ResponseToolCall, Usage, fields_of, flag,
-    invalid, left_out, number, positive, quoted, read_body, take, take_text,
+    ApiError, ChatRequest, Part, RequestMessage, ResponseToolCall, Usage, append, fields_of, flag,
+    invalid, number, positive, quoted, read_body, take, take_any, take_text, unknown,
 };
 use crate::json::{JsonValue, OrderedJson};
 use crate::muse_tools::Function;
@@ -13,21 +13,20 @@ use crate::sse::event;
 #[cfg(test)]
 use crate::sse::{assert_events, completion};
 
-fn read_texts(content: OrderedJson) -> Option<Vec<String>> {
+fn read_parts(content: OrderedJson) -> Option<Vec<Part>> {
     let parts = match content {
-        OrderedJson::String(text) => return Some(vec![text]),
+        OrderedJson::String(text) => return Some(vec![Part::Text(text)]),
         OrderedJson::Array(parts) => parts,
         _ => return None,
     };
     let read = |mut part| {
         let kind = take_text(&mut part, "type")?;
-        Some(take_text(&mut part, "text").unwrap_or_else(|| left_out(&kind)))
+        if kind == "input_image" {
+            return take_any(&mut part, &["image_url", "file_id"]).map(Part::Picture);
+        }
+        Some(take_text(&mut part, "text").map_or_else(|| unknown(&kind), Part::Text))
     };
     parts.into_iter().map(read).collect()
-}
-
-fn read_text(content: OrderedJson) -> Option<String> {
-    Some(read_texts(content)?.join(PARAGRAPH))
 }
 
 const RULES: &str = "# AGENTS.md instructions";
@@ -63,33 +62,36 @@ fn reply(messages: &mut Vec<RequestMessage>) -> &mut RequestMessage {
     &mut messages[last]
 }
 
-fn append(text: &mut String, more: &str) {
-    if !text.is_empty() {
-        text.push_str(PARAGRAPH);
-    }
-    text.push_str(more);
-}
-
 fn read_item(mut item: OrderedJson, messages: &mut Vec<RequestMessage>) -> Option<()> {
     let kind = take_text(&mut item, "type");
     match kind.as_deref() {
         None | Some("message") => {
             let role = take_text(&mut item, "role")?;
-            let texts = read_texts(take(&mut item, "content")?)?;
+            let parts = read_parts(take(&mut item, "content")?)?;
             let begins = messages.iter().all(|message| message.role == "system");
-            if begins && (role == "developer" || texts.iter().all(|text| is_context(text))) {
-                texts.into_iter().for_each(|text| share(text, messages));
+            let is_instruction = |part: &Part| match part {
+                Part::Text(text) => role == "developer" || is_context(text),
+                Part::Picture(_) => false,
+            };
+            if begins && parts.iter().all(is_instruction) {
+                for part in parts {
+                    if let Part::Text(text) = part {
+                        share(text, messages);
+                    }
+                }
                 return Some(());
             }
-            let text = texts.join(PARAGRAPH);
             match role.as_str() {
-                "assistant" => append(&mut reply(messages).content, &text),
-                "system" | "developer" | "user" => messages.push(RequestMessage::new(role, text)),
+                "assistant" => reply(messages).extend(parts),
+                "system" | "developer" | "user" => {
+                    messages.push(RequestMessage::with_parts(role, parts));
+                }
                 _ => return None,
             }
         }
         Some("reasoning") => {
-            if let Some(text) = take(&mut item, "content").and_then(read_text) {
+            if let Some(parts) = take(&mut item, "content").and_then(read_parts) {
+                let text = RequestMessage::with_parts("assistant", parts).content;
                 let reasoning = &mut reply(messages).reasoning_content;
                 append(reasoning.get_or_insert_default(), &text);
             }
@@ -108,7 +110,7 @@ fn read_item(mut item: OrderedJson, messages: &mut Vec<RequestMessage>) -> Optio
         }
         Some("function_call_output") => messages.push(RequestMessage {
             tool_call_id: Some(take_text(&mut item, "call_id")?),
-            ..RequestMessage::new("tool", read_text(take(&mut item, "output")?)?)
+            ..RequestMessage::with_parts("tool", read_parts(take(&mut item, "output")?)?)
         }),
         Some("compaction_trigger") => messages.push(RequestMessage::new("user", SUM_UP)),
         Some("compaction") => {
@@ -209,6 +211,7 @@ pub fn parse_responses_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         stream: flag(&fields, "stream", false)?,
         token_limit_field: "max_output_tokens",
         may_fill_context: true,
+        may_miss_pictures: true,
         temperature: number(&fields, "temperature", 2.0)?,
         top_p: number(&fields, "top_p", 1.0)?,
         reasoning_effort: effort.map(String::from),
@@ -445,6 +448,8 @@ fn what_names_the_folder_comes_after_the_rules() {
         r#"[{{"role":"user","content":[{environment},{{"type":"input_text","text":"d"}}]}}]"#
     );
     assert_eq!(read(&quoted, "").unwrap().messages[0].role, "user");
+    let picture = r#"[{"role":"user","content":[{"type":"input_image","image_url":"a"}]}]"#;
+    assert_eq!(read(picture, "").unwrap().messages[0].role, "user");
 }
 
 /// Only the same text matches the reply in the cache.
@@ -453,7 +458,9 @@ fn what_the_model_wrote_is_one_message_again() {
     let input = r#"[
         {"type":"message","role":"user","content":[
             {"type":"input_text","text":"a"},
-            {"type":"input_image","image_url":"data:"}
+            {"type":"input_image","image_url":"data:g","detail":"high"},
+            {"type":"input_text","text":"h"},
+            {"type":"input_file","file_id":"i"}
         ]},
         {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":null,
             "content":[{"type":"reasoning_text","text":"b\n"}]},
@@ -464,10 +471,13 @@ fn what_the_model_wrote_is_one_message_again() {
         {"type":"message","role":"assistant","content":[{"type":"output_text","text":"f"}]}
     ]"#;
     let expected = [
-        RequestMessage::new(
-            "user",
-            "a\n\n[input_image left out: the model reads text only]",
-        ),
+        RequestMessage {
+            pictures: vec![(
+                String::from("data:g"),
+                String::from("h\n\n[input_file left out: the model cannot read it]"),
+            )],
+            ..RequestMessage::new("user", "a")
+        },
         RequestMessage {
             reasoning_content: Some(String::from("b\n")),
             ..RequestMessage::new("assistant", "c\n")
@@ -488,7 +498,7 @@ fn calls_and_their_results_are_messages_like_those_of_the_model() {
         {"type":"function_call_output","call_id":"1","output":"e"},
         {"type":"function_call_output","call_id":"2","output":[
             {"type":"input_text","text":"f"},
-            {"type":"input_image","image_url":"data:"}
+            {"type":"input_image","image_url":"data:g"}
         ]},
         {"type":"function_call","call_id":"3","name":"now","arguments":"{}"}
     ]"#;
@@ -508,10 +518,10 @@ fn calls_and_their_results_are_messages_like_those_of_the_model() {
             ..RequestMessage::new("assistant", "c")
         },
         result("1", "e"),
-        result(
-            "2",
-            "f\n\n[input_image left out: the model reads text only]",
-        ),
+        RequestMessage {
+            pictures: vec![(String::from("data:g"), String::new())],
+            ..result("2", "f")
+        },
         RequestMessage {
             tool_calls: vec![call("3", "now", "{}")],
             ..RequestMessage::new("assistant", "")

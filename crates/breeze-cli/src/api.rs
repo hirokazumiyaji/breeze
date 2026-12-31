@@ -200,6 +200,13 @@ impl ChatResponse {
     }
 }
 
+/// A part of a message.
+pub(crate) enum Part {
+    Text(String),
+    /// A file in base64.
+    Picture(String),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct RequestMessage {
     pub role: String,
@@ -224,8 +231,24 @@ impl RequestMessage {
         }
     }
 
+    pub(crate) fn with_parts(role: impl Into<String>, parts: Vec<Part>) -> Self {
+        let mut message = Self::new(role, "");
+        message.extend(parts);
+        message
+    }
+
+    /// Goes on with the texts as paragraphs and the pictures between them.
+    pub(crate) fn extend(&mut self, parts: Vec<Part>) {
+        for part in parts {
+            match part {
+                Part::Text(text) => append(self.last_text(), &text),
+                Part::Picture(data) => self.pictures.push((data, String::new())),
+            }
+        }
+    }
+
     /// The text that goes on.
-    fn last_text(&mut self) -> &mut String {
+    pub(crate) fn last_text(&mut self) -> &mut String {
         match self.pictures.last_mut() {
             Some((_, text)) => text,
             None => &mut self.content,
@@ -242,6 +265,8 @@ pub struct ChatRequest {
     pub token_limit_field: &'static str,
     /// Whether the reply may end before `max_tokens` because the context is full.
     pub may_fill_context: bool,
+    /// Whether a note may stand for a picture that cannot be used.
+    pub may_miss_pictures: bool,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub reasoning_effort: Option<String>,
@@ -495,9 +520,27 @@ pub(crate) fn take_text(object: &mut OrderedJson, name: &str) -> Option<String> 
 /// Goes between the parts of a message.
 pub(crate) const PARAGRAPH: &str = "\n\n";
 
-/// Stands for a part of a message that is not text.
-pub(crate) fn left_out(kind: &str) -> String {
-    format!("[{kind} left out: the model reads text only]")
+/// Goes on with another paragraph.
+pub(crate) fn append(text: &mut String, more: &str) {
+    if !text.is_empty() && !more.is_empty() {
+        text.push_str(PARAGRAPH);
+    }
+    text.push_str(more);
+}
+
+/// Stands for a part of a message that the model does not get.
+pub(crate) fn left_out(kind: &str, reason: &str) -> String {
+    format!("[{kind} left out: {reason}]")
+}
+
+/// Stands for a part of a kind that Breeze does not know.
+pub(crate) fn unknown(kind: &str) -> Part {
+    Part::Text(left_out(kind, "the model cannot read it"))
+}
+
+/// Takes the first of these members that is a text.
+pub(crate) fn take_any(object: &mut OrderedJson, names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| take_text(object, name))
 }
 
 fn read_function(mut tool: OrderedJson) -> Option<Function> {
@@ -814,6 +857,7 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
         stream,
         token_limit_field,
         may_fill_context: false,
+        may_miss_pictures: false,
         temperature,
         top_p,
         reasoning_effort,
