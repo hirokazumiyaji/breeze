@@ -577,6 +577,10 @@ fn requests_at_the_same_time_match_cold_runs() {
 
 #[cfg(feature = "serve")]
 mod pictures {
+    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::{ChildStdout, Command, Stdio};
+
     use breeze_cli::generate::Prompt;
     use breeze_cli::pictures::Picture;
     use breeze_cli::sampling::{Reply, Sampling};
@@ -707,6 +711,56 @@ mod pictures {
             let (hit, reply) = run(&shown, Vec::from(pictures()));
             assert_eq!((hit, &reply), (cached, &expected));
         }
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// Asks a server about both pictures as soon as it says where it listens.
+    fn ask(output: ChildStdout, model: &str) -> io::Result<String> {
+        let picture = |data: &str| {
+            let address = format!(r#"{{"url":"data:image/png;base64,{data}"}}"#);
+            format!(r#"{{"type":"image_url","image_url":{address}}}"#)
+        };
+        let board = picture(include_str!("../../../fixtures/pictures/board.png.base64"));
+        let post = picture(include_str!("../../../fixtures/pictures/post.png.base64"));
+        let message = format!(r#"{{"role":"user","content":[{board},{post}]}}"#);
+        let body = format!(r#"{{"model":"{model}","max_tokens":1,"messages":[{message}]}}"#);
+        let mut line = String::new();
+        BufReader::new(output).read_line(&mut line)?;
+        let mut stream = TcpStream::connect(line.trim_end().rsplit('/').next().unwrap())?;
+        let head = "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json";
+        let length = body.len();
+        write!(stream, "{head}\r\nContent-Length: {length}\r\n\r\n{body}")?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply)?;
+        Ok(reply)
+    }
+
+    #[test]
+    fn serve_loads_the_encoder_in_the_folder_of_the_model() {
+        let directory = tiny_model("serve");
+        let serve = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_breeze"));
+            command.arg("serve").arg(&directory);
+            command.args(["--listen", "127.0.0.1:0", "--context", "1000"]);
+            command.env("BREEZE_MUSE_BACKEND", "metal");
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut server = command.spawn().unwrap();
+            let model = directory.file_name().unwrap().to_str().unwrap();
+            let reply = ask(server.stdout.take().unwrap(), model);
+            server.kill().unwrap();
+            let output = server.wait_with_output().unwrap();
+            (reply, String::from_utf8(output.stderr).unwrap())
+        };
+        fs::write(directory.join("mmproj-tiny.gguf"), "GGUF").unwrap();
+        let (reply, error) = serve();
+        assert!(reply.is_err());
+        assert!(
+            error.starts_with("cannot load the file for pictures: "),
+            "{error}"
+        );
+        write_vision(&directory, [vec![0.5; 256], vec![-0.5; 256]]);
+        let reply = serve().0.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
         fs::remove_dir_all(&directory).unwrap();
     }
 

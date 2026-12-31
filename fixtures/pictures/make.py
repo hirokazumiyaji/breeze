@@ -1,5 +1,6 @@
 """Writes small pictures and, with Pillow 12.3, their pixels as Muse should see them."""
 
+import base64
 import random
 
 from PIL import Image
@@ -32,3 +33,5 @@ for name, rows in [("board.png", ["#..", ".##"]), ("post.png", [".", "#", "."])]
     board = Image.frombytes("L", (len(rows[0]), len(rows)), bytes(squares))
     board = board.resize([28 * side for side in board.size], Image.Resampling.NEAREST)
     board.save(name)
+    with open(name, "rb") as file, open(name + ".base64", "wb") as text:
+        text.write(base64.b64encode(file.read()))

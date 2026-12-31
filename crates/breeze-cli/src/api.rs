@@ -203,7 +203,10 @@ impl ChatResponse {
 #[derive(Debug, PartialEq, Eq)]
 pub struct RequestMessage {
     pub role: String,
+    /// The text up to the first picture.
     pub content: String,
+    /// Each picture as a file in base64, and the text behind it.
+    pub pictures: Vec<(String, String)>,
     pub reasoning_content: Option<String>,
     pub tool_calls: Vec<ResponseToolCall>,
     pub tool_call_id: Option<String>,
@@ -214,9 +217,18 @@ impl RequestMessage {
         Self {
             role: role.into(),
             content: content.into(),
+            pictures: Vec::new(),
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
+        }
+    }
+
+    /// The text that goes on.
+    fn last_text(&mut self) -> &mut String {
+        match self.pictures.last_mut() {
+            Some((_, text)) => text,
+            None => &mut self.content,
         }
     }
 }
@@ -524,22 +536,51 @@ fn read_tool_calls(calls: &JsonValue) -> Option<Vec<ResponseToolCall>> {
     calls.as_array()?.iter().map(read).collect()
 }
 
-fn content_text(content: Option<&JsonValue>) -> Option<String> {
-    match content {
-        None | Some(JsonValue::Null) => Some(String::new()),
-        Some(JsonValue::String(text)) => Some(text.to_string()),
-        Some(JsonValue::Array(parts)) => parts
-            .iter()
-            .map(|part| {
-                let part = part.as_object()?;
-                match part.get("type")?.as_str()? {
-                    "text" => part.get("text")?.as_str(),
-                    _ => None,
-                }
-            })
-            .collect(),
-        Some(_) => None,
+/// Decodes a file that may be part of an address, such as `data:image/png;base64,Zm9v`.
+pub(crate) fn from_base64(text: &str) -> Option<Vec<u8>> {
+    let data = text.rsplit(',').next()?.trim_end_matches('=');
+    let mut file = Vec::with_capacity(data.len() / 4 * 3 + 2);
+    let (mut bits, mut count) = (0_u32, 0);
+    for letter in data.bytes() {
+        let value = match letter {
+            b'A'..=b'Z' => letter - b'A',
+            b'a'..=b'z' => letter - b'a' + 26,
+            b'0'..=b'9' => letter - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = bits << 6 | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            file.push((bits >> count) as u8);
+        }
     }
+    Some(file)
+}
+
+fn read_content(role: &str, content: Option<&JsonValue>) -> Option<RequestMessage> {
+    let mut message = RequestMessage::new(role, "");
+    let parts = match content {
+        None | Some(JsonValue::Null) => return Some(message),
+        Some(JsonValue::String(text)) => return Some(RequestMessage::new(role, text.as_str())),
+        Some(content) => content.as_array()?,
+    };
+    for part in parts {
+        let part = part.as_object()?;
+        match part.get("type")?.as_str()? {
+            "text" => message.last_text().push_str(part.get("text")?.as_str()?),
+            "image_url" => {
+                let address = part.get("image_url")?.as_object()?.get("url")?.as_str()?;
+                message
+                    .pictures
+                    .push((String::from(address), String::new()));
+            }
+            _ => return None,
+        }
+    }
+    Some(message)
 }
 
 pub(crate) fn read_body(body: &[u8]) -> Result<OrderedJson, ApiError> {
@@ -716,14 +757,12 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
             )
             .with_param("messages"));
         }
-        let content = content_text(message_fields.get("content")).ok_or_else(|| {
-            ApiError::new(400, "invalid_request_error", "message content must be text")
-                .with_param("messages")
-        })?;
+        let read = read_content(role, message_fields.get("content"))
+            .ok_or_else(|| invalid("messages", "message content must be text or pictures"))?;
         if matches!(role, "user" | "assistant") {
             has_turn = true;
         }
-        if role == "user" && content.is_empty() {
+        if role == "user" && read.content.is_empty() && read.pictures.is_empty() {
             return Err(
                 ApiError::new(400, "invalid_request_error", "empty user content")
                     .with_param("messages"),
@@ -754,11 +793,10 @@ pub fn parse_chat_request(body: &[u8], loaded_model: &str) -> Result<ChatRequest
             return Err(invalid("messages", "a tool message needs a tool_call_id"));
         }
         parsed_messages.push(RequestMessage {
-            role: role.to_string(),
-            content,
             reasoning_content,
             tool_calls,
             tool_call_id,
+            ..read
         });
     }
     if !has_turn {
@@ -816,4 +854,21 @@ pub(crate) fn response_failed(status: u16, body: &str) -> Vec<u8> {
 
 pub fn response_stream_headers() -> Vec<u8> {
     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n".to_vec()
+}
+
+#[test]
+fn a_file_in_base64_may_be_part_of_an_address() {
+    for (text, file) in [
+        ("", &b""[..]),
+        ("Zg==", b"f"),
+        ("Zm8=", b"fo"),
+        ("Zm9vYmFy", b"foobar"),
+        ("+/8", &[0xfb, 0xff]),
+        ("data:image/png;base64,Zm9v", b"foo"),
+    ] {
+        assert_eq!(from_base64(text).as_deref(), Some(file), "{text}");
+    }
+    for text in ["Zm9v\n", "Zm=v", "https://example.com/a.png"] {
+        assert_eq!(from_base64(text), None, "{text}");
+    }
 }
