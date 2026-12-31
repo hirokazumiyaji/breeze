@@ -53,6 +53,8 @@ pub fn q4k_batch(device: &wgpu::Device) -> wgpu::ShaderModule {
     )
 }
 
+const MATRIX: &str = include_str!("../shaders/matrix.metal");
+
 /// How `attention` reads and writes the buffers it shares with other kernels.
 pub struct AttentionLayout {
     /// Keys and values are cached in FP16.
@@ -78,13 +80,28 @@ pub fn attention(
 ) -> wgpu::ShaderModule {
     let threads = if entry == "attention" { 32 } else { 128 };
     let source = format!(
-        "typedef {} Cached;\nconstant bool LANES = {};\nconstant bool DRAFT = {};\n{}",
+        "{MATRIX}\ntypedef {} Cached;\nconstant bool LANES = {};\nconstant bool DRAFT = {};\n{}",
         if layout.f16_cache { "half" } else { "float" },
         layout.lanes,
         layout.draft,
         include_str!("../shaders/attention.metal"),
     );
     module(device, entry, threads, &source)
+}
+
+/// Attention between the patches of a picture, 16 heads of 96 channels, built on
+/// `simdgroup_matrix`. The number of patches must be a multiple of 64.
+///
+/// The bindings are the queries, keys and values, the windows, the output and a
+/// uniform that starts with the number of patches. Queries, keys and values are FP16
+/// in the order head, patch, channel. For each 64 patches the windows hold four
+/// integers: the first and the end of the groups of 64 patches that they see, and how
+/// many patches of their own group are real. Outputs follow the order of `prefill`
+/// activations.
+pub fn window_attention(device: &wgpu::Device) -> wgpu::ShaderModule {
+    let shader = include_str!("../shaders/window_attention.metal");
+    let source = format!("{MATRIX}\n{shader}");
+    module(device, "window_attention", 128, &source)
 }
 
 #[allow(unsafe_code)]

@@ -126,3 +126,79 @@ fn products_match_the_cpu() {
         }
     }
 }
+
+/// What the heads answer to patches at these places, without tiles.
+fn attention([q, k, v]: [&[f32]; 3], places: &[[usize; 2]], everywhere: bool) -> Vec<f32> {
+    let window = |patch: usize| places[patch].map(|place| place / 32);
+    let mut answers = vec![0.0; q.len()];
+    for (i, answer) in answers.chunks_mut(96).enumerate() {
+        let (patch, head) = (i / 16, i % 16);
+        let query = &q[i * 96..][..96];
+        let seen = (0..places.len())
+            .filter(|&other| everywhere || window(other) == window(patch))
+            .map(|other| (other * 16 + head) * 96);
+        let weights = Vec::from_iter(seen.map(|at| {
+            let score = dot(query, &k[at..at + 96]) / 96_f32.sqrt();
+            (at, score.exp())
+        }));
+        let total: f32 = weights.iter().map(|(_, weight)| weight).sum();
+        for (at, weight) in weights {
+            for (answer, value) in answer.iter_mut().zip(&v[at..at + 96]) {
+                *answer += value * weight / total;
+            }
+        }
+    }
+    answers
+}
+
+#[test]
+fn patches_see_their_window_or_the_whole_picture() {
+    let kernels = Kernels::new(open_gpu(true).unwrap());
+    let [columns, rows] = [34, 4];
+    let patches = Patches::new(&kernels, [columns, rows]);
+    let count = patches.places.len();
+    assert_eq!(count, 3 * TILE);
+    let mut random = random(19);
+    let places = Vec::from_iter((0..columns * rows).map(|i| [i % columns, i / columns]));
+    let qkv = [(); 3].map(|()| random_values(places.len() * HIDDEN, 1.0 / 64.0, &mut random));
+    for (values, buffer) in qkv.iter().zip(&patches.qkv) {
+        let halves = (0..count * HIDDEN).flat_map(|i| {
+            let (head, [x, y]) = (i / (count * 96), patches.places[i / 96 % count]);
+            let channel = head * 96 + i % 96;
+            // Nobody may see the empty places.
+            let empty = 8.0;
+            let value = values.get((y * columns + x) * HIDDEN + channel);
+            f32_to_f16(*value.unwrap_or(&empty)).to_le_bytes()
+        });
+        let halves = Vec::from_iter(halves);
+        kernels.gpu.queue.write_buffer(buffer, 0, &halves);
+    }
+    for everywhere in [false, true] {
+        let expected = attention(
+            qkv.each_ref().map(|values| &values[..]),
+            &places,
+            everywhere,
+        );
+        kernels
+            .gpu
+            .submit(|pass| kernels.attend(pass, &patches, everywhere));
+        let size = patches.packed.size();
+        let actual = kernels
+            .gpu
+            .read_bytes(&patches.packed, size, |bytes| Vec::from(bytes));
+        let actual = actual.unwrap();
+        let actual = actual.as_chunks::<2>().0;
+        for (token, &[x, y]) in patches.places.iter().enumerate() {
+            let expected = expected.chunks(HIDDEN).nth(y * columns + x);
+            for (column, expected) in expected.into_iter().flatten().enumerate() {
+                let element = token / 8 * HIDDEN + column / 8 * 8 + token % 8;
+                let actual = f16_to_f32(u16::from_le_bytes(actual[element * 8 + column % 8]));
+                let difference = (actual - expected).abs();
+                assert!(
+                    difference < 1e-2,
+                    "{everywhere} {x} {y}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+}

@@ -10,6 +10,11 @@ use super::{
 #[cfg(test)]
 mod tests;
 
+/// The channels of a patch, which the kernels expect.
+const HIDDEN: usize = 1536;
+const HEADS: usize = 16;
+/// How many patches a window has across and down.
+const WINDOW: usize = 32;
 /// The rows and the tokens of a product come in tiles of this size.
 const TILE: usize = 64;
 /// The binding of the parameters. Metal numbers the buffers in the order of bindings.
@@ -24,6 +29,7 @@ struct Kernels {
     gpu: Gpu,
     /// For FP16 weights, Q4_1 and Q8_0.
     products: [Kernel; 3],
+    attention: Kernel,
 }
 
 impl Kernels {
@@ -38,9 +44,11 @@ impl Kernels {
                 layout,
             }
         };
+        let attention = breeze_msl::window_attention(device);
         Self {
             products: [Weights::Half, Weights::Q4_1, Weights::Q8_0]
                 .map(|weights| kernel(&breeze_msl::prefill(device, &weights), "prefill", 2)),
+            attention: kernel(&attention, "window_attention", 4),
             gpu,
         }
     }
@@ -94,6 +102,16 @@ impl Kernels {
             [matrix.rows / TILE, tokens.div_ceil(TILE)],
         );
     }
+
+    /// Lets each patch see its window or the whole picture.
+    fn attend(&self, pass: &mut wgpu::ComputePass<'_>, patches: &Patches, everywhere: bool) {
+        let count = patches.places.len();
+        let [q, k, v] = patches.qkv.each_ref().map(|buffer| buffer.slice(..));
+        let windows = patches.windows[usize::from(everywhere)].slice(..);
+        let buffers = [q, k, v, windows, patches.packed.slice(..)];
+        let groups = [count / 32, HEADS];
+        self.record(pass, &self.attention, &buffers, &[count], groups);
+    }
 }
 
 struct Matrix {
@@ -136,6 +154,58 @@ impl Matrix {
             weights,
             columns,
             rows,
+        }
+    }
+}
+
+/// The patches of a picture on their way through the encoder.
+struct Patches {
+    /// The column and the row of each patch, window by window. Every window ends with
+    /// a whole tile, whose empty places lie below the picture.
+    places: Vec<[usize; 2]>,
+    /// What each tile sees in layers with windows and in the others.
+    windows: [wgpu::Buffer; 2],
+    qkv: [wgpu::Buffer; 3],
+    /// The input of a product.
+    packed: wgpu::Buffer,
+}
+
+impl Patches {
+    fn new(kernels: &Kernels, [columns, rows]: [usize; 2]) -> Self {
+        let (mut places, mut windows) = (Vec::new(), Vec::new());
+        for top in (0..rows).step_by(WINDOW) {
+            for left in (0..columns).step_by(WINDOW) {
+                let start = places.len();
+                for y in top..rows.min(top + WINDOW) {
+                    places.extend((left..columns.min(left + WINDOW)).map(|x| [x, y]));
+                }
+                let end = places.len();
+                places.resize(end.next_multiple_of(TILE), [0, rows]);
+                let tiles = [start, places.len()].map(|place| place / TILE);
+                windows.extend((start..end).step_by(TILE).map(|first| {
+                    let real = TILE.min(end - first);
+                    [tiles[0], tiles[1], real, 0]
+                }));
+            }
+        }
+        let everywhere = windows
+            .iter()
+            .map(|&[_, _, real, _]| [0, windows.len(), real, 0]);
+        let everywhere = Vec::from_iter(everywhere);
+        let indices = |values: &[usize]| {
+            let bytes = values
+                .iter()
+                .flat_map(|&value| (value as u32).to_le_bytes());
+            let bytes = Vec::from_iter(bytes);
+            kernels.buffer(bytes.len(), &bytes)
+        };
+        let count = places.len();
+        let empty = |size| kernels.buffer(size, &[]);
+        Self {
+            windows: [&windows, &everywhere].map(|windows| indices(windows.as_flattened())),
+            qkv: [(); 3].map(|()| empty(count * HIDDEN * 2)),
+            packed: empty(count * HIDDEN * 2),
+            places,
         }
     }
 }
