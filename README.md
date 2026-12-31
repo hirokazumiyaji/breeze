@@ -64,6 +64,12 @@ Add `--disk-cache 20G` to `serve --prefix-cache`, and conversations [survive a r
 
 A chat with `run` leaves the reasoning out. With `--prefix-cache`, it processes each answer right after printing it, while you read. The next reply then began after 0.2 instead of 1.7 to 11.8 seconds.
 
+### Pictures
+
+`serve` also reads pictures. Put `mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` from [the same repository](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) into the model directory and start the server again. It then needs about 2 GiB more memory. PNG and JPEG files with up to 8,000 pixels on a side can be part of a question or the result of a tool.
+
+Muse answered [eight questions](docs/results/muse_glimmer_model.md#pictures) about screenshots, a chart, a list and a photo correctly. A large screenshot takes about 1,500 tokens, and the answer began after 9 seconds. Further questions in the same conversation begin as soon as without pictures. Text that is small on a large screen may be read wrongly, so send only the part that matters if every character counts.
+
 ### Claude Code
 
 `serve` also answers the [Messages API](docs/design/serving.md#messages-api), so Claude Code can work with Muse. Its instructions have about 12,000 tokens and its tasks grow long. So stop a server that is still running, start one with a large context, and let it keep conversations on disk:
@@ -108,7 +114,7 @@ The very [first answer](docs/results/muse_glimmer_model.md#claude-code) began af
 
 At about 98,000 tokens, Claude Code asks for a summary of the conversation and goes on with it. This takes [two to four minutes](docs/results/muse_glimmer_model.md#claude-code).
 
-Pictures and web search do not work. Anthropic [does not support](https://code.claude.com/docs/en/llm-gateway) Claude Code with models of others, so an update may break this. It worked with version 2.1.358.
+[Pictures](#pictures) work if their file is in the model directory, but web search does not. Anthropic [does not support](https://code.claude.com/docs/en/llm-gateway) Claude Code with models of others, so an update may break this. It worked with version 2.1.358.
 
 ### Codex
 
@@ -134,7 +140,7 @@ When 90% of `model_context_window` are full, Codex asks for a summary to go on w
 
 The very first answer began after 43 seconds. Later sessions began to answer after 0.6 seconds in the same folder and after 2.5 in another one. When the server had been started again, they took 1.5 and 2.5 seconds, and `codex exec resume` with 19,000 tokens 4 instead of 51. With 120 skills, three MCP servers and long rules, the first answer began after 151 seconds and later ones after 0.5 to 2.6. A small change to a Python module with its tests took about 80 seconds.
 
-Pictures, web search and answers with a JSON schema do not work. It worked with version 0.179.0.
+[Pictures](#pictures) work if their file is in the model directory, but web search and answers with a JSON schema do not. It worked with version 0.179.0.
 
 ## Implementation rules
 

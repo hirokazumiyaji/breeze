@@ -100,6 +100,11 @@
   the selector, and `muse_gpu/draft.rs` runs it on the kernels and buffers of its
   target. Its KV cache adds 50 MiB, or 0.63 GiB with `--prefix-cache` at 32,768
   positions.
+- An encoder in an `mmproj*.gguf` file next to the model lets `serve` [read
+  pictures](#pictures). `pictures.rs` decodes PNG and JPEG files and shrinks them.
+  `muse_gpu/vision.rs` turns every 28 × 28 pixels into the embedding of a token. Its
+  matrices stay in the formats of the file, and the kernels for their products and for
+  attention use the matrix instructions of Metal.
 - The CPU maps the logits buffer directly. It scans the full valid vocabulary
   for the 64 best scores and applies the monotonic softcap to them. Equal scores
   keep the order of their IDs. The full logits path remains available for
@@ -148,6 +153,11 @@
   the batch sizes, and leave the generated tokens unchanged. Texts of different
   lengths that share a pass must get the scores of passes of their own, from both
   models.
+- The encoder for pictures must match a calculation on the CPU for a small model of five
+  layers. In `muse_draft`, another tiny encoder turns white into one word and black into
+  another. Prompts with such pictures must give the same scores as those with the words,
+  wherever a batch, a tile of the cache or an earlier prompt ends. Shrunken pictures must
+  match those of Pillow.
 - The portable reference test uses 4 layers, hidden 16, 4 Q heads, 2 KV heads, head width 4,
   intermediate 24, vocab 32 and window 3; expected logits are stored in the test
   from the Python reference.
@@ -2366,12 +2376,13 @@ shorter path of the folder.
 **Stopping.** After Esc in the middle of a reply, the next question used 13,440 tokens of the
 cache, and its first words came after 0.4 s.
 
-**Not working.** Muse reads text only, so it is told that a picture was left out. Claude Code
-then examined a picture with programs of its own and described it correctly. The web search
-runs on the servers of the original service, and Claude Code said that it does not work. In
-the auto mode for permissions, which is the default on the screen, the original service checks
-actions before they run. Without this check, Claude Code stopped at the first one with a
-notice. With the settings in the README, it asks for permission instead and then goes on.
+**Not working.** The web search runs on the servers of the original service, and Claude Code
+said that it does not work. In the auto mode for permissions, which is the default on the
+screen, the original service checks actions before they run. Without this check, Claude Code
+stopped at the first one with a notice. With the settings in the README, it asks for
+permission instead and then goes on. Without the [file for pictures](#pictures), Muse is told
+that a picture was left out. Claude Code then examined one with programs of its own and
+described it correctly.
 
 ### Codex
 
@@ -2467,16 +2478,84 @@ but 89 tokens. `codex resume` read 56 of 14,328 tokens again. A `/compact` by ha
 7 s, and Muse still knew a word that it had to remember. `codex review` found the fault that was
 put into `textwrap.py`, with the right reason, after 58 s.
 
-**Not working.** Muse is told that a picture was left out. The web search runs on the servers of
-the original service. Codex asks for the title of a conversation with a JSON schema, which the
-server refuses, and then shows the question instead. It does not know the model and warns about
-that, and it only shows the reasoning with `show_raw_agent_reasoning = true`.
+**Not working.** The web search runs on the servers of the original service. Codex asks for the
+title of a conversation with a JSON schema, which the server refuses, and then shows the question
+instead. It does not know the model and warns about that, and it only shows the reasoning with
+`show_raw_agent_reasoning = true`.
+
+### Pictures
+
+The encoder for pictures comes in [a file of its
+own](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF). It is a vision transformer with
+50 layers and an adapter to the embeddings of Muse. The [design](../design/serving.md#pictures)
+says how `serve` treats pictures. These measurements are from 2026-12-30, on AC power and next to
+other programs, with a temperature of 0 and the effort `low`.
+
+**Questions.** Six of these pictures were drawn for the test, so the right answers are known. The
+seventh is a photo of a newspaper. Breeze answered all questions correctly, and so did llama.cpp
+(2bbde6c) with the same files, the same draft model and the same limit of 1,536 tokens for a
+picture:
+
+| Question | Pixels | Prompt (tokens) | First word (s) | Whole reply (s) | llama.cpp: first word (s) | Whole reply (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| What a photo of a newspaper shows | 640 × 488 | 535 | 3.0 | 6.4 | 4.3 | 10.5 |
+| Shapes and their colors | 300 × 200 | 238 | 0.8 | 1.6 | 1.2 | 2.8 |
+| The values of a chart with six bars | 1,200 × 800 | 1,346 | 6.9 | 8.4 | 9.2 | 13.0 |
+| Five facts from a dialog in Japanese | 1,100 × 620 | 1,036 | 5.3 | 7.0 | 6.9 | 9.6 |
+| The bug in an editor with a terminal | 2,000 × 1,250 | 1,694 | 9.1 | 12.0 | 11.8 | 16.4 |
+| The text of that terminal | 2,000 × 1,250 | 1,687 | 3.3 | 8.6 | 11.8 | 20.7 |
+| The files in the side bar, as JPEG | 2,000 × 1,250 | 1,679 | 9.6 | 12.5 | 11.9 | 16.5 |
+| Ten rows from the middle of a long list | 900 × 3,000 | 1,655 | 9.5 | 11.7 | 11.8 | 15.5 |
+
+The replies took 68 s in all, and with llama.cpp 105 s, or 165 s without its draft model. The sixth
+question began a new conversation about the picture of the fifth. Breeze found most of its prompt
+in the cache and only had to run the encoder again.
+
+**Encoder.** Loading took 0.4 s. Pictures of 77, 374, 1,000 and 1,519 tokens took 0.13, 0.52, 1.40
+and 2.23 s. The embeddings of the first three had mean cosine similarities of 0.9988, 0.9998 and
+0.9977 with those of llama.cpp on Metal. The CPU and Metal backends of llama.cpp differ a little
+more from each other, with 0.9967 for the first and 0.9951 for the third.
+
+**Small text.** Muse copied four blocks of 12 lines from each of four full screens of 2,000 × 1,250
+pixels with code in letters of 13 to 18 pixels. Breeze shrinks such a picture to the limit of
+tokens, so the limit decides how much Muse can read:
+
+| Tokens for a picture, at most | Right lines of 192 | First word about a screen (s) |
+| ---: | ---: | ---: |
+| 1,024 | 127 | 6.4 |
+| 1,536 | 166 | 9.4 |
+| 2,048 | 190 | 12.1 |
+| 4,096 | 192 | 19.6 |
+
+The limit of 1,536 is a compromise, because every 500 tokens take about three seconds. Of the 26
+lines that were not right with it, 12 were missing, because Muse reasoned about one block until
+the reply was full. 12 others had one or two wrong characters, such as an 8 instead of a 0 with a
+slash. llama.cpp with the same limit had the same number of right lines in each of the 16 blocks.
+
+**Conversations.** The first answer about a screen began after 9.3 s and the next one in this
+conversation after 0.2 s. A second picture of the same size took 8.9 s, and another question about
+the first one 0.2 s. With `--disk-cache` and after a restart of the server, the same question took
+3.7 s, because the encoder ran again for the end of the second picture. Every request repeats all
+pictures of its conversation, and reading them again took 2 to 8 ms for each.
+
+**Agents.** Claude Code 2.1.358 and Codex 0.179.0 got tasks with pictures and the settings of the
+README. In one task, a customer had sent a screenshot of a dialog in Japanese. Both agents named the
+line of the program that raised this error, and said in Japanese what the customer has to change.
+Claude Code also fixed a bug that a screenshot of a failed test showed, in 27 s. To copy 12 lines of
+small text from a screenshot, it cut them out and enlarged them by itself, and all were exactly
+right after 102 s. Codex opened a picture with its tool `view_image` and answered a question about
+it correctly after 10 s. The next requests of a conversation did not need the encoder again. They
+began after 0.3 to 0.6 s if they had little new text.
+
+**Texts.** The encoder changes nothing for requests without pictures. A prompt of 5,031 tokens
+took 20.1 s twice, compared to 20.9 and 20.1 s with the version before. The reply had the same
+text and came at 53 to 54 tokens/s with both. The encoder keeps its weights in 1.5 GiB of memory, as
+much as its file has, and the server needed at most 2.1 GiB more while it read pictures.
 
 ## Historical measurements and limits
 
-- This is the portable text-only model core plus tokenizer, loader and
-  `run`/`bench`/`serve` integration. Images/video and the full multimodal
-  projectors are not implemented.
+- The portable model core, `run` and `bench` only read text. [Pictures](#pictures) need
+  `serve` on Metal. Video is not implemented.
 - The BF16 safetensors path materializes weights as f32 and cannot fit a
   production Muse checkpoint in 48 GiB. Two quantized paths fit and were run on
   the M3 Max with `breeze bench --prompt-len 2 --gen-len 1 --runs 1
@@ -2507,6 +2586,5 @@ that, and it only shows the reasoning with `show_raw_agent_reasoning = true`.
   kernel gap.
 - Activations remain F32. Quality parity with the trained INT8 activation
   setup still needs evaluation.
-  The GGUF path only implements F32, BF16 and Q4_K. It does not implement other
+  The text model in a GGUF file can only have F32, BF16 and Q4_K tensors, and no other
   k-quants such as Q6_K/Q5_K/Q8_0.
-- Vision input is intentionally out of scope for the first text-only port.
