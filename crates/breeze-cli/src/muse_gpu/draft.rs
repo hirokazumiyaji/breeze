@@ -6,7 +6,7 @@ use breeze_models::muse_glimmer::config::MuseGlimmerConfig;
 use breeze_models::muse_glimmer::weights::MuseMatrix;
 
 use super::{
-    Attention, Batch, GpuRunner, HeadLayout, KvCache, Pipelines, Projection, VERIFY_BATCH,
+    Attention, Batch, Gpu, GpuRunner, HeadLayout, KvCache, Pipelines, Projection, VERIFY_BATCH,
     bind_buffers, bind_heads, create_buffer, lane_pipeline, record_op, record_pass, record_rows,
     storage_usage, tiled_attention, uniform_buffer, upload_f32,
 };
@@ -72,7 +72,7 @@ impl DraftGpu {
         weights: DraftWeights,
         slots: usize,
     ) -> Result<Self, BackendError> {
-        let (device, queue) = (&runner.device, &runner.queue);
+        let Gpu { device, queue } = &runner.gpu;
         let (pipelines, shared) = (&runner.pipelines, &runner.shared);
         if !pipelines.native {
             return Err(BackendError::Budget(String::from(

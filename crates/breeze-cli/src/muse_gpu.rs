@@ -91,7 +91,12 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-fn open_device(f16: bool) -> Result<(wgpu::Device, wgpu::Queue), BackendError> {
+struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+fn open_gpu(f16: bool) -> Result<Gpu, BackendError> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends: wgpu::Backends::METAL,
         ..Default::default()
@@ -126,7 +131,7 @@ fn open_device(f16: bool) -> Result<(wgpu::Device, wgpu::Queue), BackendError> {
         trace: wgpu::Trace::Off,
     }))
     .map_err(|error| BackendError::Budget(format!("Metal device failed: {error}")))?;
-    Ok((device, queue))
+    Ok(Gpu { device, queue })
 }
 
 fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -788,8 +793,7 @@ struct LayerGpu {
 }
 
 struct GpuRunner {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    gpu: Gpu,
     pipelines: Pipelines,
     shared: Shared,
     first_norm: wgpu::BindGroup,
@@ -865,7 +869,7 @@ impl GpuRunner {
             )));
         }
         let f16 = std::env::var("BREEZE_MUSE_F16_PREFILL").as_deref() != Ok("0");
-        let (device, queue) = open_device(f16)?;
+        let Gpu { device, queue } = open_gpu(f16)?;
         let pipelines = create_pipelines(&device, native, tiled)?;
         if head_dim > 128 || !head_dim.is_multiple_of(4) {
             return Err(BackendError::Budget(String::from(
@@ -1134,8 +1138,7 @@ impl GpuRunner {
         ];
         let silu_bind = make_bind_group(&device, &pipelines.silu_layout, &silu_entries);
         Ok(Self {
-            device,
-            queue,
+            gpu: Gpu { device, queue },
             pipelines,
             shared,
             first_norm,
@@ -1308,7 +1311,7 @@ fn record_rows(
     }
 }
 
-impl GpuRunner {
+impl Gpu {
     fn poll(&self) -> Result<wgpu::PollStatus, BackendError> {
         self.device
             .poll(wgpu::PollType::Poll)
@@ -1328,110 +1331,6 @@ impl GpuRunner {
         record(&mut pass);
         drop(pass);
         self.queue.submit(Some(encoder.finish()));
-    }
-
-    fn write_batch(&self, hidden: &[u8], texts: &[(&MuseGpuState, usize)], length: u32) -> Batch {
-        let batch = Batch::new(texts, length);
-        let head = [batch.tokens, batch.splits(), length, 0];
-        let values = uniform_bytes(&[&head[..], batch.runs.as_flattened()].concat());
-        self.queue.write_buffer(&self.shared.hidden0, 0, hidden);
-        self.queue.write_buffer(&self.shared.batch, 0, &values);
-        for (layers, buffer) in self.shared.tiles.iter().enumerate() {
-            let tiles = texts.iter().flat_map(|(state, _)| &state.tiles);
-            let tiles = Vec::from_iter(tiles.map(|tile| tile[layers]));
-            self.queue.write_buffer(buffer, 0, &uniform_bytes(&tiles));
-        }
-        batch
-    }
-
-    /// Goes on with one text, or with several that take a few tokens each.
-    fn advance_hidden(
-        &mut self,
-        hidden: &[u8],
-        texts: &[(&MuseGpuState, usize)],
-        outputs: u32,
-    ) -> Result<Vec<f32>, BackendError> {
-        // Tokens of different texts have no keys in common, but heads of one token do.
-        let length = match texts {
-            [(_, 2..)] => ATTENTION_TILE,
-            _ => 1,
-        };
-        let rows = &self.write_batch(hidden, texts, length);
-        let batch = rows.tokens;
-        let heads = self.num_heads as u32;
-        let kv_heads = self.num_kv_heads as u32;
-        let silu_groups = (self.intermediate as u32).div_ceil(256);
-        let p = &self.pipelines;
-        let layer_count = self.layers.len();
-        // The GPU starts on the first layer while the CPU records the others.
-        for part in [0..1, 1..layer_count] {
-            let is_tail = part.start == 1;
-            self.submit(|pass| {
-                if !is_tail {
-                    record_pass(pass, &p.norm, &self.first_norm, 1, batch);
-                }
-                for index in part {
-                    if let Some(draft) = &self.draft {
-                        draft.record_capture(pass, index, batch);
-                    }
-                    let layer = &self.layers[index];
-                    let is_last = index + 1 == layer_count;
-                    // Later positions only need the last layer's cached keys and values.
-                    if outputs == 0 && is_last {
-                        record_rows(pass, p, &layer.qkv, self.kv_rows, batch);
-                        record_pass(pass, &p.qk, &layer.qk, kv_heads, rows.rows());
-                        return;
-                    }
-                    record_op(pass, p, &layer.qkv, batch);
-                    record_pass(pass, &p.qk, &layer.qk, heads + kv_heads, rows.rows());
-                    p.attention.record(pass, &layer.attention, heads, rows);
-                    record_op(pass, p, &layer.o_proj, batch);
-                    record_pass(pass, &p.norm_pair, &layer.attn_norms, 1, batch);
-                    record_op(pass, p, &layer.mlp_gate_up, batch);
-                    record_pass(pass, &p.silu, &self.silu_bind, silu_groups, batch);
-                    record_op(pass, p, &layer.mlp_down, batch);
-                    let norms = if is_last { &p.norm } else { &p.norm_pair };
-                    record_pass(pass, norms, &layer.ffn_norms, 1, batch);
-                }
-                if is_tail && outputs != 0 {
-                    record_pass(pass, &p.norm, &self.final_norm, 1, outputs);
-                    record_op(pass, p, &self.lm_head, outputs);
-                }
-            });
-        }
-        // The CPU reads the logits while the GPU prepares the next draft.
-        if let Some(draft) = &self.draft {
-            self.submit(|pass| draft.record_context(pass, p, rows));
-        }
-        if outputs == 0 {
-            return Ok(Vec::new());
-        }
-        self.read_logits(outputs)
-    }
-
-    /// Runs the draft model on the embeddings of one block for each text. Returns the
-    /// logits and the selector's gates.
-    fn run_draft(
-        &self,
-        draft: &DraftGpu,
-        hidden: &[u8],
-        texts: &[(&MuseGpuState, usize)],
-    ) -> Result<(Vec<f32>, Vec<f32>), BackendError> {
-        let batch = self.write_batch(hidden, texts, ATTENTION_TILE);
-        let silu_groups = (self.intermediate as u32).div_ceil(256);
-        self.submit(|pass| {
-            let silu = (&self.silu_bind, silu_groups);
-            draft.record_blocks(pass, &self.pipelines, silu, &batch);
-            record_op(pass, &self.pipelines, &self.lm_head, batch.tokens);
-        });
-        let logits = self.read_logits(batch.tokens)?;
-        Ok((logits, self.read(&draft.gates, draft.gates.size())?))
-    }
-
-    fn read_logits(&self, rows: u32) -> Result<Vec<f32>, BackendError> {
-        let logits = &self.shared.logits;
-        let row = logits.size() / VERIFY_BATCH as u64;
-        self.read(logits, row * u64::from(rows))
     }
 
     fn read(&self, buffer: &wgpu::Buffer, size: u64) -> Result<Vec<f32>, BackendError> {
@@ -1471,6 +1370,113 @@ impl GpuRunner {
         buffer.unmap();
         Ok(values)
     }
+}
+
+impl GpuRunner {
+    fn write_batch(&self, hidden: &[u8], texts: &[(&MuseGpuState, usize)], length: u32) -> Batch {
+        let batch = Batch::new(texts, length);
+        let head = [batch.tokens, batch.splits(), length, 0];
+        let values = uniform_bytes(&[&head[..], batch.runs.as_flattened()].concat());
+        let queue = &self.gpu.queue;
+        queue.write_buffer(&self.shared.hidden0, 0, hidden);
+        queue.write_buffer(&self.shared.batch, 0, &values);
+        for (layers, buffer) in self.shared.tiles.iter().enumerate() {
+            let tiles = texts.iter().flat_map(|(state, _)| &state.tiles);
+            let tiles = Vec::from_iter(tiles.map(|tile| tile[layers]));
+            queue.write_buffer(buffer, 0, &uniform_bytes(&tiles));
+        }
+        batch
+    }
+
+    /// Goes on with one text, or with several that take a few tokens each.
+    fn advance_hidden(
+        &mut self,
+        hidden: &[u8],
+        texts: &[(&MuseGpuState, usize)],
+        outputs: u32,
+    ) -> Result<Vec<f32>, BackendError> {
+        // Tokens of different texts have no keys in common, but heads of one token do.
+        let length = match texts {
+            [(_, 2..)] => ATTENTION_TILE,
+            _ => 1,
+        };
+        let rows = &self.write_batch(hidden, texts, length);
+        let batch = rows.tokens;
+        let heads = self.num_heads as u32;
+        let kv_heads = self.num_kv_heads as u32;
+        let silu_groups = (self.intermediate as u32).div_ceil(256);
+        let p = &self.pipelines;
+        let layer_count = self.layers.len();
+        // The GPU starts on the first layer while the CPU records the others.
+        for part in [0..1, 1..layer_count] {
+            let is_tail = part.start == 1;
+            self.gpu.submit(|pass| {
+                if !is_tail {
+                    record_pass(pass, &p.norm, &self.first_norm, 1, batch);
+                }
+                for index in part {
+                    if let Some(draft) = &self.draft {
+                        draft.record_capture(pass, index, batch);
+                    }
+                    let layer = &self.layers[index];
+                    let is_last = index + 1 == layer_count;
+                    // Later positions only need the last layer's cached keys and values.
+                    if outputs == 0 && is_last {
+                        record_rows(pass, p, &layer.qkv, self.kv_rows, batch);
+                        record_pass(pass, &p.qk, &layer.qk, kv_heads, rows.rows());
+                        return;
+                    }
+                    record_op(pass, p, &layer.qkv, batch);
+                    record_pass(pass, &p.qk, &layer.qk, heads + kv_heads, rows.rows());
+                    p.attention.record(pass, &layer.attention, heads, rows);
+                    record_op(pass, p, &layer.o_proj, batch);
+                    record_pass(pass, &p.norm_pair, &layer.attn_norms, 1, batch);
+                    record_op(pass, p, &layer.mlp_gate_up, batch);
+                    record_pass(pass, &p.silu, &self.silu_bind, silu_groups, batch);
+                    record_op(pass, p, &layer.mlp_down, batch);
+                    let norms = if is_last { &p.norm } else { &p.norm_pair };
+                    record_pass(pass, norms, &layer.ffn_norms, 1, batch);
+                }
+                if is_tail && outputs != 0 {
+                    record_pass(pass, &p.norm, &self.final_norm, 1, outputs);
+                    record_op(pass, p, &self.lm_head, outputs);
+                }
+            });
+        }
+        // The CPU reads the logits while the GPU prepares the next draft.
+        if let Some(draft) = &self.draft {
+            self.gpu.submit(|pass| draft.record_context(pass, p, rows));
+        }
+        if outputs == 0 {
+            return Ok(Vec::new());
+        }
+        self.read_logits(outputs)
+    }
+
+    /// Runs the draft model on the embeddings of one block for each text. Returns the
+    /// logits and the selector's gates.
+    fn run_draft(
+        &self,
+        draft: &DraftGpu,
+        hidden: &[u8],
+        texts: &[(&MuseGpuState, usize)],
+    ) -> Result<(Vec<f32>, Vec<f32>), BackendError> {
+        let batch = self.write_batch(hidden, texts, ATTENTION_TILE);
+        let silu_groups = (self.intermediate as u32).div_ceil(256);
+        self.gpu.submit(|pass| {
+            let silu = (&self.silu_bind, silu_groups);
+            draft.record_blocks(pass, &self.pipelines, silu, &batch);
+            record_op(pass, &self.pipelines, &self.lm_head, batch.tokens);
+        });
+        let logits = self.read_logits(batch.tokens)?;
+        Ok((logits, self.gpu.read(&draft.gates, draft.gates.size())?))
+    }
+
+    fn read_logits(&self, rows: u32) -> Result<Vec<f32>, BackendError> {
+        let logits = &self.shared.logits;
+        let row = logits.size() / VERIFY_BATCH as u64;
+        self.gpu.read(logits, row * u64::from(rows))
+    }
 
     fn projections(&self) -> impl Iterator<Item = &Projection> {
         let layers = self.layers.iter().flat_map(|layer| {
@@ -1487,14 +1493,15 @@ impl GpuRunner {
 
     /// Reads from the weights and the KV cache, which take almost all memory.
     fn touch(&self) {
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let Gpu { device, queue } = &self.gpu;
+        let mut encoder = device.create_command_encoder(&Default::default());
         let weights = self.projections().map(|projection| &projection.weights);
         let caches = [FULL, SLIDING].map(|layers| self.caches(layers));
         for buffer in weights.chain(caches.into_iter().flatten()) {
             // The next pass overwrites what this one writes.
             encoder.copy_buffer_to_buffer(buffer, 0, &self.shared.hidden0, 0, 4);
         }
-        self.queue.submit(Some(encoder.finish()));
+        queue.submit(Some(encoder.finish()));
     }
 
     /// The KV cache of the full layers or of the sliding ones.
@@ -1708,7 +1715,7 @@ impl Model for MuseGpuModel {
 
     fn prefill(&mut self, state: &mut Self::State, ids: &[u32]) -> Result<(), ModelError> {
         self.forward(state, ids, 0)?;
-        self.runner.wait().map_err(|_| ModelError::InvalidState)
+        self.runner.gpu.wait().map_err(|_| ModelError::InvalidState)
     }
 
     fn advance(&mut self, state: &mut Self::State, ids: &[u32]) -> Result<Logits, ModelError> {
@@ -1818,7 +1825,7 @@ impl Model for MuseGpuModel {
     }
 
     fn export_tiles(&mut self, tiles: &[Tile]) -> Result<Vec<u8>, ModelError> {
-        let GpuRunner { device, queue, .. } = &self.runner;
+        let Gpu { device, queue } = &self.runner.gpu;
         let size = self.tile_sizes().iter().sum::<usize>() * tiles.len();
         let usage = wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ;
         let saved = create_buffer(device, queue, size, usage, &[]);
@@ -1833,6 +1840,7 @@ impl Model for MuseGpuModel {
         }
         queue.submit(Some(encoder.finish()));
         self.runner
+            .gpu
             .read_bytes(&saved, size as u64, |bytes| Vec::from(bytes))
             .map_err(|_| ModelError::InvalidState)
     }
@@ -1846,7 +1854,7 @@ impl Model for MuseGpuModel {
         if saved.len() != self.tile_sizes()[layers] * tiles.len() {
             return Err(ModelError::InvalidCheckpoint);
         }
-        let GpuRunner { device, queue, .. } = &self.runner;
+        let Gpu { device, queue } = &self.runner.gpu;
         let usage = wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let saved = create_buffer(device, queue, saved.len(), usage, saved);
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -1856,7 +1864,7 @@ impl Model for MuseGpuModel {
             offset += size;
         }
         queue.submit(Some(encoder.finish()));
-        self.runner.wait().map_err(|_| ModelError::InvalidState)
+        self.runner.gpu.wait().map_err(|_| ModelError::InvalidState)
     }
 
     fn touch(&mut self) {
