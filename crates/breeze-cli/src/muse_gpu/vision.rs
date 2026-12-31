@@ -3,8 +3,8 @@
 use breeze_msl::Weights;
 
 use super::{
-    Gpu, binding, compute_layout, create_buffer, make_bind_group, module_pipeline, record_pass,
-    storage_entry, uniform_buffer, uniform_entry,
+    Gpu, binding, compute_layout, create_buffer, f32_bytes, make_bind_group, module_pipeline,
+    record_pass, storage_entry, uniform_buffer, uniform_entry, upload_f32,
 };
 
 #[cfg(test)]
@@ -13,10 +13,15 @@ mod tests;
 /// The channels of a patch, which the kernels expect.
 const HIDDEN: usize = 1536;
 const HEADS: usize = 16;
+/// Half of the pairs of channels of a head turn by the column of a patch, the others
+/// by its row.
+const PAIRS: usize = HIDDEN / HEADS / 4;
 /// How many patches a window has across and down.
 const WINDOW: usize = 32;
 /// The rows and the tokens of a product come in tiles of this size.
 const TILE: usize = 64;
+/// How many patches the wide projections take at a time, which bounds their memory.
+const CHUNK: usize = 2048;
 /// The binding of the parameters. Metal numbers the buffers in the order of bindings.
 const PARAMS: u32 = 7;
 
@@ -30,6 +35,10 @@ struct Kernels {
     /// For FP16 weights, Q4_1 and Q8_0.
     products: [Kernel; 3],
     attention: Kernel,
+    norm: Kernel,
+    split: Kernel,
+    add: Kernel,
+    gelu: Kernel,
 }
 
 impl Kernels {
@@ -45,10 +54,18 @@ impl Kernels {
             }
         };
         let attention = breeze_msl::window_attention(device);
+        let steps = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("breeze-vision"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/vision.wgsl").into()),
+        });
         Self {
             products: [Weights::Half, Weights::Q4_1, Weights::Q8_0]
                 .map(|weights| kernel(&breeze_msl::prefill(device, &weights), "prefill", 2)),
             attention: kernel(&attention, "window_attention", 4),
+            norm: kernel(&steps, "norm", 2),
+            split: kernel(&steps, "split", 4),
+            add: kernel(&steps, "add", 2),
+            gelu: kernel(&steps, "gelu", 2),
             gpu,
         }
     }
@@ -117,13 +134,21 @@ impl Kernels {
 struct Matrix {
     kernel: usize,
     weights: wgpu::Buffer,
+    /// The kernel after the product adds it.
+    bias: wgpu::Buffer,
     columns: usize,
     rows: usize,
 }
 
 impl Matrix {
     /// Takes rows of FP16 values or of GGML blocks.
-    fn new(gpu: &Gpu, weights: &Weights, [columns, rows]: [usize; 2], bytes: &[u8]) -> Self {
+    fn new(
+        gpu: &Gpu,
+        weights: &Weights,
+        [columns, rows]: [usize; 2],
+        bytes: &[u8],
+        bias: &[f32],
+    ) -> Self {
         let (kernel, parts): (_, &[usize]) = match weights {
             Weights::Half => (0, &[16; 4]),
             Weights::Q4_1 => (1, &[4, 16]),
@@ -152,9 +177,81 @@ impl Matrix {
         Self {
             kernel,
             weights,
+            bias: upload_f32(&gpu.device, &gpu.queue, bias),
             columns,
             rows,
         }
+    }
+}
+
+struct Layer {
+    /// The norms ahead of the attention and of the wide projections. Their scales are
+    /// followed by their biases.
+    norms: [wgpu::Buffer; 2],
+    qkv: [Matrix; 3],
+    out: Matrix,
+    up: Matrix,
+    down: Matrix,
+}
+
+impl Layer {
+    fn record(
+        &self,
+        kernels: &Kernels,
+        pass: &mut wgpu::ComputePass<'_>,
+        patches: &Patches,
+        everywhere: bool,
+    ) {
+        let count = patches.places.len();
+        let each = [count, 1];
+        let [hidden, packed, projected, wide, wide_packed] = [
+            &patches.hidden,
+            &patches.packed,
+            &patches.projected,
+            &patches.wide,
+            &patches.wide_packed,
+        ]
+        .map(|buffer| buffer.slice(..));
+        let norm = |pass: &mut wgpu::ComputePass<'_>, factors: &wgpu::Buffer| {
+            let buffers = [hidden, factors.slice(..), packed];
+            kernels.record(pass, &kernels.norm, &buffers, &[], each);
+        };
+        let add = |pass: &mut wgpu::ComputePass<'_>, matrix: &Matrix| {
+            let buffers = [projected, matrix.bias.slice(..), hidden];
+            kernels.record(pass, &kernels.add, &buffers, &[], each);
+        };
+
+        norm(pass, &self.norms[0]);
+        for (part, matrix) in self.qkv.iter().enumerate() {
+            kernels.product(pass, matrix, packed, projected, count);
+            let buffers = [
+                projected,
+                matrix.bias.slice(..),
+                patches.place_buffer.slice(..),
+                patches.turns.slice(..),
+                patches.qkv[part].slice(..),
+            ];
+            let turns = part < 2;
+            let params = [count, usize::from(turns)];
+            kernels.record(pass, &kernels.split, &buffers, &params, each);
+        }
+        kernels.attend(pass, patches, everywhere);
+        kernels.product(pass, &self.out, packed, projected, count);
+        add(pass, &self.out);
+
+        norm(pass, &self.norms[1]);
+        for first in (0..count).step_by(CHUNK) {
+            let tokens = CHUNK.min(count - first);
+            let start = (first * HIDDEN) as u64;
+            let input = patches.packed.slice(start * 2..);
+            kernels.product(pass, &self.up, input, wide, tokens);
+            let buffers = [wide, self.up.bias.slice(..), wide_packed];
+            let params = [self.up.rows];
+            kernels.record(pass, &kernels.gelu, &buffers, &params, [tokens, 1]);
+            let output = patches.projected.slice(start * 4..);
+            kernels.product(pass, &self.down, wide_packed, output, tokens);
+        }
+        add(pass, &self.down);
     }
 }
 
@@ -163,15 +260,22 @@ struct Patches {
     /// The column and the row of each patch, window by window. Every window ends with
     /// a whole tile, whose empty places lie below the picture.
     places: Vec<[usize; 2]>,
+    place_buffer: wgpu::Buffer,
+    /// The cosine and the sine of each pair of channels for each column or row.
+    turns: wgpu::Buffer,
     /// What each tile sees in layers with windows and in the others.
     windows: [wgpu::Buffer; 2],
+    hidden: wgpu::Buffer,
     qkv: [wgpu::Buffer; 3],
-    /// The input of a product.
+    /// The input of a product and its output.
     packed: wgpu::Buffer,
+    projected: wgpu::Buffer,
+    wide: wgpu::Buffer,
+    wide_packed: wgpu::Buffer,
 }
 
 impl Patches {
-    fn new(kernels: &Kernels, [columns, rows]: [usize; 2]) -> Self {
+    fn new(kernels: &Kernels, [columns, rows]: [usize; 2], wide: usize) -> Self {
         let (mut places, mut windows) = (Vec::new(), Vec::new());
         for top in (0..rows).step_by(WINDOW) {
             for left in (0..columns).step_by(WINDOW) {
@@ -192,6 +296,14 @@ impl Patches {
             .iter()
             .map(|&[_, _, real, _]| [0, windows.len(), real, 0]);
         let everywhere = Vec::from_iter(everywhere);
+        let turns = (1..=columns.max(rows + 1)).flat_map(|place| {
+            (0..PAIRS).flat_map(move |pair| {
+                let rate = 10_000_f64.powf(-(pair as f64) / PAIRS as f64);
+                let (sin, cos) = (place as f64 * rate).sin_cos();
+                [cos as f32, sin as f32]
+            })
+        });
+        let turns = f32_bytes(&Vec::from_iter(turns));
         let indices = |values: &[usize]| {
             let bytes = values
                 .iter()
@@ -200,11 +312,18 @@ impl Patches {
             kernels.buffer(bytes.len(), &bytes)
         };
         let count = places.len();
+        let chunk = count.min(CHUNK);
         let empty = |size| kernels.buffer(size, &[]);
         Self {
+            place_buffer: indices(places.as_flattened()),
+            turns: kernels.buffer(turns.len(), &turns),
             windows: [&windows, &everywhere].map(|windows| indices(windows.as_flattened())),
+            hidden: empty(count * HIDDEN * 4),
             qkv: [(); 3].map(|()| empty(count * HIDDEN * 2)),
             packed: empty(count * HIDDEN * 2),
+            projected: empty(count * HIDDEN * 4),
+            wide: empty(chunk * wide * 4),
+            wide_packed: empty(chunk * wide * 2),
             places,
         }
     }
