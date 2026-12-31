@@ -25,6 +25,11 @@ use breeze_msl::AttentionLayout;
 use draft::DraftGpu;
 
 mod draft;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the encoder is not complete yet")
+)]
+mod vision;
 
 // PollType::Wait checks once per millisecond, which delays every token.
 const POLL_INTERVAL: Duration = Duration::from_micros(20);

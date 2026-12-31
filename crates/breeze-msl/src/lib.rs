@@ -7,12 +7,36 @@
 /// activations. Matrices must have multiples of 64 rows and 256 columns, and
 /// buffers must hold a multiple of 64 tokens.
 pub fn q4k_prefill(device: &wgpu::Device) -> wgpu::ShaderModule {
-    module(
-        device,
-        "prefill",
-        128,
-        include_str!("../shaders/q4k_prefill.metal"),
-    )
+    prefill_tile(device, "Q4_K")
+}
+
+/// How `prefill` finds the weights of a matrix, in tiles of 64 rows and 32 columns.
+pub enum Weights {
+    /// FP16 values: the first eight columns of all rows, then the next eight.
+    Half,
+    /// GGML blocks: the scales and minimums of all rows, then their codes.
+    Q4_1,
+    /// GGML blocks: the scales of all rows, then their codes.
+    Q8_0,
+}
+
+/// The tile of `q4k_prefill` for other weights.
+///
+/// Matrices must have multiples of 64 rows and 32 columns. Each element of the
+/// activations holds eight columns of a token, and eight tokens take turns.
+pub fn prefill(device: &wgpu::Device, weights: &Weights) -> wgpu::ShaderModule {
+    let weights = match weights {
+        Weights::Half => "HALF",
+        Weights::Q4_1 => "Q4_1",
+        Weights::Q8_0 => "Q8_0",
+    };
+    prefill_tile(device, weights)
+}
+
+fn prefill_tile(device: &wgpu::Device, weights: &str) -> wgpu::ShaderModule {
+    let shader = include_str!("../shaders/prefill.metal");
+    let source = format!("#define WEIGHTS {weights}\n{shader}");
+    module(device, "prefill", 128, &source)
 }
 
 /// Q4_K tile of 16 rows by 8 tokens for batches too small for `q4k_prefill`.
