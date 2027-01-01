@@ -353,9 +353,12 @@ struct Loader<'a> {
 
 impl Loader<'_> {
     fn matrix(&self, name: &str, shape: [usize; 2], bias: &[f32]) -> Result<Matrix, BackendError> {
-        let (kind, bytes) = self.file.rows(&format!("{name}.weight"), shape)?;
-        let is_whole = shape[0].is_multiple_of(32) && shape[1].is_multiple_of(TILE);
-        let (weights, bytes) = match kind {
+        let [columns, rows] = shape;
+        let name = format!("{name}.weight");
+        let matrix = self.file.matrix(&name, rows, columns, None)?;
+        let bytes = matrix.bytes(0..rows)?;
+        let is_whole = columns.is_multiple_of(32) && rows.is_multiple_of(TILE);
+        let (weights, bytes) = match matrix.kind {
             GGML_TYPE_Q4_1 if is_whole => (Weights::Q4_1, bytes),
             GGML_TYPE_Q8_0 if is_whole => (Weights::Q8_0, bytes),
             GGML_TYPE_BF16 if is_whole => {

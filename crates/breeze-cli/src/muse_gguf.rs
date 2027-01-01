@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -335,6 +336,54 @@ fn split_rotary_pairs(data: &mut [u8], rows: usize, head_dim: usize) -> Result<(
     Ok(())
 }
 
+/// A matrix whose rows are still in the file.
+pub(crate) struct StoredMatrix<'a> {
+    file: &'a File,
+    /// The first byte.
+    start: u64,
+    pub(crate) kind: u32,
+    rows: usize,
+    columns: usize,
+    /// Bytes per row.
+    stride: usize,
+    /// Rows of each head, if GGUF interleaves the rotary pairs among them.
+    rotary_head: Option<usize>,
+}
+
+impl StoredMatrix<'_> {
+    /// Reads some of the rows. Heads with rotary pairs must be whole.
+    pub(crate) fn bytes(&self, rows: Range<usize>) -> Result<Vec<u8>, BackendError> {
+        let start = self.start + (rows.start * self.stride) as u64;
+        let mut bytes = vec![0; rows.len() * self.stride];
+        self.file
+            .read_exact_at(&mut bytes, start)
+            .map_err(read_error)?;
+        if let Some(head_dim) = self.rotary_head {
+            split_rotary_pairs(&mut bytes, rows.len(), head_dim)?;
+        }
+        Ok(bytes)
+    }
+
+    fn part(&self, rows: Range<usize>) -> Result<MuseGgufMatrix, BackendError> {
+        let (count, columns) = (rows.len(), self.columns);
+        let bytes = self.bytes(rows)?;
+        match self.kind {
+            GGML_TYPE_Q4_K => MuseGgufMatrix::from_q4k(count, columns, bytes),
+            GGML_TYPE_BF16 => MuseGgufMatrix::from_bf16(count, columns, bytes),
+            GGML_TYPE_F32 => {
+                let values = GgufFile::decode_f32(&bytes, count * columns)?;
+                MuseGgufMatrix::from_f32(count, columns, values)
+            }
+            _ => Err(ModelError::InvalidTensor),
+        }
+        .map_err(BackendError::Model)
+    }
+
+    fn load(&self) -> Result<MuseMatrix, BackendError> {
+        self.part(0..self.rows).map(MuseMatrix::Gguf)
+    }
+}
+
 impl GgufFile {
     pub(crate) fn open(path: &Path) -> Result<Self, BackendError> {
         let file = File::open(path).map_err(read_error)?;
@@ -359,19 +408,6 @@ impl GgufFile {
             [columns, rows] => Ok([columns, rows].map(|count| count as usize)),
             _ => Err(BackendError::Model(ModelError::InvalidTensor)),
         }
-    }
-
-    /// The type of a matrix and its rows as the file stores them.
-    pub(crate) fn rows(
-        &self,
-        name: &str,
-        shape: [usize; 2],
-    ) -> Result<(u32, Vec<u8>), BackendError> {
-        if self.shape(name)? != shape {
-            return Err(BackendError::Model(ModelError::InvalidTensor));
-        }
-        let kind = self.header.tensors[name].kind;
-        Ok((kind, self.read_tensor(name, kind)?))
     }
 
     fn read_tensor(&self, name: &str, expected_kind: u32) -> Result<Vec<u8>, BackendError> {
@@ -430,40 +466,26 @@ impl GgufFile {
         Ok(values)
     }
 
-    fn matrix(
+    pub(crate) fn matrix(
         &self,
         name: &str,
         rows: usize,
         columns: usize,
         rotary_head: Option<usize>,
-    ) -> Result<MuseMatrix, BackendError> {
-        self.stored_matrix(name, rows, columns, rotary_head)
-            .map(MuseMatrix::Gguf)
-    }
-
-    fn stored_matrix(
-        &self,
-        name: &str,
-        rows: usize,
-        columns: usize,
-        rotary_head: Option<usize>,
-    ) -> Result<MuseGgufMatrix, BackendError> {
-        let (kind, mut bytes) = self.rows(name, [columns, rows])?;
-        if kind == GGML_TYPE_Q4_K && !(columns as u64).is_multiple_of(Q4_K_BLOCK_ELEMENTS) {
+    ) -> Result<StoredMatrix<'_>, BackendError> {
+        if self.shape(name)? != [columns, rows] {
             return Err(BackendError::Model(ModelError::InvalidTensor));
         }
-        if let Some(head_dim) = rotary_head {
-            split_rotary_pairs(&mut bytes, rows, head_dim)?;
-        }
-        match kind {
-            GGML_TYPE_Q4_K => MuseGgufMatrix::from_q4k(rows, columns, bytes),
-            GGML_TYPE_BF16 => MuseGgufMatrix::from_bf16(rows, columns, bytes),
-            GGML_TYPE_F32 => {
-                MuseGgufMatrix::from_f32(rows, columns, Self::decode_f32(&bytes, rows * columns)?)
-            }
-            _ => Err(ModelError::InvalidTensor),
-        }
-        .map_err(BackendError::Model)
+        let tensor = &self.header.tensors[name];
+        Ok(StoredMatrix {
+            file: &self.file,
+            start: self.header.data_start + tensor.offset,
+            kind: tensor.kind,
+            rows,
+            columns,
+            stride: tensor.size as usize / rows,
+            rotary_head,
+        })
     }
 
     /// The fast Metal kernels need Q4_K, which draft files do not use for every matrix.
@@ -473,8 +495,8 @@ impl GgufFile {
         rows: usize,
         columns: usize,
     ) -> Result<MuseMatrix, BackendError> {
-        let matrix = self.stored_matrix(name, rows, columns, None)?;
-        Ok(MuseMatrix::Gguf(matrix.quantized()?))
+        let matrix = self.matrix(name, rows, columns, None)?;
+        Ok(MuseMatrix::Gguf(matrix.part(0..rows)?.quantized()?))
     }
 
     fn validate_qk_norm(
@@ -507,63 +529,31 @@ impl GgufFile {
     ) -> Result<MuseLayerWeights, BackendError> {
         let hidden = config.hidden_size();
         let intermediate = config.intermediate_size();
-        let q_dim = config.num_attention_heads() * config.head_dim();
-        let kv_dim = config.num_key_value_heads() * config.head_dim();
         let head_dim = config.head_dim();
-        let qk_scale_factor = config.qk_scale_factor();
-        let prefix = format!("blk.{index}");
-        self.validate_qk_norm(
-            &format!("{prefix}.attn_q_norm.weight"),
-            head_dim,
-            Some(qk_scale_factor),
-        )?;
-        self.validate_qk_norm(&format!("{prefix}.attn_k_norm.weight"), head_dim, None)?;
+        let q_dim = config.num_attention_heads() * head_dim;
+        let kv_dim = config.num_key_value_heads() * head_dim;
+        let name = |tensor: &str| format!("blk.{index}.{tensor}.weight");
+        let scale = Some(config.qk_scale_factor());
+        self.validate_qk_norm(&name("attn_q_norm"), head_dim, scale)?;
+        self.validate_qk_norm(&name("attn_k_norm"), head_dim, None)?;
+        let norm = |tensor| self.layer_norm(&name(tensor), hidden);
+        let matrix = |tensor, rows, columns, rotary_head| {
+            let matrix = self.matrix(&name(tensor), rows, columns, rotary_head)?;
+            matrix.load()
+        };
         Ok(MuseLayerWeights {
-            input_layernorm: self.layer_norm(&format!("{prefix}.attn_norm.weight"), hidden)?,
-            post_attention_layernorm: self
-                .layer_norm(&format!("{prefix}.post_attention_norm.weight"), hidden)?,
-            pre_feedforward_layernorm: self
-                .layer_norm(&format!("{prefix}.ffn_norm.weight"), hidden)?,
-            post_feedforward_layernorm: self
-                .layer_norm(&format!("{prefix}.post_ffw_norm.weight"), hidden)?,
-            q_proj: self.matrix(
-                &format!("{prefix}.attn_q.weight"),
-                q_dim,
-                hidden,
-                Some(head_dim),
-            )?,
-            k_proj: self.matrix(
-                &format!("{prefix}.attn_k.weight"),
-                kv_dim,
-                hidden,
-                Some(head_dim),
-            )?,
-            v_proj: self.matrix(&format!("{prefix}.attn_v.weight"), kv_dim, hidden, None)?,
-            o_proj: self.matrix(&format!("{prefix}.attn_output.weight"), hidden, q_dim, None)?,
-            attention_gate: self.matrix(
-                &format!("{prefix}.attn_gate.weight"),
-                q_dim,
-                hidden,
-                None,
-            )?,
-            mlp_gate: self.matrix(
-                &format!("{prefix}.ffn_gate.weight"),
-                intermediate,
-                hidden,
-                None,
-            )?,
-            mlp_up: self.matrix(
-                &format!("{prefix}.ffn_up.weight"),
-                intermediate,
-                hidden,
-                None,
-            )?,
-            mlp_down: self.matrix(
-                &format!("{prefix}.ffn_down.weight"),
-                hidden,
-                intermediate,
-                None,
-            )?,
+            input_layernorm: norm("attn_norm")?,
+            post_attention_layernorm: norm("post_attention_norm")?,
+            pre_feedforward_layernorm: norm("ffn_norm")?,
+            post_feedforward_layernorm: norm("post_ffw_norm")?,
+            q_proj: matrix("attn_q", q_dim, hidden, Some(head_dim))?,
+            k_proj: matrix("attn_k", kv_dim, hidden, Some(head_dim))?,
+            v_proj: matrix("attn_v", kv_dim, hidden, None)?,
+            o_proj: matrix("attn_output", hidden, q_dim, None)?,
+            attention_gate: matrix("attn_gate", q_dim, hidden, None)?,
+            mlp_gate: matrix("ffn_gate", intermediate, hidden, None)?,
+            mlp_up: matrix("ffn_up", intermediate, hidden, None)?,
+            mlp_down: matrix("ffn_down", hidden, intermediate, None)?,
         })
     }
 }
@@ -643,6 +633,7 @@ pub fn load_draft(
         )));
     }
     let captured = target_layers.len() * hidden;
+    let table = |name| gguf.matrix(name, vocab, SELECTOR_RANK, None)?.load();
     Ok(Some(DraftWeights {
         target_layers,
         mask_token: mask_token as u32,
@@ -652,8 +643,8 @@ pub fn load_draft(
         final_norm: gguf.f32_values("output_norm.weight", hidden)?,
         selector: SelectorWeights {
             hidden: gguf.quantized_matrix("selector_hidden.weight", SELECTOR_RANK, hidden)?,
-            predecessors: gguf.matrix("selector_predecessor.weight", vocab, SELECTOR_RANK, None)?,
-            successors: gguf.matrix("selector_successor.weight", vocab, SELECTOR_RANK, None)?,
+            predecessors: table("selector_predecessor.weight")?,
+            successors: table("selector_successor.weight")?,
         },
     }))
 }
@@ -670,9 +661,10 @@ pub fn load_weights(
     let vocab = config.vocab_size();
     let count = config.num_hidden_layers();
     let layers = crate::muse_backend::map_layers(0..count, |i| gguf.layer_weights(i, config))?;
+    let matrix = |name| gguf.matrix(name, vocab, hidden, None)?.load();
     Ok(MuseWeights {
-        embed_tokens: gguf.matrix("token_embd.weight", vocab, hidden, None)?,
-        lm_head: gguf.matrix("output.weight", vocab, hidden, None)?,
+        embed_tokens: matrix("token_embd.weight")?,
+        lm_head: matrix("output.weight")?,
         final_norm: gguf.f32_values("output_norm.weight", hidden)?,
         layers,
     })
@@ -694,4 +686,40 @@ fn opening_a_file_reads_little_more_than_its_header() {
     let mut file = io::Cursor::new(bytes);
     parse_header(&mut file, len).unwrap();
     assert!(file.position() < start + (16 << 10), "{}", file.position());
+}
+
+#[test]
+fn a_part_of_a_matrix_has_the_same_rows_as_the_whole() {
+    let name = format!("breeze-stored-matrix-{}", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let contents: Vec<u8> = (0..4000).map(|i| (i * 7 % 61) as u8).collect();
+    fs::write(&path, &contents).unwrap();
+    let file = File::open(&path).unwrap();
+    let matrix = |kind, columns, stride, rotary_head| StoredMatrix {
+        file: &file,
+        start: 5,
+        kind,
+        rows: 12,
+        columns,
+        stride,
+        rotary_head,
+    };
+    for (kind, columns, stride) in [
+        (GGML_TYPE_F32, 3, 12),
+        (GGML_TYPE_BF16, 3, 6),
+        (GGML_TYPE_Q4_K, 256, 144),
+    ] {
+        let matrix = matrix(kind, columns, stride, None);
+        let whole = matrix.load().unwrap();
+        let part = MuseMatrix::Gguf(matrix.part(5..9).unwrap());
+        for row in 0..4 {
+            let [part, whole] = [part.row(row, columns), whole.row(5 + row, columns)];
+            assert_eq!(part.unwrap(), whole.unwrap());
+        }
+    }
+    let heads = matrix(GGML_TYPE_Q4_K, 256, 144, Some(4));
+    let part = heads.part(4..12).unwrap();
+    let rows = [4, 6, 5, 7, 8, 10, 9, 11].map(|row| &contents[5 + row * 144..][..144]);
+    assert_eq!(part.q4k_bytes().unwrap(), rows.concat());
+    fs::remove_file(&path).unwrap();
 }
