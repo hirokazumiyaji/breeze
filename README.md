@@ -68,7 +68,7 @@ A chat with `run` leaves the reasoning out. With `--prefix-cache`, it processes 
 
 `serve` also reads pictures. Put `mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` from [the same repository](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) into the model directory and start the server again. It then needs about 2 GiB more memory. PNG and JPEG files with up to 8,000 pixels on a side can be part of a question or the result of a tool.
 
-Muse answered [eight questions](docs/results/muse_glimmer_model.md#pictures) about screenshots, a chart, a list and a photo correctly. A large screenshot takes about 1,500 tokens, and the answer began after 9 seconds. Further questions in the same conversation begin as soon as without pictures. Text that is small on a large screen may be read wrongly, so send only the part that matters if every character counts.
+Muse answered [eight questions](docs/results/muse_glimmer_model.md#pictures) about screenshots, a chart, a list and a photo correctly. A large screenshot takes about 2,000 tokens, and the answer began after 12 seconds. Further questions in the same conversation begin as soon as without pictures. Text that is small on a large screen may be read wrongly, so send only the part that matters if every character counts.
 
 ### Claude Code
 
