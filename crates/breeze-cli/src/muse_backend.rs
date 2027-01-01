@@ -517,23 +517,33 @@ fn layer_weights(
 
 pub fn load_muse_parts(directory: &Path) -> Result<LoadedMuseParts, BackendError> {
     let config = load_config(directory)?;
-    let tokenizer_path = directory.join("tokenizer.json");
+    let load = || load_weights_for_directory(directory, &config);
+    let (weights, tokenizer) = with_tokenizer(directory, load)?;
+    Ok(LoadedMuseParts {
+        config,
+        weights,
+        tokenizer,
+    })
+}
+
+/// Reads the tokenizer while `load` runs.
+pub(crate) fn with_tokenizer<T>(
+    directory: &Path,
+    load: impl FnOnce() -> Result<T, BackendError>,
+) -> Result<(T, MuseTokenizer), BackendError> {
+    let path = directory.join("tokenizer.json");
     std::thread::scope(|scope| {
-        let tokenizer = scope.spawn(|| MuseTokenizer::from_file(&tokenizer_path));
-        let weights = load_weights_for_directory(directory, &config);
+        let tokenizer = scope.spawn(|| MuseTokenizer::from_file(&path));
+        let loaded = load();
         let tokenizer = tokenizer
             .join()
             .map_err(|_| BackendError::Io(String::from("tokenizer loader panicked")))?
             .map_err(|error: MuseTokenizerError| BackendError::Io(error.to_string()))?;
-        Ok(LoadedMuseParts {
-            config,
-            weights: weights?,
-            tokenizer,
-        })
+        Ok((loaded?, tokenizer))
     })
 }
 
-fn load_weights_for_directory(
+pub(crate) fn load_weights_for_directory(
     directory: &Path,
     config: &MuseGlimmerConfig,
 ) -> Result<MuseWeights, BackendError> {
