@@ -227,10 +227,10 @@ impl MuseGgufMatrix {
         })
     }
 
-    /// Converts the matrix to Q4_K with a plain range fit of every group.
-    pub fn quantized(self) -> Result<Self, ModelError> {
-        if self.q4k_bytes().is_some() {
-            return Ok(self);
+    /// The Q4_K blocks of the matrix. Other types get a plain range fit of every group.
+    pub fn into_q4k(self) -> Result<Vec<u8>, ModelError> {
+        if let MuseGgufData::Q4K(blocks) = self.data {
+            return Ok(blocks);
         }
         let mut raw = vec![0; self.rows * self.columns / 256 * 144];
         let mut blocks = raw.chunks_exact_mut(144);
@@ -240,7 +240,7 @@ impl MuseGgufMatrix {
                 quantize_block(values, block);
             }
         }
-        Self::from_q4k(self.rows, self.columns, raw)
+        Ok(raw)
     }
 
     pub fn rows(&self) -> usize {
@@ -249,13 +249,6 @@ impl MuseGgufMatrix {
 
     pub fn columns(&self) -> usize {
         self.columns
-    }
-
-    pub fn q4k_bytes(&self) -> Option<&[u8]> {
-        match &self.data {
-            MuseGgufData::Q4K(bytes) => Some(bytes),
-            MuseGgufData::F32(_) | MuseGgufData::Bf16(_) => None,
-        }
     }
 
     fn q4k_scale_min(scales: &[u8], j: usize) -> (u8, u8) {
@@ -352,13 +345,6 @@ impl MuseGgufMatrix {
 impl MuseMatrix {
     pub fn dense(values: Vec<f32>) -> Self {
         Self::Dense(values)
-    }
-
-    pub fn q4k_bytes(&self) -> Option<&[u8]> {
-        match self {
-            Self::Gguf(matrix) => matrix.q4k_bytes(),
-            Self::Dense(_) | Self::Quant(_) => None,
-        }
     }
 
     pub fn rows_columns(&self, rows: usize, columns: usize) -> Result<(), ModelError> {
@@ -471,24 +457,24 @@ impl MuseMatrix {
     }
 }
 
-/// Weights for one decoder layer.
-pub struct MuseLayerWeights {
+/// Weights for one decoder layer. The matrices can also be in another form than in memory.
+pub struct MuseLayerWeights<M = MuseMatrix> {
     pub input_layernorm: Vec<f32>,
     pub post_attention_layernorm: Vec<f32>,
     pub pre_feedforward_layernorm: Vec<f32>,
     pub post_feedforward_layernorm: Vec<f32>,
-    pub q_proj: MuseMatrix,
-    pub k_proj: MuseMatrix,
-    pub v_proj: MuseMatrix,
-    pub o_proj: MuseMatrix,
-    pub attention_gate: MuseMatrix,
-    pub mlp_gate: MuseMatrix,
-    pub mlp_up: MuseMatrix,
-    pub mlp_down: MuseMatrix,
+    pub q_proj: M,
+    pub k_proj: M,
+    pub v_proj: M,
+    pub o_proj: M,
+    pub attention_gate: M,
+    pub mlp_gate: M,
+    pub mlp_up: M,
+    pub mlp_down: M,
 }
 
-impl MuseLayerWeights {
-    pub fn matrices(&self) -> [&MuseMatrix; 8] {
+impl<M> MuseLayerWeights<M> {
+    pub fn matrices(&self) -> [&M; 8] {
         [
             &self.q_proj,
             &self.k_proj,
@@ -503,11 +489,11 @@ impl MuseLayerWeights {
 }
 
 /// Complete text-model weights.
-pub struct MuseWeights {
-    pub embed_tokens: MuseMatrix,
-    pub lm_head: MuseMatrix,
+pub struct MuseWeights<M = MuseMatrix> {
+    pub embed_tokens: M,
+    pub lm_head: M,
     pub final_norm: Vec<f32>,
-    pub layers: Vec<MuseLayerWeights>,
+    pub layers: Vec<MuseLayerWeights<M>>,
 }
 
 fn expect_len(actual: usize, expected: usize) -> Result<(), ModelError> {

@@ -1,7 +1,6 @@
 //! GPU-resident Muse Glimmer 1.5 forward used by the Metal execution path.
 
 use std::future::Future;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
@@ -19,7 +18,9 @@ use crate::backend::BackendError;
 use crate::generate::{PREFILL_BATCH, PROMPT_TILE, next_batch};
 use crate::muse_backend::{load_config, load_weights_for_directory, with_tokenizer};
 use crate::muse_draft::SELECTOR_RANK;
-use crate::muse_gguf::{find_file, load_draft};
+use crate::muse_gguf::{
+    GGML_TYPE_Q4_K, GgufFile, StoredMatrix, find_file, find_gguf, load_draft, read_weights,
+};
 use crate::muse_metal::AffineMatrix;
 use crate::muse_tokenizer::MuseTokenizer;
 use crate::pictures::Picture;
@@ -40,6 +41,8 @@ const ATTENTION_HEAD_DIM: usize = 128;
 const MAX_ATTENTION_SCORE: f32 = 64.0;
 const AFFINE_TILE: u32 = 8;
 const Q4K_TILE_ROWS: usize = 64;
+/// Whole heads, because their rows change places on the way.
+const UPLOAD_ROWS: usize = ATTENTION_HEAD_DIM;
 const Q4K_VEC4S_PER_BLOCK: usize = 576;
 const Q4K_BATCH_ROWS: u32 = 16;
 const Q4K_BATCH_TOKENS: u32 = 8;
@@ -289,6 +292,101 @@ fn arrange_rows(rows: &[u8], blocks: usize, tile: &mut [u8]) {
     }
 }
 
+/// A matrix on its way to the GPU.
+trait GpuMatrix: Send + Sync {
+    /// Whether the kernels for Q4_K run it, or those for affine groups.
+    const NATIVE: bool;
+
+    /// Puts the rows of all matrices into one buffer. Returns their number, too.
+    fn upload(
+        device: &wgpu::Device,
+        matrices: &[&Self],
+        columns: usize,
+    ) -> Result<(wgpu::Buffer, usize), BackendError>;
+}
+
+impl GpuMatrix for MuseMatrix {
+    const NATIVE: bool = false;
+
+    fn upload(
+        device: &wgpu::Device,
+        matrices: &[&Self],
+        columns: usize,
+    ) -> Result<(wgpu::Buffer, usize), BackendError> {
+        let matrices = matrices
+            .iter()
+            .map(|m| AffineMatrix::from_muse(m, m.rows(columns)?, columns))
+            .collect::<Result<Vec<_>, BackendError>>()?;
+        let rows = matrices.iter().map(AffineMatrix::rows).sum();
+        let bytes: usize = matrices.iter().map(AffineMatrix::byte_len).sum();
+        let weights = upload_rows(device, rows, bytes / rows, |mut target| {
+            for matrix in &matrices {
+                let rows;
+                (rows, target) = target.split_at_mut(matrix.byte_len());
+                rows.copy_from_slice(matrix.bytes());
+            }
+            Ok(())
+        })?;
+        Ok((weights, rows))
+    }
+}
+
+/// Q4_K matrices go from the file to the GPU in small parts.
+impl GpuMatrix for StoredMatrix<'_> {
+    const NATIVE: bool = true;
+
+    fn upload(
+        device: &wgpu::Device,
+        matrices: &[&Self],
+        columns: usize,
+    ) -> Result<(wgpu::Buffer, usize), BackendError> {
+        let rows = matrices.iter().map(|matrix| matrix.rows).sum();
+        let stride = columns / 256 * 144;
+        let weights = upload_rows(device, rows, stride, |target| {
+            let mut tile = vec![0; Q4K_TILE_ROWS * stride];
+            let mut targets = target.chunks_exact_mut(tile.len());
+            for matrix in matrices {
+                for start in (0..matrix.rows).step_by(UPLOAD_ROWS) {
+                    let end = matrix.rows.min(start + UPLOAD_ROWS);
+                    let blocks = matrix.part(start..end)?.into_q4k()?;
+                    for (rows, target) in blocks.chunks(tile.len()).zip(&mut targets) {
+                        arrange_rows(rows, columns / 256, &mut tile);
+                        target.copy_from_slice(&tile);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok((weights, rows))
+    }
+}
+
+/// Creates a buffer with room for whole tiles of these rows and lets `fill` write it.
+fn upload_rows(
+    device: &wgpu::Device,
+    rows: usize,
+    stride: usize,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), BackendError>,
+) -> Result<wgpu::Buffer, BackendError> {
+    let size = (rows.next_multiple_of(Q4K_TILE_ROWS) * stride) as u64;
+    if size > u64::from(device.limits().max_storage_buffer_binding_size) {
+        return Err(BackendError::Budget(String::from(
+            "projection exceeds the Metal binding limit",
+        )));
+    }
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("breeze-projection-weights"),
+        size,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::MAP_WRITE
+            | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: true,
+    });
+    fill(&mut buffer.slice(..).get_mapped_range_mut())?;
+    buffer.unmap();
+    Ok(buffer)
+}
+
 struct Projection {
     wide: bool,
     columns: u32,
@@ -302,65 +400,16 @@ struct Projection {
 }
 
 impl Projection {
-    fn new(
+    fn new<M: GpuMatrix>(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pipelines: &Pipelines,
-        matrices: &[&MuseMatrix],
+        matrices: &[&M],
         columns: usize,
         [input, packed, output]: [&wgpu::Buffer; 3],
     ) -> Result<Self, BackendError> {
-        let q4k = pipelines.native;
-        let affine;
-        let mut sources = if q4k {
-            matrices.iter().filter_map(|m| m.q4k_bytes()).collect()
-        } else {
-            affine = matrices
-                .iter()
-                .map(|m| AffineMatrix::from_muse(m, m.rows(columns)?, columns))
-                .collect::<Result<Vec<_>, BackendError>>()?;
-            affine.iter().map(AffineMatrix::bytes).collect::<Vec<_>>()
-        };
-        let rows = matrices
-            .iter()
-            .try_fold(0, |sum, m| m.rows(columns).map(|n| sum + n))?;
-        let stride = sources.iter().map(|s| s.len()).sum::<usize>() / rows;
-        let padded_rows = rows.next_multiple_of(Q4K_TILE_ROWS);
-        let size = (padded_rows * stride) as u64;
-        if size > u64::from(device.limits().max_storage_buffer_binding_size) {
-            return Err(BackendError::Budget(String::from(
-                "projection exceeds the Metal binding limit",
-            )));
-        }
-        let weights = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("breeze-projection-weights"),
-            size,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::MAP_WRITE
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: true,
-        });
-        let mut mapped = weights.slice(..).get_mapped_range_mut();
-        if q4k {
-            let tile_size = Q4K_TILE_ROWS * stride;
-            let mut tile = vec![0; tile_size];
-            let mut targets = mapped.chunks_exact_mut(tile_size);
-            for source in &sources {
-                for (rows, target) in source.chunks(tile_size).zip(&mut targets) {
-                    arrange_rows(rows, columns / 256, &mut tile);
-                    target.copy_from_slice(&tile);
-                }
-            }
-        } else {
-            let mut rest = &mut mapped[..];
-            for source in &mut sources {
-                let target;
-                (target, rest) = rest.split_at_mut(source.len());
-                source.read_exact(target)?;
-            }
-        }
-        drop(mapped);
-        weights.unmap();
+        let (weights, rows) = M::upload(device, matrices, columns)?;
+        let stride = weights.size() as usize / rows.next_multiple_of(Q4K_TILE_ROWS);
         let bind = |input, first: usize, count: usize| {
             let params = create_buffer(
                 device,
@@ -390,7 +439,7 @@ impl Projection {
                 ],
             )
         };
-        let max_rows = if q4k {
+        let max_rows = if M::NATIVE {
             Q4K_CHUNK_ROWS
         } else {
             AFFINE_CHUNK_ROWS
@@ -843,10 +892,10 @@ fn upload_f32(device: &wgpu::Device, queue: &wgpu::Queue, values: &[f32]) -> wgp
 }
 
 impl GpuRunner {
-    fn new(
+    fn new<M: GpuMatrix>(
         config: &MuseGlimmerConfig,
-        layers: Vec<MuseLayerWeights>,
-        lm_head: &MuseMatrix,
+        layers: Vec<MuseLayerWeights<M>>,
+        lm_head: &M,
         final_norm: &[f32],
         capacity: usize,
         slots: [usize; 2],
@@ -857,18 +906,13 @@ impl GpuRunner {
         let head_dim = config.head_dim();
         let num_heads = config.num_attention_heads();
         let num_kv_heads = config.num_key_value_heads();
-        let native = layers
-            .iter()
-            .flat_map(MuseLayerWeights::matrices)
-            .chain([lm_head])
-            .all(|matrix| matrix.q4k_bytes().is_some());
         let heads_per_kv = num_heads / num_kv_heads;
         let tiled =
             head_dim == ATTENTION_HEAD_DIM && heads_per_kv.is_multiple_of(ATTENTION_TILE as usize);
         let whole_tiles = [hidden, intermediate, num_kv_heads * head_dim]
             .iter()
             .all(|rows| rows.is_multiple_of(Q4K_TILE_ROWS));
-        if native && !(tiled && whole_tiles) {
+        if M::NATIVE && !(tiled && whole_tiles) {
             return Err(BackendError::Budget(String::from(
                 "Q4_K Muse weights on Metal require 128-channel heads, KV heads that serve \
                  multiples of 8 query heads, and matrices with multiples of 64 rows",
@@ -876,7 +920,7 @@ impl GpuRunner {
         }
         let f16 = std::env::var("BREEZE_MUSE_F16_PREFILL").as_deref() != Ok("0");
         let Gpu { device, queue } = open_gpu(f16)?;
-        let pipelines = create_pipelines(&device, native, tiled)?;
+        let pipelines = create_pipelines(&device, M::NATIVE, tiled)?;
         if head_dim > 128 || !head_dim.is_multiple_of(4) {
             return Err(BackendError::Budget(String::from(
                 "Muse Metal requires a head width up to 128 that is a multiple of 4",
@@ -1030,17 +1074,16 @@ impl GpuRunner {
         let mut qk_weights = vec![config.qk_scale_factor(); head_dim];
         qk_weights.resize(2 * head_dim, 1.0);
         let qk_weights = upload_f32(&device, &queue, &qk_weights);
-        let project =
-            |matrices: &[&MuseMatrix], columns, input: &wgpu::Buffer, output: &wgpu::Buffer| {
-                Projection::new(
-                    &device,
-                    &queue,
-                    &pipelines,
-                    matrices,
-                    columns,
-                    [input, &shared.packed, output],
-                )
-            };
+        let project = |matrices: &[&M], columns, input: &wgpu::Buffer, output: &wgpu::Buffer| {
+            Projection::new(
+                &device,
+                &queue,
+                &pipelines,
+                matrices,
+                columns,
+                [input, &shared.packed, output],
+            )
+        };
         let gpu_layers =
             crate::muse_backend::map_layers(layers.into_iter().enumerate(), |(index, layer)| {
                 let MuseLayerWeights {
@@ -1951,21 +1994,45 @@ fn load_model(
     let ring = config.sliding_window() + PREFILL_BATCH - 1;
     let slots = [capacity, sliding.unwrap_or(ring).min(capacity)];
     let slots = slots.map(|slots| slots.next_multiple_of(PROMPT_TILE));
-    let weights = load_weights_for_directory(directory, &config)?;
-    weights.validate(&config)?;
-    let (layers, norm) = (weights.layers, &weights.final_norm);
-    let mut runner = GpuRunner::new(&config, layers, &weights.lm_head, norm, capacity, slots)?;
-    if let Some(weights) = load_draft(directory, &config)? {
+    let (mut runner, embed) = load_target(directory, &config, capacity, slots)?;
+    if let Some(path) = find_file(directory, |name| name.starts_with("dflash"))? {
+        let file = GgufFile::open(&path)?;
+        let weights = load_draft(&file, &config)?;
         let draft = DraftGpu::new(&runner, &config, weights, slots[SLIDING])?;
         runner.draft = Some(draft);
     }
     Ok(MuseGpuModel {
         config,
-        embed: weights.embed_tokens,
+        embed,
         runner,
         capacity,
         slots,
         prefix_cache: sliding.is_some(),
         vision: None,
     })
+}
+
+/// Puts the layers and the output head on the GPU. Returns the embeddings of the words, too.
+fn load_target(
+    directory: &Path,
+    config: &MuseGlimmerConfig,
+    capacity: usize,
+    slots: [usize; 2],
+) -> Result<(GpuRunner, MuseMatrix), BackendError> {
+    if let Some(path) = find_gguf(directory)? {
+        let file = GgufFile::open(&path)?;
+        let weights = read_weights(&file, config, Ok)?;
+        let matrices = weights.layers.iter().flat_map(MuseLayerWeights::matrices);
+        let is_q4k = |matrix: &StoredMatrix| matrix.kind == GGML_TYPE_Q4_K;
+        if matrices.chain([&weights.lm_head]).all(is_q4k) {
+            let (layers, norm) = (weights.layers, &weights.final_norm);
+            let runner = GpuRunner::new(config, layers, &weights.lm_head, norm, capacity, slots)?;
+            return Ok((runner, weights.embed_tokens.load()?));
+        }
+    }
+    let weights = load_weights_for_directory(directory, config)?;
+    weights.validate(config)?;
+    let (layers, norm) = (weights.layers, &weights.final_norm);
+    let runner = GpuRunner::new(config, layers, &weights.lm_head, norm, capacity, slots)?;
+    Ok((runner, weights.embed_tokens))
 }

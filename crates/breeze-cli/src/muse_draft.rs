@@ -3,52 +3,55 @@
 use breeze_models::muse_glimmer::weights::MuseMatrix;
 use breeze_models::{Candidate, Logits, ModelError};
 
+use crate::muse_gguf::StoredMatrix;
+
 pub const DRAFT_KV_HEADS: usize = 8;
 pub const SELECTOR_RANK: usize = 256;
 const CANDIDATES: usize = 16;
 
 /// The model also uses the embeddings and the output head of its target.
-pub struct DraftWeights {
+pub struct DraftWeights<'a> {
     /// The model reads the hidden states that enter these layers of its target.
     pub target_layers: Vec<usize>,
     /// Stands for each token that a pass guesses.
     pub mask_token: u32,
-    pub features: MuseMatrix,
+    pub features: StoredMatrix<'a>,
     pub feature_norm: Vec<f32>,
-    pub layers: Vec<DraftLayerWeights>,
+    pub layers: Vec<DraftLayerWeights<'a>>,
     pub final_norm: Vec<f32>,
+    /// Turns hidden states into the gates of the selector.
+    pub selector_hidden: StoredMatrix<'a>,
     pub selector: SelectorWeights,
 }
 
-pub struct DraftLayerWeights {
+pub struct DraftLayerWeights<'a> {
     pub attention_norm: Vec<f32>,
     pub attention_conv: Vec<f32>,
-    pub attention_conv_offsets: MuseMatrix,
+    pub attention_conv_offsets: StoredMatrix<'a>,
     /// Query weights, then key weights.
     pub qk_norm: Vec<f32>,
-    pub q_proj: MuseMatrix,
-    pub k_proj: MuseMatrix,
-    pub v_proj: MuseMatrix,
-    pub o_proj: MuseMatrix,
+    pub q_proj: StoredMatrix<'a>,
+    pub k_proj: StoredMatrix<'a>,
+    pub v_proj: StoredMatrix<'a>,
+    pub o_proj: StoredMatrix<'a>,
     pub mlp_norm: Vec<f32>,
     pub mlp_conv: Vec<f32>,
-    pub mlp_conv_offsets: MuseMatrix,
-    pub mlp_gate: MuseMatrix,
-    pub mlp_up: MuseMatrix,
-    pub mlp_down: MuseMatrix,
+    pub mlp_conv_offsets: StoredMatrix<'a>,
+    pub mlp_gate: StoredMatrix<'a>,
+    pub mlp_up: StoredMatrix<'a>,
+    pub mlp_down: StoredMatrix<'a>,
 }
 
 /// Scores how well a candidate token follows the one before it.
 pub struct SelectorWeights {
-    pub hidden: MuseMatrix,
     pub predecessors: MuseMatrix,
     pub successors: MuseMatrix,
 }
 
 impl SelectorWeights {
     /// Lets `pick` choose the guesses after `id` one by one, scoring each candidate
-    /// together with the guess before it. The logits and the products of `hidden`
-    /// start with the row of `id`, which is known already.
+    /// together with the guess before it. The logits and the gates start with the row
+    /// of `id`, which is known already.
     pub fn select(
         &self,
         id: u32,
@@ -101,7 +104,6 @@ fn selector_weighs_candidates_by_the_guess_before_them() {
     let mut successor = [0.0; 100];
     successor[70] = 5.0;
     let selector = SelectorWeights {
-        hidden: matrix([0.0; 100]),
         predecessors: matrix(predecessor),
         successors: matrix(successor),
     };

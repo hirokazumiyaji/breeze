@@ -366,9 +366,8 @@ fn bf16_matrix_converts_to_q4k() {
         .flat_map(|value| ((value.to_bits() >> 16) as u16).to_le_bytes())
         .collect();
     let matrix = MuseGgufMatrix::from_bf16(2, 256, raw).unwrap();
-    let matrix = matrix.quantized().unwrap();
-    assert!(matrix.q4k_bytes().is_some());
-    let matrix = MuseMatrix::Gguf(matrix);
+    let blocks = matrix.into_q4k().unwrap();
+    let matrix = MuseMatrix::Gguf(MuseGgufMatrix::from_q4k(2, 256, blocks).unwrap());
     for (row, expected) in values.chunks_exact(256).enumerate() {
         let largest = expected.iter().fold(0.0_f32, |high, v| high.max(v.abs()));
         for (got, want) in matrix.row(row, 256).unwrap().iter().zip(expected) {
