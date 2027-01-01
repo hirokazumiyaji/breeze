@@ -20,6 +20,7 @@ use crate::muse_backend::{load_config, load_weights_for_directory, with_tokenize
 use crate::muse_draft::SELECTOR_RANK;
 use crate::muse_gguf::{
     GGML_TYPE_Q4_K, GgufFile, StoredMatrix, find_file, find_gguf, load_draft, read_weights,
+    read_word,
 };
 use crate::muse_metal::AffineMatrix;
 use crate::muse_tokenizer::MuseTokenizer;
@@ -1562,10 +1563,28 @@ impl GpuRunner {
     }
 }
 
+/// The embeddings of the words.
+enum Words {
+    Memory(MuseMatrix),
+    /// All of them would take 0.7 GiB, and a pass needs only a few.
+    File(GgufFile),
+}
+
+impl Words {
+    fn row(&self, id: u32, config: &MuseGlimmerConfig) -> Result<Vec<f32>, ModelError> {
+        match self {
+            Self::Memory(words) => words.row(id as usize, config.hidden_size()),
+            Self::File(file) => {
+                read_word(file, config, id as usize).map_err(|_| ModelError::InvalidState)
+            }
+        }
+    }
+}
+
 /// GPU-resident Muse Glimmer 1.5 model.
 pub struct MuseGpuModel {
     config: MuseGlimmerConfig,
-    embed: MuseMatrix,
+    words: Words,
     runner: GpuRunner,
     capacity: usize,
     /// How many tokens the full and the sliding layers have room for.
@@ -1708,7 +1727,7 @@ impl MuseGpuModel {
                     Some((placed, index)) => {
                         Vec::from(&placed.embeddings[index * width..][..width])
                     }
-                    None => self.embed.row(id as usize, width)?,
+                    None => self.words.row(id, &self.config)?,
                 };
                 let total = embed.iter().map(|v| v * v).sum::<f32>();
                 let inv = (total / embed.len() as f32 + self.config.rms_norm_eps())
@@ -1861,7 +1880,7 @@ impl Model for MuseGpuModel {
         for (_, id, count) in texts {
             let masks = std::iter::repeat_n(&draft.mask_token, count - 1);
             for token in std::iter::once(id).chain(masks) {
-                let embed = self.embed.row(*token as usize, self.config.hidden_size())?;
+                let embed = self.words.row(*token, &self.config)?;
                 hidden.extend(embed.into_iter().flat_map(f32::to_le_bytes));
             }
         }
@@ -1994,7 +2013,7 @@ fn load_model(
     let ring = config.sliding_window() + PREFILL_BATCH - 1;
     let slots = [capacity, sliding.unwrap_or(ring).min(capacity)];
     let slots = slots.map(|slots| slots.next_multiple_of(PROMPT_TILE));
-    let (mut runner, embed) = load_target(directory, &config, capacity, slots)?;
+    let (mut runner, words) = load_target(directory, &config, capacity, slots)?;
     if let Some(path) = find_file(directory, |name| name.starts_with("dflash"))? {
         let file = GgufFile::open(&path)?;
         let weights = load_draft(&file, &config)?;
@@ -2003,7 +2022,7 @@ fn load_model(
     }
     Ok(MuseGpuModel {
         config,
-        embed,
+        words,
         runner,
         capacity,
         slots,
@@ -2012,13 +2031,13 @@ fn load_model(
     })
 }
 
-/// Puts the layers and the output head on the GPU. Returns the embeddings of the words, too.
+/// Puts the layers and the output head on the GPU.
 fn load_target(
     directory: &Path,
     config: &MuseGlimmerConfig,
     capacity: usize,
     slots: [usize; 2],
-) -> Result<(GpuRunner, MuseMatrix), BackendError> {
+) -> Result<(GpuRunner, Words), BackendError> {
     if let Some(path) = find_gguf(directory)? {
         let file = GgufFile::open(&path)?;
         let weights = read_weights(&file, config, Ok)?;
@@ -2027,12 +2046,12 @@ fn load_target(
         if matrices.chain([&weights.lm_head]).all(is_q4k) {
             let (layers, norm) = (weights.layers, &weights.final_norm);
             let runner = GpuRunner::new(config, layers, &weights.lm_head, norm, capacity, slots)?;
-            return Ok((runner, weights.embed_tokens.load()?));
+            return Ok((runner, Words::File(file)));
         }
     }
     let weights = load_weights_for_directory(directory, config)?;
     weights.validate(config)?;
     let (layers, norm) = (weights.layers, &weights.final_norm);
     let runner = GpuRunner::new(config, layers, &weights.lm_head, norm, capacity, slots)?;
-    Ok((runner, weights.embed_tokens))
+    Ok((runner, Words::Memory(weights.embed_tokens)))
 }
