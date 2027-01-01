@@ -2488,31 +2488,31 @@ instead. It does not know the model and warns about that, and it only shows the 
 The encoder for pictures comes in [a file of its
 own](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF). It is a vision transformer with
 50 layers and an adapter to the embeddings of Muse. The [design](../design/serving.md#pictures)
-says how `serve` treats pictures. These measurements are from 2026-12-30, on AC power and next to
-other programs, with a temperature of 0 and the effort `low`.
+says how `serve` treats pictures. These measurements are from 2026-12-30 and 2027-01-01, on AC
+power and next to other programs, with a temperature of 0 and the effort `low`.
 
 **Questions.** Six of these pictures were drawn for the test, so the right answers are known. The
 seventh is a photo of a newspaper. Breeze answered all questions correctly, and so did llama.cpp
-(2bbde6c) with the same files, the same draft model and the same limit of 1,536 tokens for a
+(2bbde6c) with the same files, the same draft model and the same limit of 2,048 tokens for a
 picture:
 
 | Question | Pixels | Prompt (tokens) | First word (s) | Whole reply (s) | llama.cpp: first word (s) | Whole reply (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| What a photo of a newspaper shows | 640 × 488 | 535 | 3.0 | 6.4 | 4.3 | 10.5 |
-| Shapes and their colors | 300 × 200 | 238 | 0.8 | 1.6 | 1.2 | 2.8 |
-| The values of a chart with six bars | 1,200 × 800 | 1,346 | 6.9 | 8.4 | 9.2 | 13.0 |
-| Five facts from a dialog in Japanese | 1,100 × 620 | 1,036 | 5.3 | 7.0 | 6.9 | 9.6 |
-| The bug in an editor with a terminal | 2,000 × 1,250 | 1,694 | 9.1 | 12.0 | 11.8 | 16.4 |
-| The text of that terminal | 2,000 × 1,250 | 1,687 | 3.3 | 8.6 | 11.8 | 20.7 |
-| The files in the side bar, as JPEG | 2,000 × 1,250 | 1,679 | 9.6 | 12.5 | 11.9 | 16.5 |
-| Ten rows from the middle of a long list | 900 × 3,000 | 1,655 | 9.5 | 11.7 | 11.8 | 15.5 |
+| What a photo of a newspaper shows | 640 × 488 | 535 | 2.8 | 6.2 | 3.8 | 9.1 |
+| Shapes and their colors | 300 × 200 | 238 | 0.8 | 1.6 | 1.1 | 2.4 |
+| The values of a chart with six bars | 1,200 × 800 | 1,346 | 7.0 | 8.4 | 8.3 | 11.8 |
+| Five facts from a dialog in Japanese | 1,100 × 620 | 1,036 | 5.2 | 7.0 | 6.3 | 8.9 |
+| The bug in an editor with a terminal | 2,000 × 1,250 | 2,170 | 12.3 | 14.1 | 15.4 | 19.5 |
+| The text of that terminal | 2,000 × 1,250 | 2,163 | 3.9 | 8.6 | 0.4 | 5.5 |
+| The files in the side bar, as JPEG | 2,000 × 1,250 | 2,155 | 12.6 | 14.5 | 14.7 | 17.2 |
+| Ten rows from the middle of a long list | 900 × 3,000 | 2,132 | 12.2 | 14.5 | 14.8 | 18.2 |
 
-The replies took 68 s in all, and with llama.cpp 105 s, or 165 s without its draft model. The sixth
-question began a new conversation about the picture of the fifth. Breeze found most of its prompt
-in the cache and only had to run the encoder again.
+The replies took 75 s in all, and with llama.cpp 93 s, or 142 s without its draft model. The sixth
+question began a new conversation about the picture of the fifth. llama.cpp had all of the picture
+in its cache. Breeze had most of it, but ran the encoder again for the rest.
 
-**Encoder.** Loading took 0.4 s. Pictures of 77, 374, 1,000 and 1,519 tokens took 0.13, 0.52, 1.40
-and 2.23 s. The embeddings of the first three had mean cosine similarities of 0.9988, 0.9998 and
+**Encoder.** Loading took 0.4 s. Pictures of 77, 374, 1,000 and 1,995 tokens took 0.13, 0.52, 1.40
+and 3.08 s. The embeddings of the first three had mean cosine similarities of 0.9988, 0.9998 and
 0.9977 with those of llama.cpp on Metal. The CPU and Metal backends of llama.cpp differ a little
 more from each other, with 0.9967 for the first and 0.9951 for the third.
 
@@ -2527,25 +2527,27 @@ tokens, so the limit decides how much Muse can read:
 | 2,048 | 190 | 12.1 |
 | 4,096 | 192 | 19.6 |
 
-The limit of 1,536 is a compromise, because every 500 tokens take about three seconds. Of the 26
-lines that were not right with it, 12 were missing, because Muse reasoned about one block until
-the reply was full. 12 others had one or two wrong characters, such as an 8 instead of a 0 with a
-slash. llama.cpp with the same limit had the same number of right lines in each of the 16 blocks.
+The limit of 2,048 is a compromise, because every 500 tokens take about three seconds. Two lines
+were not right with it: Muse wrote `template` instead of `temple`, and 9323 instead of 9232. With
+1,536 it misread 14 lines, and 12 others were missing, because it reasoned about one block until
+the reply was full. llama.cpp with that limit had the same number of right lines in each of the 16
+blocks.
 
-**Conversations.** The first answer about a screen began after 9.3 s and the next one in this
-conversation after 0.2 s. A second picture of the same size took 8.9 s, and another question about
-the first one 0.2 s. With `--disk-cache` and after a restart of the server, the same question took
-3.7 s, because the encoder ran again for the end of the second picture. Every request repeats all
-pictures of its conversation, and reading them again took 2 to 8 ms for each.
+**Conversations.** The first answer about a screen began after 12.1 s and the next one in this
+conversation after 0.2 s. Right after the start of the server, the first answer took 13 to 14 s. A
+second picture of the same size took 11.8 s, and another question about the first one 0.2 s. With
+`--disk-cache` and after a restart of the server, the same question took 4.3 s, because the encoder
+ran again for the end of the second picture. Every request repeats all pictures of its
+conversation, and reading them again took 2 to 8 ms for each.
 
 **Agents.** Claude Code 2.1.358 and Codex 0.179.0 got tasks with pictures and the settings of the
 README. In one task, a customer had sent a screenshot of a dialog in Japanese. Both agents named the
 line of the program that raised this error, and said in Japanese what the customer has to change.
 Claude Code also fixed a bug that a screenshot of a failed test showed, in 27 s. To copy 12 lines of
 small text from a screenshot, it cut them out and enlarged them by itself, and all were exactly
-right after 102 s. Codex opened a picture with its tool `view_image` and answered a question about
-it correctly after 10 s. The next requests of a conversation did not need the encoder again. They
-began after 0.3 to 0.6 s if they had little new text.
+right after 110 s. Codex opened a picture with its tool `view_image` and answered a question about
+it correctly after 12 s. The next requests of a conversation did not need the encoder again. They
+began after 0.3 to 0.7 s if they had little new text.
 
 **Texts.** The encoder changes nothing for requests without pictures. A prompt of 5,031 tokens
 took 20.1 s twice, compared to 20.9 and 20.1 s with the version before. The reply had the same

@@ -20,7 +20,7 @@ const PIXELS: usize = 28;
 
 /// A compromise: every 500 tokens take about three seconds, but the fewer there are, the more
 /// small letters on a screen are misread.
-const MOST_TOKENS: usize = 1536;
+const MOST_TOKENS: usize = 2048;
 
 /// No word has a number from here on.
 pub(crate) const FIRST_NUMBER: u32 = 1 << 31;
@@ -209,9 +209,9 @@ mod tests {
             ([40, 30], [2, 2]),
             ([640, 488], [22, 17]),
             ([1280, 720], [46, 26]),
-            ([2000, 1250], [49, 31]),
-            ([1250, 2000], [31, 49]),
-            ([8000, 8000], [39, 39]),
+            ([2000, 1250], [57, 35]),
+            ([1250, 2000], [35, 57]),
+            ([8000, 8000], [45, 45]),
             ([8000, 1], [286, 1]),
         ] {
             assert_eq!(grid(size), expected, "{size:?}");
