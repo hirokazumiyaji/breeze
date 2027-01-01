@@ -269,6 +269,26 @@ fn column_pairs(codes: &[u8; 32]) -> [[[u8; 2]; 8]; 2] {
     std::array::from_fn(|word| std::array::from_fn(|i| pairs[i % 4 * 4 + word * 2 + i / 4]))
 }
 
+/// Puts the rows of a tile where the Q4_K kernels look for them.
+fn arrange_rows(rows: &[u8], blocks: usize, tile: &mut [u8]) {
+    for (index, row) in rows.chunks_exact(blocks * 144).enumerate() {
+        let (group, within) = (index / 8, index % 8);
+        let (pair, parity) = (within / 2, within % 2);
+        let vectors = tile.as_chunks_mut::<16>().0;
+        let targets = vectors.as_chunks_mut::<Q4K_VEC4S_PER_BLOCK>().0;
+        for (block, target) in row.as_chunks::<144>().0.iter().zip(targets) {
+            target[group * 8 + parity * 4 + pair].copy_from_slice(&block[..16]);
+            for (half, codes) in block[16..].as_chunks::<32>().0.iter().enumerate() {
+                for (i, word) in column_pairs(codes).iter().enumerate() {
+                    let plane = half * 2 + i;
+                    let slot = 64 + group * 64 + parity * 32 + plane * 4 + pair;
+                    target[slot].copy_from_slice(word.as_flattened());
+                }
+            }
+        }
+    }
+}
+
 struct Projection {
     wide: bool,
     columns: u32,
@@ -322,31 +342,13 @@ impl Projection {
         });
         let mut mapped = weights.slice(..).get_mapped_range_mut();
         if q4k {
-            let blocks = columns / 256;
-            let row_stride = blocks * 144;
-            let source_rows = sources
-                .iter()
-                .flat_map(|bytes| bytes.chunks_exact(row_stride));
-            for (row, src_row) in source_rows.enumerate() {
-                let tile = row / Q4K_TILE_ROWS;
-                let within = row % Q4K_TILE_ROWS;
-                let group = within / 8;
-                let sub = within % 8;
-                let parity = sub & 1;
-                let pair = sub / 2;
-                let header = group * 8 + parity * 4 + pair;
-                for (block, src) in src_row.as_chunks::<144>().0.iter().enumerate() {
-                    let dest = (tile * blocks + block) * Q4K_VEC4S_PER_BLOCK * 16;
-                    let header_dst = dest + header * 16;
-                    mapped[header_dst..header_dst + 16].copy_from_slice(&src[..16]);
-                    for (half, codes) in src[16..].as_chunks::<32>().0.iter().enumerate() {
-                        for (i, word) in column_pairs(codes).iter().enumerate() {
-                            let plane = half * 2 + i;
-                            let slot = 64 + group * 64 + parity * 32 + plane * 4 + pair;
-                            let dst = dest + slot * 16;
-                            mapped[dst..dst + 16].copy_from_slice(word.as_flattened());
-                        }
-                    }
+            let tile_size = Q4K_TILE_ROWS * stride;
+            let mut tile = vec![0; tile_size];
+            let mut targets = mapped.chunks_exact_mut(tile_size);
+            for source in &sources {
+                for (rows, target) in source.chunks(tile_size).zip(&mut targets) {
+                    arrange_rows(rows, columns / 256, &mut tile);
+                    target.copy_from_slice(&tile);
                 }
             }
         } else {
