@@ -46,8 +46,9 @@
   `crates/breeze-cli/src/muse_gpu.rs` by default. Set `BREEZE_MUSE_BACKEND=metal`
   to require Metal or `BREEZE_MUSE_BACKEND=cpu` for the portable reference.
   The Metal path requires subgroup operations and mappable storage buffers.
-- `MuseGpuModel::new` takes the source `MuseWeights`. The Metal loader copies
-  Q4_K projections into mapped weight buffers as lane-ordered 64-row tiles.
+- The Metal loader reads Q4_K projections [in small
+  parts](#weights-straight-from-the-file) and copies them into mapped weight
+  buffers as lane-ordered 64-row tiles.
   Headers are grouped by eight rows with even rows before odd rows; each code
   plane is ordered so a decode warp reads one contiguous 512-byte region for
   each row of its row pair. Every eight bytes hold two neighboring columns of
@@ -55,9 +56,9 @@
   use the same order. All projection kernels read the same tiles.
   Q/K/V/gate and MLP gate/up are fused, and each projection has one weights
   buffer. A model with matrices in other formats uses affine4 throughout.
-  Embeddings retain the source representation.
-- GGUF reads and Metal uploads each use up to eight workers, and tokenizer
-  parsing runs concurrently with weight loading. Layers retain
+  The embeddings of the words stay in the GGUF file.
+- Up to eight workers each read a layer and upload it, and tokenizer
+  parsing runs concurrently. Layers retain
   their original order. Each GPU submission processes up to 512 tokens.
   Whole tiles of 64 prompt tokens and the rest of a prompt run in separate
   batches. For a single token, a Q4_K workgroup computes 32 or 64 rows with two or
@@ -1043,7 +1044,8 @@ Model loading previously split the 52 layers across four host workers for
 both GGUF reads and GPU-resident weight upload. The loader now uses eight
 workers, which better matches this Mac's 12 performance cores and the
 page-cache read path. Layer order, tensor layout and the uploaded bytes are
-unchanged.
+unchanged. Since 2027-01-01, a worker [reads and
+uploads](#weights-straight-from-the-file) a layer in one step.
 
 A release test loaded the full 30B model through `load_muse_gpu` in the same
 process, alternating four and eight workers for four pairs. The values are
@@ -1956,6 +1958,55 @@ of 20 GiB on the disk. No request had to read more than 252 additional tokens. A
 together read 0.2% more in the recorded order, and 1.1% more when eight conversations took
 turns.
 
+### Weights straight from the file
+
+The loader used to read whole layers into ordinary memory, arrange them there and copy them to
+the GPU. Then it freed this memory, but the allocator of macOS kept about 2.8 GiB of it. The
+table with the embeddings of all words took another 0.70 GiB, although a pass only needs one
+row for each of its tokens.
+
+Now each of the eight threads reads 128 rows at a time, arranges them and copies them into a
+buffer of the GPU. These are the rows of one attention head, which change places on the way.
+The table of the words stays in the file. A pass reads the rows that it needs, and macOS keeps
+them in its page cache while there is room. Matrices in other formats than Q4_K still go
+through ordinary memory.
+
+**Memory.** On 2027-01-01, with the draft model, a disk cache and `--context 131072`. Three runs
+of each build differed by less than 0.05 GiB, and only one of them rested for so long:
+
+| Memory of the server | Before (GiB) | After (GiB) |
+| --- | ---: | ---: |
+| When it is ready | 23.1 | 19.6 |
+| After a prompt of 5,031 tokens | 23.3 | 19.8 |
+| After five and a half minutes of rest | 20.8 | 19.6 |
+
+After the prompt, 15.3 GiB were weights on the GPU, and 4.0 GiB the KV cache and other buffers
+there. The ordinary memory went from 4.0 to 0.5 GiB. During the long rest, macOS took most of
+what the allocator had kept.
+
+**Other programs.** Starting the old build made macOS compress 2.5 to 3.6 GiB of memory, and the
+new one 0.2 to 0.6 GiB. The wired memory of the whole Mac is the same with both. It was 3.2 to
+3.9 GiB before the start, about 23 GiB while the server worked, and 3.5 to 3.7 GiB after the
+long rest.
+
+**Start.** Both builds took turns. The table has the seconds until the server answered:
+
+| Files | Before (s) | After (s) |
+| --- | ---: | ---: |
+| In the page cache, five starts | 5.4 to 6.0 | 2.3 to 3.1 |
+| On the disk, four starts | 5.1 to 6.8 | 3.4 |
+
+**Same replies.** At a temperature of 0, the replies of both builds had the same text, and came
+at 50 to 56 tokens/s. Eight new prompts of 5,036 to 5,273 tokens took 21.2 s on average before
+and 21.1 s after.
+
+**Words.** A row takes 1 µs from the page cache and 0.11 ms from the disk. Right after a start
+from the disk, four prompts took 20.5 to 21.1 s, and 21.3 to 23.5 s with the build before. The
+server keeps the file open. So you can rename or delete it, but do not write into it.
+
+**Rejected.** With twelve threads, or a ninth one for the output head, the server answered after
+1.96 and 1.95 instead of 2.08 s, in the median of four starts. Each build alone varied more.
+
 ### Several requests at once
 
 `serve` used to answer one request after the other. Agents send several of them:
@@ -2325,8 +2376,8 @@ shows the definitions again. The same result needed 2,421 tokens and 11 s.
 summed up the conversation twice while it read four modules and took notes on them. It was
 ready after 392 s, and the notes are right. The summaries took 43 and 46 s, and reading the
 shorter conversations again 70 and 100 s. So 131,072 positions are better if there is memory
-for them. The server then took 27 GB, and with a disk cache it takes [22 GB](#less-memory)
-now.
+for them. The server then took 27 GB. With a [disk cache](#less-memory) and [weights straight
+from the file](#weights-straight-from-the-file), it takes 21 GB now.
 
 **After a summary.** When the context is nearly full, Claude Code sums up the conversation and
 goes on with the summary. If this happens in the middle of its work, it sends its lists of
@@ -2551,8 +2602,12 @@ began after 0.3 to 0.7 s if they had little new text.
 
 **Texts.** The encoder changes nothing for requests without pictures. A prompt of 5,031 tokens
 took 20.1 s twice, compared to 20.9 and 20.1 s with the version before. The reply had the same
-text and came at 53 to 54 tokens/s with both. The encoder keeps its weights in 1.5 GiB of memory, as
-much as its file has, and the server needed at most 2.1 GiB more while it read pictures.
+text and came at 53 to 54 tokens/s with both.
+
+**Memory.** The encoder keeps its weights in 1.5 GiB of memory, as much as its file has. With it
+and `--context 131072`, the server took 21.5 GiB when it was ready on 2027-01-01, and at most 22.6
+GiB while it read 16 large pictures. [Without it](#weights-straight-from-the-file), these were 19.6
+and 19.8 GiB.
 
 ## Historical measurements and limits
 
