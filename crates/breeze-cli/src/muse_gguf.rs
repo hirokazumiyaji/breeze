@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Seek};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -24,7 +25,6 @@ use crate::muse_draft::{
 use crate::sampling::Sampling;
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
-const MAX_HEADER_BYTES: usize = 256 * 1024 * 1024;
 const GGML_TYPE_F32: u32 = 0;
 pub(crate) const GGML_TYPE_Q4_1: u32 = 3;
 pub(crate) const GGML_TYPE_Q8_0: u32 = 8;
@@ -44,6 +44,10 @@ struct GgufTensor {
 
 pub(crate) struct GgufFile {
     file: File,
+    header: GgufHeader,
+}
+
+struct GgufHeader {
     data_start: u64,
     tensors: BTreeMap<String, GgufTensor>,
     numbers: BTreeMap<String, u32>,
@@ -51,53 +55,41 @@ pub(crate) struct GgufFile {
     draft_target_layers: Vec<u32>,
 }
 
-struct HeaderReader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
+struct HeaderReader<R>(BufReader<R>);
 
-impl<'a> HeaderReader<'a> {
-    fn read(&mut self, count: usize) -> Result<&'a [u8], BackendError> {
-        let end = self
-            .pos
-            .checked_add(count)
-            .ok_or_else(|| BackendError::Json(String::from("GGUF header overflow")))?;
-        if end > self.bytes.len() {
-            return Err(BackendError::Json(String::from(
-                "GGUF header exceeds the supported header read limit",
-            )));
-        }
-        let slice = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(slice)
+impl<R: Read + Seek> HeaderReader<R> {
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], BackendError> {
+        let mut bytes = [0; N];
+        self.0.read_exact(&mut bytes).map_err(read_error)?;
+        Ok(bytes)
     }
 
     fn u32(&mut self) -> Result<u32, BackendError> {
-        let bytes = self.read(4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        self.array().map(u32::from_le_bytes)
     }
 
     fn u64(&mut self) -> Result<u64, BackendError> {
-        let bytes = self.read(8)?;
-        Ok(u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
+        self.array().map(u64::from_le_bytes)
     }
 
+    /// If the file ends within the string, the next read fails.
     fn string(&mut self) -> Result<String, BackendError> {
         let len = self.u64()?;
-        let len = usize::try_from(len)
-            .map_err(|_| BackendError::Json(String::from("GGUF string is too large")))?;
-        let bytes = self.read(len)?;
-        Ok(String::from_utf8_lossy(bytes).into_owned())
+        let mut bytes = Vec::new();
+        let mut source = self.0.by_ref().take(len);
+        source.read_to_end(&mut bytes).map_err(read_error)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn skip(&mut self, count: u64) -> Result<(), BackendError> {
+        let count = i64::try_from(count)
+            .map_err(|_| BackendError::Json(String::from("GGUF value is too large")))?;
+        self.0.seek_relative(count).map_err(read_error)
     }
 
     fn skip_string(&mut self) -> Result<(), BackendError> {
         let len = self.u64()?;
-        let len = usize::try_from(len)
-            .map_err(|_| BackendError::Json(String::from("GGUF string is too large")))?;
-        let _ = self.read(len)?;
-        Ok(())
+        self.skip(len)
     }
 
     fn u32_array(&mut self) -> Result<Vec<u32>, BackendError> {
@@ -110,7 +102,7 @@ impl<'a> HeaderReader<'a> {
         (0..self.u64()?).map(|_| self.u32()).collect()
     }
 
-    fn skip_scalar(kind: u32) -> Option<usize> {
+    fn skip_scalar(kind: u32) -> Option<u64> {
         match kind {
             0 | 1 | 7 => Some(1),
             2 | 3 => Some(2),
@@ -122,8 +114,7 @@ impl<'a> HeaderReader<'a> {
 
     fn skip_value(&mut self, kind: u32) -> Result<(), BackendError> {
         if let Some(size) = Self::skip_scalar(kind) {
-            let _ = self.read(size)?;
-            return Ok(());
+            return self.skip(size);
         }
         match kind {
             8 => self.skip_string(),
@@ -136,11 +127,9 @@ impl<'a> HeaderReader<'a> {
                     }
                 } else if let Some(size) = Self::skip_scalar(element_kind) {
                     let total = count
-                        .checked_mul(size as u64)
+                        .checked_mul(size)
                         .ok_or_else(|| BackendError::Json(String::from("GGUF array overflow")))?;
-                    let total = usize::try_from(total)
-                        .map_err(|_| BackendError::Json(String::from("GGUF array is too large")))?;
-                    let _ = self.read(total)?;
+                    self.skip(total)?;
                 } else {
                     return Err(BackendError::Json(format!(
                         "unsupported GGUF array element type {element_kind}"
@@ -153,6 +142,10 @@ impl<'a> HeaderReader<'a> {
             ))),
         }
     }
+}
+
+fn read_error(error: io::Error) -> BackendError {
+    BackendError::Io(error.to_string())
 }
 
 fn tensor_element_count(dims: &[u64]) -> Result<u64, BackendError> {
@@ -170,17 +163,9 @@ fn tensor_element_count(dims: &[u64]) -> Result<u64, BackendError> {
     Ok(total)
 }
 
-fn parse_header(file: File, len: u64) -> Result<GgufFile, BackendError> {
-    let read_len = usize::try_from(len.min(MAX_HEADER_BYTES as u64))
-        .map_err(|_| BackendError::Json(String::from("GGUF file is too large")))?;
-    let mut bytes = vec![0_u8; read_len];
-    file.read_exact_at(&mut bytes, 0)
-        .map_err(|error| BackendError::Io(error.to_string()))?;
-    let mut reader = HeaderReader {
-        bytes: &bytes,
-        pos: 0,
-    };
-    if reader.read(4)? != GGUF_MAGIC {
+fn parse_header(file: impl Read + Seek, len: u64) -> Result<GgufHeader, BackendError> {
+    let mut reader = HeaderReader(BufReader::new(file));
+    if &reader.array()? != GGUF_MAGIC {
         return Err(BackendError::Json(String::from("not a GGUF file")));
     }
     let version = reader.u32()?;
@@ -263,7 +248,7 @@ fn parse_header(file: File, len: u64) -> Result<GgufFile, BackendError> {
             )));
         }
     }
-    let header_end = reader.pos as u64;
+    let header_end = reader.0.stream_position().map_err(read_error)?;
     let data_start = header_end
         .checked_add(alignment - 1)
         .map(|value| value & !(alignment - 1))
@@ -283,8 +268,7 @@ fn parse_header(file: File, len: u64) -> Result<GgufFile, BackendError> {
             )));
         }
     }
-    Ok(GgufFile {
-        file,
+    Ok(GgufHeader {
         data_start,
         tensors,
         numbers,
@@ -297,10 +281,10 @@ pub(crate) fn find_file(
     directory: &Path,
     wanted: impl Fn(&str) -> bool,
 ) -> Result<Option<PathBuf>, BackendError> {
-    let entries = fs::read_dir(directory).map_err(|error| BackendError::Io(error.to_string()))?;
+    let entries = fs::read_dir(directory).map_err(read_error)?;
     let mut candidates = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|error| BackendError::Io(error.to_string()))?;
+        let entry = entry.map_err(read_error)?;
         let path = entry.path();
         if !path.is_file() || path.extension().and_then(|value| value.to_str()) != Some("gguf") {
             continue;
@@ -353,22 +337,21 @@ fn split_rotary_pairs(data: &mut [u8], rows: usize, head_dim: usize) -> Result<(
 
 impl GgufFile {
     pub(crate) fn open(path: &Path) -> Result<Self, BackendError> {
-        let file = File::open(path).map_err(|error| BackendError::Io(error.to_string()))?;
-        let len = file
-            .metadata()
-            .map_err(|error| BackendError::Io(error.to_string()))?
-            .len();
-        parse_header(file, len)
+        let file = File::open(path).map_err(read_error)?;
+        let len = file.metadata().map_err(read_error)?.len();
+        let header = parse_header(&file, len)?;
+        Ok(Self { file, header })
     }
 
     pub(crate) fn number(&self, key: &str) -> Result<usize, BackendError> {
-        let number = self.numbers.get(key).map(|&number| number as usize);
+        let number = self.header.numbers.get(key).map(|&number| number as usize);
         number.ok_or_else(|| BackendError::Json(format!("GGUF file has no {key}")))
     }
 
     /// The columns and the rows of a matrix.
     pub(crate) fn shape(&self, name: &str) -> Result<[usize; 2], BackendError> {
         let tensor = self
+            .header
             .tensors
             .get(name)
             .ok_or(BackendError::Model(ModelError::MissingTensor))?;
@@ -387,12 +370,13 @@ impl GgufFile {
         if self.shape(name)? != shape {
             return Err(BackendError::Model(ModelError::InvalidTensor));
         }
-        let kind = self.tensors[name].kind;
+        let kind = self.header.tensors[name].kind;
         Ok((kind, self.read_tensor(name, kind)?))
     }
 
     fn read_tensor(&self, name: &str, expected_kind: u32) -> Result<Vec<u8>, BackendError> {
         let tensor = self
+            .header
             .tensors
             .get(name)
             .ok_or(BackendError::Model(ModelError::MissingTensor))?;
@@ -403,12 +387,13 @@ impl GgufFile {
             .map_err(|_| BackendError::Model(ModelError::InvalidTensor))?;
         let mut bytes = vec![0_u8; length];
         let offset = self
+            .header
             .data_start
             .checked_add(tensor.offset)
             .ok_or(BackendError::Model(ModelError::InvalidTensor))?;
         self.file
             .read_exact_at(&mut bytes, offset)
-            .map_err(|error| BackendError::Io(error.to_string()))?;
+            .map_err(read_error)?;
         Ok(bytes)
     }
 
@@ -498,7 +483,7 @@ impl GgufFile {
         head_dim: usize,
         allow_scale: Option<f32>,
     ) -> Result<(), BackendError> {
-        let Some(tensor) = self.tensors.get(name) else {
+        let Some(tensor) = self.header.tensors.get(name) else {
             return Ok(());
         };
         if tensor.dims.len() != 1 || tensor.dims[0] != head_dim as u64 {
@@ -623,7 +608,7 @@ impl GgufFile {
 pub fn recommended_sampling(directory: &Path) -> Result<Sampling, BackendError> {
     let mut sampling = Sampling::GREEDY;
     if let Some(path) = find_gguf(directory)? {
-        let settings = GgufFile::open(&path)?.fractions;
+        let settings = GgufFile::open(&path)?.header.fractions;
         for (key, setting) in [
             ("general.sampling.temp", &mut sampling.temperature),
             ("general.sampling.top_p", &mut sampling.top_p),
@@ -647,7 +632,7 @@ pub fn load_draft(
     let gguf = GgufFile::open(&path)?;
     let layers = gguf.number("dflash.block_count")?;
     let mask_token = gguf.number("tokenizer.ggml.mask_token_id")?;
-    let target_layers = gguf.draft_target_layers.iter();
+    let target_layers = gguf.header.draft_target_layers.iter();
     let target_layers: Vec<_> = target_layers.map(|&layer| layer as usize).collect();
     let hidden = config.hidden_size();
     let vocab = config.vocab_size();
@@ -691,4 +676,22 @@ pub fn load_weights(
         final_norm: gguf.f32_values("output_norm.weight", hidden)?,
         layers,
     })
+}
+
+#[test]
+fn opening_a_file_reads_little_more_than_its_header() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse_gguf/model.gguf");
+    let mut bytes = fs::read(path).unwrap();
+    let len = bytes.len() as u64;
+    let start = parse_header(io::Cursor::new(&bytes), len)
+        .unwrap()
+        .data_start;
+    for cut in [3, 40, 400, start - 100] {
+        let part = &bytes[..cut as usize];
+        assert!(parse_header(io::Cursor::new(part), len).is_err());
+    }
+    bytes.resize(1 << 20, 0);
+    let mut file = io::Cursor::new(bytes);
+    parse_header(&mut file, len).unwrap();
+    assert!(file.position() < start + (16 << 10), "{}", file.position());
 }
