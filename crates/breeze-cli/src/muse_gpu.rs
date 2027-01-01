@@ -10,15 +10,15 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use breeze_models::muse_glimmer::config::{LayerType, MuseGlimmerConfig};
-use breeze_models::muse_glimmer::weights::{MuseLayerWeights, MuseMatrix, MuseWeights};
+use breeze_models::muse_glimmer::weights::{MuseLayerWeights, MuseMatrix};
 use breeze_models::{
     CANDIDATES, Candidate, Checkpoint, FULL, Logits, Model, ModelError, SLIDING, SharedCache, Tile,
 };
 
 use crate::backend::BackendError;
 use crate::generate::{PREFILL_BATCH, PROMPT_TILE, next_batch};
-use crate::muse_backend::{LoadedMuseParts, load_muse_parts};
-use crate::muse_draft::{DraftWeights, SELECTOR_RANK};
+use crate::muse_backend::{load_config, load_weights_for_directory, with_tokenizer};
+use crate::muse_draft::SELECTOR_RANK;
 use crate::muse_gguf::{find_file, load_draft};
 use crate::muse_metal::AffineMatrix;
 use crate::muse_tokenizer::MuseTokenizer;
@@ -1588,49 +1588,6 @@ fn tanh_f32(value: f32) -> f32 {
 }
 
 impl MuseGpuModel {
-    pub fn new(
-        config: MuseGlimmerConfig,
-        weights: MuseWeights,
-        context: usize,
-    ) -> Result<Self, BackendError> {
-        Self::with_prefix_cache(config, weights, None, context, None)
-    }
-
-    fn with_prefix_cache(
-        config: MuseGlimmerConfig,
-        weights: MuseWeights,
-        draft: Option<DraftWeights>,
-        context: usize,
-        sliding: Option<usize>,
-    ) -> Result<Self, BackendError> {
-        let capacity = context.max(1).min(config.max_position_embeddings());
-        // The last KV write of a batch must leave the first query's window intact.
-        let ring = config.sliding_window() + PREFILL_BATCH - 1;
-        let slots = [capacity, sliding.unwrap_or(ring).min(capacity)];
-        let slots = slots.map(|slots| slots.next_multiple_of(PROMPT_TILE));
-        weights.validate(&config)?;
-        let MuseWeights {
-            embed_tokens,
-            lm_head,
-            final_norm,
-            layers,
-        } = weights;
-        let mut runner = GpuRunner::new(&config, layers, &lm_head, &final_norm, capacity, slots)?;
-        if let Some(weights) = draft {
-            let draft = DraftGpu::new(&runner, &config, weights, slots[SLIDING])?;
-            runner.draft = Some(draft);
-        }
-        Ok(Self {
-            config,
-            embed: embed_tokens,
-            runner,
-            capacity,
-            slots,
-            prefix_cache: sliding.is_some(),
-            vision: None,
-        })
-    }
-
     /// Loads the encoder for pictures that lies next to the model file. Returns whether there
     /// is one.
     pub fn load_vision(&mut self, directory: &Path) -> Result<bool, BackendError> {
@@ -1974,13 +1931,41 @@ pub fn load_muse_gpu_with_cache(
     context: usize,
     sliding: Option<usize>,
 ) -> Result<LoadedMuseGpu, BackendError> {
-    let LoadedMuseParts {
-        config,
-        weights,
-        tokenizer,
-    } = load_muse_parts(directory)?;
-    let draft = load_draft(directory, &config)?;
-    let mut model = MuseGpuModel::with_prefix_cache(config, weights, draft, context, sliding)?;
-    model.warmup()?;
+    let config = load_config(directory)?;
+    let (model, tokenizer) = with_tokenizer(directory, || {
+        let mut model = load_model(directory, config, context, sliding)?;
+        model.warmup()?;
+        Ok(model)
+    })?;
     Ok(LoadedMuseGpu { model, tokenizer })
+}
+
+fn load_model(
+    directory: &Path,
+    config: MuseGlimmerConfig,
+    context: usize,
+    sliding: Option<usize>,
+) -> Result<MuseGpuModel, BackendError> {
+    let capacity = context.max(1).min(config.max_position_embeddings());
+    // The last KV write of a batch must leave the first query's window intact.
+    let ring = config.sliding_window() + PREFILL_BATCH - 1;
+    let slots = [capacity, sliding.unwrap_or(ring).min(capacity)];
+    let slots = slots.map(|slots| slots.next_multiple_of(PROMPT_TILE));
+    let weights = load_weights_for_directory(directory, &config)?;
+    weights.validate(&config)?;
+    let (layers, norm) = (weights.layers, &weights.final_norm);
+    let mut runner = GpuRunner::new(&config, layers, &weights.lm_head, norm, capacity, slots)?;
+    if let Some(weights) = load_draft(directory, &config)? {
+        let draft = DraftGpu::new(&runner, &config, weights, slots[SLIDING])?;
+        runner.draft = Some(draft);
+    }
+    Ok(MuseGpuModel {
+        config,
+        embed: weights.embed_tokens,
+        runner,
+        capacity,
+        slots,
+        prefix_cache: sliding.is_some(),
+        vision: None,
+    })
 }
