@@ -20,6 +20,7 @@ use breeze_models::muse_glimmer::weights::{
 };
 
 use crate::backend::BackendError;
+use crate::muse_backend::map_layers;
 use crate::muse_draft::{
     DRAFT_KV_HEADS, DraftLayerWeights, DraftWeights, SELECTOR_RANK, SelectorWeights,
 };
@@ -29,7 +30,7 @@ const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const GGML_TYPE_F32: u32 = 0;
 pub(crate) const GGML_TYPE_Q4_1: u32 = 3;
 pub(crate) const GGML_TYPE_Q8_0: u32 = 8;
-const GGML_TYPE_Q4_K: u32 = 12;
+pub(crate) const GGML_TYPE_Q4_K: u32 = 12;
 pub(crate) const GGML_TYPE_BF16: u32 = 30;
 const Q4_K_BLOCK_ELEMENTS: u64 = 256;
 
@@ -43,7 +44,7 @@ struct GgufTensor {
     size: u64,
 }
 
-pub(crate) struct GgufFile {
+pub struct GgufFile {
     file: File,
     header: GgufHeader,
 }
@@ -337,12 +338,12 @@ fn split_rotary_pairs(data: &mut [u8], rows: usize, head_dim: usize) -> Result<(
 }
 
 /// A matrix whose rows are still in the file.
-pub(crate) struct StoredMatrix<'a> {
+pub struct StoredMatrix<'a> {
     file: &'a File,
     /// The first byte.
     start: u64,
     pub(crate) kind: u32,
-    rows: usize,
+    pub(crate) rows: usize,
     columns: usize,
     /// Bytes per row.
     stride: usize,
@@ -364,7 +365,7 @@ impl StoredMatrix<'_> {
         Ok(bytes)
     }
 
-    fn part(&self, rows: Range<usize>) -> Result<MuseGgufMatrix, BackendError> {
+    pub(crate) fn part(&self, rows: Range<usize>) -> Result<MuseGgufMatrix, BackendError> {
         let (count, columns) = (rows.len(), self.columns);
         let bytes = self.bytes(rows)?;
         match self.kind {
@@ -379,13 +380,13 @@ impl StoredMatrix<'_> {
         .map_err(BackendError::Model)
     }
 
-    fn load(&self) -> Result<MuseMatrix, BackendError> {
+    pub(crate) fn load(&self) -> Result<MuseMatrix, BackendError> {
         self.part(0..self.rows).map(MuseMatrix::Gguf)
     }
 }
 
 impl GgufFile {
-    pub(crate) fn open(path: &Path) -> Result<Self, BackendError> {
+    pub fn open(path: &Path) -> Result<Self, BackendError> {
         let file = File::open(path).map_err(read_error)?;
         let len = file.metadata().map_err(read_error)?.len();
         let header = parse_header(&file, len)?;
@@ -488,17 +489,6 @@ impl GgufFile {
         })
     }
 
-    /// The fast Metal kernels need Q4_K, which draft files do not use for every matrix.
-    fn quantized_matrix(
-        &self,
-        name: &str,
-        rows: usize,
-        columns: usize,
-    ) -> Result<MuseMatrix, BackendError> {
-        let matrix = self.matrix(name, rows, columns, None)?;
-        Ok(MuseMatrix::Gguf(matrix.part(0..rows)?.quantized()?))
-    }
-
     fn validate_qk_norm(
         &self,
         name: &str,
@@ -522,11 +512,12 @@ impl GgufFile {
         Ok(())
     }
 
-    fn layer_weights(
-        &self,
+    fn layer_weights<'a, M>(
+        &'a self,
         index: usize,
         config: &MuseGlimmerConfig,
-    ) -> Result<MuseLayerWeights, BackendError> {
+        load: impl Fn(StoredMatrix<'a>) -> Result<M, BackendError>,
+    ) -> Result<MuseLayerWeights<M>, BackendError> {
         let hidden = config.hidden_size();
         let intermediate = config.intermediate_size();
         let head_dim = config.head_dim();
@@ -538,8 +529,7 @@ impl GgufFile {
         self.validate_qk_norm(&name("attn_k_norm"), head_dim, None)?;
         let norm = |tensor| self.layer_norm(&name(tensor), hidden);
         let matrix = |tensor, rows, columns, rotary_head| {
-            let matrix = self.matrix(&name(tensor), rows, columns, rotary_head)?;
-            matrix.load()
+            load(self.matrix(&name(tensor), rows, columns, rotary_head)?)
         };
         Ok(MuseLayerWeights {
             input_layernorm: norm("attn_norm")?,
@@ -563,7 +553,7 @@ impl GgufFile {
         &self,
         index: usize,
         config: &MuseGlimmerConfig,
-    ) -> Result<DraftLayerWeights, BackendError> {
+    ) -> Result<DraftLayerWeights<'_>, BackendError> {
         let hidden = config.hidden_size();
         let intermediate = config.intermediate_size();
         let head_dim = config.head_dim();
@@ -571,7 +561,7 @@ impl GgufFile {
         let kv_dim = DRAFT_KV_HEADS * head_dim;
         let offsets = 2 * DRAFT_CONV_TAPS * hidden / DRAFT_CONV_GROUP;
         let name = |tensor: &str| format!("blk.{index}.{tensor}");
-        let matrix = |tensor, rows, columns| self.quantized_matrix(&name(tensor), rows, columns);
+        let matrix = |tensor, rows, columns| self.matrix(&name(tensor), rows, columns, None);
         let mut qk_norm = self.f32_values(&name("attn_q_norm.weight"), head_dim)?;
         qk_norm.extend(self.f32_values(&name("attn_k_norm.weight"), head_dim)?);
         let conv = 2 * DRAFT_CONV_TAPS * hidden;
@@ -611,15 +601,11 @@ pub fn recommended_sampling(directory: &Path) -> Result<Sampling, BackendError> 
     Ok(sampling)
 }
 
-/// Load the DFlash2 draft model that lies next to the GGUF model file, if any.
-pub fn load_draft(
-    directory: &Path,
+/// Finds the weights of a DFlash2 draft model for a target with this configuration.
+pub fn load_draft<'a>(
+    gguf: &'a GgufFile,
     config: &MuseGlimmerConfig,
-) -> Result<Option<DraftWeights>, BackendError> {
-    let Some(path) = find_file(directory, |name| name.starts_with("dflash"))? else {
-        return Ok(None);
-    };
-    let gguf = GgufFile::open(&path)?;
+) -> Result<DraftWeights<'a>, BackendError> {
     let layers = gguf.number("dflash.block_count")?;
     let mask_token = gguf.number("tokenizer.ggml.mask_token_id")?;
     let target_layers = gguf.header.draft_target_layers.iter();
@@ -634,19 +620,20 @@ pub fn load_draft(
     }
     let captured = target_layers.len() * hidden;
     let table = |name| gguf.matrix(name, vocab, SELECTOR_RANK, None)?.load();
-    Ok(Some(DraftWeights {
+    let layers = (0..layers).map(|index| gguf.draft_layer(index, config));
+    Ok(DraftWeights {
         target_layers,
         mask_token: mask_token as u32,
-        features: gguf.quantized_matrix("fc.weight", hidden, captured)?,
+        features: gguf.matrix("fc.weight", hidden, captured, None)?,
         feature_norm: gguf.f32_values("enc.output_norm.weight", hidden)?,
-        layers: crate::muse_backend::map_layers(0..layers, |i| gguf.draft_layer(i, config))?,
+        layers: layers.collect::<Result<_, _>>()?,
         final_norm: gguf.f32_values("output_norm.weight", hidden)?,
+        selector_hidden: gguf.matrix("selector_hidden.weight", SELECTOR_RANK, hidden, None)?,
         selector: SelectorWeights {
-            hidden: gguf.quantized_matrix("selector_hidden.weight", SELECTOR_RANK, hidden)?,
             predecessors: table("selector_predecessor.weight")?,
             successors: table("selector_successor.weight")?,
         },
-    }))
+    })
 }
 
 /// Load Muse Glimmer text weights from the directory's GGUF model file.
@@ -656,12 +643,20 @@ pub fn load_weights(
 ) -> Result<MuseWeights, BackendError> {
     let path = find_gguf(directory)?
         .ok_or_else(|| BackendError::Io(String::from("no GGUF model file")))?;
-    let gguf = GgufFile::open(&path)?;
+    read_weights(&GgufFile::open(&path)?, config, |matrix| matrix.load())
+}
+
+/// Finds the text weights. `load` decides what becomes of their matrices.
+pub(crate) fn read_weights<'a, M: Send>(
+    gguf: &'a GgufFile,
+    config: &MuseGlimmerConfig,
+    load: impl Fn(StoredMatrix<'a>) -> Result<M, BackendError> + Sync,
+) -> Result<MuseWeights<M>, BackendError> {
     let hidden = config.hidden_size();
     let vocab = config.vocab_size();
     let count = config.num_hidden_layers();
-    let layers = crate::muse_backend::map_layers(0..count, |i| gguf.layer_weights(i, config))?;
-    let matrix = |name| gguf.matrix(name, vocab, hidden, None)?.load();
+    let layers = map_layers(0..count, |i| gguf.layer_weights(i, config, &load))?;
+    let matrix = |name| load(gguf.matrix(name, vocab, hidden, None)?);
     Ok(MuseWeights {
         embed_tokens: matrix("token_embd.weight")?,
         lm_head: matrix("output.weight")?,
@@ -718,8 +713,8 @@ fn a_part_of_a_matrix_has_the_same_rows_as_the_whole() {
         }
     }
     let heads = matrix(GGML_TYPE_Q4_K, 256, 144, Some(4));
-    let part = heads.part(4..12).unwrap();
+    let part = heads.part(4..12).unwrap().into_q4k().unwrap();
     let rows = [4, 6, 5, 7, 8, 10, 9, 11].map(|row| &contents[5 + row * 144..][..144]);
-    assert_eq!(part.q4k_bytes().unwrap(), rows.concat());
+    assert_eq!(part, rows.concat());
     fs::remove_file(&path).unwrap();
 }

@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use breeze_cli::disk_cache::DiskCache;
 use breeze_cli::generate::{StateCursor, Worker};
 use breeze_cli::muse_backend::{load_muse, load_muse_parts};
-use breeze_cli::muse_gguf::load_draft;
+use breeze_cli::muse_gguf::{GgufFile, load_draft};
 use breeze_cli::muse_gpu::{MuseGpuModel, MuseGpuState, load_muse_gpu, load_muse_gpu_with_cache};
 use breeze_models::{Candidate, FULL, Logits, Model, SLIDING, Tile};
 
@@ -90,7 +90,6 @@ fn layer(index: usize, tensors: &[(&str, u32, usize, usize)]) -> Vec<(String, u3
 fn write_target(directory: &Path, [embedding_kind, output_kind]: [u32; 2]) {
     let mut tensors = vec![
         ("token_embd.weight".into(), embedding_kind, 256, 14),
-        ("output.weight".into(), output_kind, 256, 14),
         ("output_norm.weight".into(), F32, 256, 1),
     ];
     for index in 0..2 {
@@ -112,6 +111,8 @@ fn write_target(directory: &Path, [embedding_kind, output_kind]: [u32; 2]) {
             ],
         ));
     }
+    // Nothing comes after these rows, and they do not fill a tile.
+    tensors.push(("output.weight".into(), output_kind, 256, 14));
     write_gguf(&directory.join("model.gguf"), &[], &tensors);
 }
 
@@ -277,14 +278,14 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
 fn draft_file_loads_with_its_target() {
     let directory = tiny_model("load");
     let config = load_muse_parts(&directory).unwrap().config;
-    assert!(load_draft(&directory, &config).unwrap().is_none());
-    write_draft(&directory, 14);
-    assert!(load_draft(&directory, &config).is_err());
-    write_draft(&directory, 13);
-    let draft = load_draft(&directory, &config).unwrap().unwrap();
+    let open = |mask_token| {
+        write_draft(&directory, mask_token);
+        GgufFile::open(&directory.join("dflash-tiny.gguf")).unwrap()
+    };
+    assert!(load_draft(&open(14), &config).is_err());
+    let file = open(13);
+    let draft = load_draft(&file, &config).unwrap();
     assert_eq!((draft.target_layers, draft.mask_token), (vec![0, 1], 13));
-    let converted = &draft.layers[0].attention_conv_offsets;
-    assert!(converted.q4k_bytes().is_some());
     fs::remove_dir_all(&directory).unwrap();
 }
 

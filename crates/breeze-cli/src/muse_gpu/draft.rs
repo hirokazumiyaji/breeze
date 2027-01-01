@@ -3,7 +3,6 @@
 
 use breeze_models::SLIDING;
 use breeze_models::muse_glimmer::config::MuseGlimmerConfig;
-use breeze_models::muse_glimmer::weights::MuseMatrix;
 
 use super::{
     Attention, Batch, Gpu, GpuRunner, HeadLayout, KvCache, Pipelines, Projection, VERIFY_BATCH,
@@ -12,9 +11,11 @@ use super::{
 };
 use crate::backend::BackendError;
 use crate::generate::PREFILL_BATCH;
+use crate::muse_backend::map_layers;
 use crate::muse_draft::{
     DRAFT_KV_HEADS, DraftLayerWeights, DraftWeights, SELECTOR_RANK, SelectorWeights,
 };
+use crate::muse_gguf::StoredMatrix;
 use breeze_msl::AttentionLayout;
 
 const CAPTURE_SOURCE: &str = include_str!("../../shaders/capture.wgsl");
@@ -88,7 +89,7 @@ impl DraftGpu {
         let captured = sources * hidden;
         let storage =
             |floats: usize| create_buffer(device, queue, floats * 4, storage_usage(), &[]);
-        let project = |matrices: &[&MuseMatrix], columns, input, output| {
+        let project = |matrices: &[&StoredMatrix], columns, input, output| {
             let buffers = [input, &shared.packed, output];
             Projection::new(device, queue, pipelines, matrices, columns, buffers)
         };
@@ -110,7 +111,7 @@ impl DraftGpu {
         let offsets = storage(hidden / 4 * VERIFY_BATCH);
         let before = uniform_buffer(device, queue, &[hidden as u32, 0, 0]);
         let after = uniform_buffer(device, queue, &[hidden as u32, 1, 1]);
-        let conv = |learned: &[f32], predict: &MuseMatrix, [input, residual, output]: [&_; 3]| {
+        let conv = |learned: &[f32], predict: &StoredMatrix, [input, residual, output]: [&_; 3]| {
             let learned = upload_f32(device, queue, learned);
             let normed = &shared.normed;
             let mix = |input, residual, output, params| {
@@ -219,9 +220,9 @@ impl DraftGpu {
                 [&feature_rows, &packed_features, &shared.projected],
             )?,
             feature_norm: norm(&shared.projected, &weights.feature_norm, &shared.pre_mlp),
-            layers: weights.layers.iter().map(layer).collect::<Result<_, _>>()?,
+            layers: map_layers(weights.layers.iter(), layer)?,
             final_norm: norm(&shared.hidden0, &weights.final_norm, &shared.normed),
-            selector: project(&[&weights.selector.hidden], hidden, &shared.normed, &gates)?,
+            selector: project(&[&weights.selector_hidden], hidden, &shared.normed, &gates)?,
             selector_weights: weights.selector,
             gates,
             num_heads: num_heads as u32,
