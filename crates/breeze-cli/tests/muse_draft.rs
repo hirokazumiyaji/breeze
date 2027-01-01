@@ -6,14 +6,17 @@ use std::sync::atomic::AtomicBool;
 
 use breeze_cli::disk_cache::DiskCache;
 use breeze_cli::generate::{StateCursor, Worker};
-use breeze_cli::muse_backend::load_muse_parts;
+use breeze_cli::muse_backend::{load_muse, load_muse_parts};
 use breeze_cli::muse_gguf::load_draft;
 use breeze_cli::muse_gpu::{MuseGpuModel, MuseGpuState, load_muse_gpu, load_muse_gpu_with_cache};
-use breeze_models::{Candidate, FULL, Model, SLIDING, Tile};
+use breeze_models::{Candidate, FULL, Logits, Model, SLIDING, Tile};
 
 const F32: u32 = 0;
 const Q4_K: u32 = 12;
 const BF16: u32 = 30;
+
+/// More column blocks than a small-batch workgroup has simdgroups.
+const INTERMEDIATE: usize = 14 * 256;
 
 /// Writes tensors given as name, type, columns, rows and contents.
 fn write_file(path: &Path, numbers: &[(&str, u32)], tensors: &[(&str, u32, [usize; 2], Vec<u8>)]) {
@@ -45,7 +48,7 @@ fn write_file(path: &Path, numbers: &[(&str, u32)], tensors: &[(&str, u32, [usiz
     fs::write(path, file).unwrap();
 }
 
-/// Writes tensors given as name, type, columns and rows. Matrices are random.
+/// Writes tensors given as name, type, columns and rows. All values are random.
 fn write_gguf(path: &Path, numbers: &[(&str, u32)], tensors: &[(String, u32, usize, usize)]) {
     let mut seed = 17_u32;
     let mut random = || {
@@ -56,13 +59,17 @@ fn write_gguf(path: &Path, numbers: &[(&str, u32)], tensors: &[(String, u32, usi
         let count = columns * rows;
         let mut data = Vec::new();
         match *kind {
-            F32 => data.extend((0..count).flat_map(|_| 1.0_f32.to_le_bytes())),
+            F32 => data.extend((0..count).flat_map(|_| {
+                let value = 1.0 + f32::from(random()) / 640.0;
+                value.to_le_bytes()
+            })),
             BF16 => data.extend((0..count).flat_map(|_| {
                 let value = (f32::from(random()) - 128.0) / 65536.0;
                 ((value.to_bits() >> 16) as u16).to_le_bytes()
             })),
             _ => {
                 for _ in 0..count / 256 {
+                    // Powers of two can hide rounding in the prefill tiles.
                     data.extend([157, 8, 11, 20]);
                     data.extend((4..144).map(|_| random()));
                 }
@@ -99,9 +106,9 @@ fn write_target(directory: &Path, [embedding_kind, output_kind]: [u32; 2]) {
                 ("attn_v.weight", Q4_K, 256, 256),
                 ("attn_gate.weight", Q4_K, 256, 2048),
                 ("attn_output.weight", Q4_K, 2048, 256),
-                ("ffn_gate.weight", Q4_K, 256, 512),
-                ("ffn_up.weight", Q4_K, 256, 512),
-                ("ffn_down.weight", Q4_K, 512, 256),
+                ("ffn_gate.weight", Q4_K, 256, INTERMEDIATE),
+                ("ffn_up.weight", Q4_K, 256, INTERMEDIATE),
+                ("ffn_down.weight", Q4_K, INTERMEDIATE, 256),
             ],
         ));
     }
@@ -132,9 +139,9 @@ fn write_draft(directory: &Path, mask_token: u32) {
             ("ffn_norm.weight", F32, 256, 1),
             ("ffn_conv_base", F32, 256, 4),
             ("ffn_conv_proj.weight", BF16, 256, 64),
-            ("ffn_gate.weight", Q4_K, 256, 512),
-            ("ffn_up.weight", Q4_K, 256, 512),
-            ("ffn_down.weight", Q4_K, 512, 256),
+            ("ffn_gate.weight", Q4_K, 256, INTERMEDIATE),
+            ("ffn_up.weight", Q4_K, 256, INTERMEDIATE),
+            ("ffn_down.weight", Q4_K, INTERMEDIATE, 256),
         ],
     ));
     let numbers = [
@@ -152,7 +159,7 @@ fn tiny_model(test: &str) -> PathBuf {
     let mut config = fs::read_to_string(fixture.join("config.json")).unwrap();
     for (key, old, new) in [
         ("hidden_size", 8, 256),
-        ("intermediate_size", 8, 512),
+        ("intermediate_size", 8, INTERMEDIATE),
         ("num_attention_heads", 2, 16),
         ("num_key_value_heads", 1, 2),
         ("head_dim", 4, 128),
@@ -165,6 +172,105 @@ fn tiny_model(test: &str) -> PathBuf {
     fs::copy(fixture.join(tokenizer), directory.join(tokenizer)).unwrap();
     write_target(&directory, [Q4_K, Q4_K]);
     directory
+}
+
+#[test]
+fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
+    // The KV cache and large batches round to FP16 unless this is off.
+    let f32_only = std::env::var("BREEZE_MUSE_F16_PREFILL").as_deref() == Ok("0");
+    let tolerance = if f32_only { 1e-5 } else { 4e-4 };
+    let assert_close = |a: &[f32], b: &[f32], label: &str| {
+        assert_eq!(a.len(), b.len());
+        for (a, b) in a.iter().zip(b) {
+            assert!((a - b).abs() < tolerance, "{label}: {a} vs {b}");
+        }
+    };
+    let directory = tiny_model("native");
+    let mut gpu = load_muse_gpu(&directory, 640).unwrap().model;
+    let mut cpu = load_muse(&directory).unwrap().model;
+    let mut device_state = gpu.start().unwrap();
+    let mut reference = cpu.start().unwrap();
+    let ids: Vec<_> = (0..251).map(|i| (i * 3 + i / 7) % 14).collect();
+    for end in [4, 12, 21, 37, 54, 86, 119, 247, 250, 251] {
+        let tokens = &ids[device_state.position()..end];
+        let actual = gpu.advance(&mut device_state, tokens).unwrap();
+        let expected = cpu.advance(&mut reference, tokens).unwrap();
+        let label = format!("position {end}");
+        assert_close(actual.values(), expected.values(), &label);
+    }
+    // The sliding layer keeps 576 positions, so this prompt wraps around its ring.
+    let wrapped: Vec<_> = (0..600).map(|i| (i * 11 + i / 5) % 14).collect();
+    let mut whole = gpu.start().unwrap();
+    let expected = gpu.advance(&mut whole, &wrapped).unwrap();
+    device_state = gpu.start().unwrap();
+    let (others, last) = wrapped.split_last_chunk::<24>().unwrap();
+    for tokens in others.chunks(32) {
+        gpu.prefill(&mut device_state, tokens).unwrap();
+    }
+    let actual = gpu.advance(&mut device_state, last).unwrap();
+    assert_close(actual.values(), expected.values(), "wrapped ring");
+    let mut whole = gpu.start().unwrap();
+    let full = gpu.advance(&mut whole, &ids[..128]).unwrap();
+    for split in [33, 40, 41, 48, 49, 64, 65, 72, 73, 80, 81] {
+        let mut state = gpu.start().unwrap();
+        gpu.prefill(&mut state, &ids[..split]).unwrap();
+        let tail = gpu.advance(&mut state, &ids[split..128]).unwrap();
+        // Rounding depends on the position in a 64-token tile and on the batch size.
+        let label = format!("split at {split}");
+        assert_close(tail.values(), full.values(), &label);
+    }
+    let long: Vec<_> = (0..320).map(|i| (i * 5 + i / 11) % 14).collect();
+    for length in [257, 300, 320] {
+        let mut state = gpu.start().unwrap();
+        let cold = gpu.advance(&mut state, &long[..length]).unwrap();
+        for cached in [128, 256] {
+            let mut state = gpu.start().unwrap();
+            gpu.prefill(&mut state, &long[..cached]).unwrap();
+            let warm = gpu.advance(&mut state, &long[cached..length]).unwrap();
+            assert_eq!(cold.values(), warm.values(), "{length} after {cached}");
+        }
+    }
+    let mut state = gpu.start().unwrap();
+    let mut expected = vec![gpu.candidates(&mut state, &ids).unwrap()[0].1];
+    for i in 0..9 {
+        let next = gpu.candidates(&mut state, &expected[i..]).unwrap()[0].1;
+        expected.push(next);
+    }
+    for (length, wrong) in [(2, 1), (2, 2), (8, 1), (8, 4), (8, 7), (8, 8)] {
+        let mut state = gpu.start().unwrap();
+        gpu.prefill(&mut state, &ids).unwrap();
+        let mut draft = [0; 8];
+        draft.copy_from_slice(&expected[..8]);
+        if wrong < length {
+            draft[wrong] = (draft[wrong] + 1) % 14;
+        }
+        let texts = &mut [(&mut state, &draft[..length])];
+        let verified = gpu.verify(texts, &mut |_, candidates| candidates[0].1);
+        assert_eq!(verified.unwrap(), [&expected[1..=wrong]]);
+        assert_eq!(state.position(), ids.len() + wrong);
+        let next = gpu.candidates(&mut state, &expected[wrong..=wrong]);
+        assert_eq!(next.unwrap()[0].1, expected[wrong + 1]);
+    }
+    let mut state = gpu.start().unwrap();
+    let logits = gpu.advance(&mut state, &ids).unwrap();
+    let mut state = gpu.start().unwrap();
+    gpu.prefill(&mut state, &ids[..250]).unwrap();
+    let mut offered = Vec::new();
+    let draft = [&ids[250..], &expected[..4]].concat();
+    let chosen = gpu
+        .verify(&mut [(&mut state, &draft)], &mut |_, candidates| {
+            offered.push(Vec::from(candidates));
+            candidates[usize::from(offered.len() == 3)].1
+        })
+        .unwrap()
+        .concat();
+    assert_eq!(chosen[..2], expected[..2]);
+    assert_eq!(chosen[2..], [offered[2][1].1]);
+    assert_eq!(state.position(), ids.len() + 2);
+    let scores = |candidates: &[Candidate]| Vec::from_iter(candidates.iter().map(|best| best.0));
+    let best = Logits::top(logits.values(), 64).unwrap();
+    assert_close(&scores(&offered[0]), &scores(&best), "verified");
+    fs::remove_dir_all(&directory).unwrap();
 }
 
 #[test]
