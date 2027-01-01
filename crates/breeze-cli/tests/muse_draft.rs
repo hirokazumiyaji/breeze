@@ -274,6 +274,18 @@ fn native_q4k_matches_cpu_for_batched_prompt_and_decode() {
     fs::remove_dir_all(&directory).unwrap();
 }
 
+/// The table of all words would take 0.7 GiB.
+#[test]
+fn words_stay_in_the_file() {
+    let directory = tiny_model("words");
+    let mut model = load_muse_gpu(&directory, 64).unwrap().model;
+    let mut state = model.start().unwrap();
+    assert!(model.prefill(&mut state, &[3]).is_ok());
+    fs::write(directory.join("model.gguf"), []).unwrap();
+    assert!(model.prefill(&mut state, &[3]).is_err());
+    fs::remove_dir_all(&directory).unwrap();
+}
+
 #[test]
 fn draft_file_loads_with_its_target() {
     let directory = tiny_model("load");

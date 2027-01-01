@@ -665,6 +665,18 @@ pub(crate) fn read_weights<'a, M: Send>(
     })
 }
 
+/// Reads the embedding of a word.
+pub fn read_word(
+    gguf: &GgufFile,
+    config: &MuseGlimmerConfig,
+    id: usize,
+) -> Result<Vec<f32>, BackendError> {
+    let (vocab, hidden) = (config.vocab_size(), config.hidden_size());
+    let words = gguf.matrix("token_embd.weight", vocab, hidden, None)?;
+    let word = MuseMatrix::Gguf(words.part(id..id + 1)?);
+    Ok(word.row(0, hidden)?)
+}
+
 #[test]
 fn opening_a_file_reads_little_more_than_its_header() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/muse_gguf/model.gguf");
