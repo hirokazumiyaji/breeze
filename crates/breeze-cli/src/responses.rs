@@ -301,7 +301,10 @@ impl Responses {
     /// Returns the status and all of the reply.
     fn response(&self, completion: &Completion) -> (&'static str, String) {
         let (status, details) = match completion.finish_reason.as_str() {
-            "length" => ("incomplete", r#"{"reason":"max_output_tokens"}"#),
+            // Codex would drop an incomplete summary and ask for the same one again.
+            "length" if self.answer != "compaction" => {
+                ("incomplete", r#"{"reason":"max_output_tokens"}"#)
+            }
             _ => ("completed", "null"),
         };
         let (id, model, items) = (self.id, quoted(&self.model), self.items.join(","));
@@ -748,6 +751,15 @@ fn a_summary_takes_the_place_of_the_conversation() {
     let summary = format!("{SUMMARY}bc");
     assert_eq!(request.messages, [message("a"), message(&summary)]);
     assert!(!request.summary);
+}
+
+#[test]
+fn a_summary_that_reaches_its_limit_is_complete() {
+    let request = read(r#"[{"type":"compaction_trigger"}]"#, "").unwrap();
+    let parts = vec![OutputEvent::Content(String::from("b"))];
+    let whole = Responses::new(7, &request).whole(parts, completion("length"));
+    let item = r#"{"type":"compaction","encrypted_content":"b"}"#;
+    assert_eq!(whole, response("completed", "null", item));
 }
 
 #[test]
