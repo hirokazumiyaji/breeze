@@ -2508,12 +2508,35 @@ tokens it asked for a summary. Muse read 140 new tokens for it, and the summary 
 42 s. The next command read on where the last one had ended, and the session was ready after
 791 s. The same conversation in the usual form took 598 s for the summary alone.
 
-Codex counts the tokens of the last reply and estimates what the commands have printed since
-then, up to about 10,000 characters for each command. If the request for the summary does not fit
-into the context of the server, Codex tries the same again with each new question and cannot go
-on. Its usual way leaves out the oldest items until the rest fits. So the settings in the README
-leave room for about seven long outputs at once. Muse called three tools at once at most in 375
-steps, and what they printed had up to 6,057 tokens.
+**No room for a summary.** Codex counts the tokens of the last reply and estimates what the
+commands have printed since then, up to about 10,000 characters for each command. It takes four
+characters for a token, but a list of numbers can have 2.7 times as many tokens. So the request
+for a summary may not fit into the context of the server. In its usual way, Codex leaves out the
+oldest items until the rest fits. But with `"v2"`, it sent the same request again with each new
+question and could not go on. Now the server leaves out the newest results until 4,096 tokens are
+free. The 20 summaries that we have measured had 326 to 2,607 tokens.
+
+On 2027-01-02, we tried this with Codex 0.179.0, a context of 16,384 tokens and three questions in
+each session. A script wrote the replies, and Muse the summaries:
+
+| What did not fit | Before | After |
+| --- | --- | --- |
+| The summary after three lists of 1,240 numbers | No answer, always the same error | Summary after 15 s, three answers |
+| The end of a summary, after 286 tokens | One answer, then the same error twice | Three answers |
+| A question after two such lists | No answer, also after `/compact` | `/compact` took 37 s, then two answers |
+
+In the last session, Codex took the lists for shorter than they were and sent them without a
+summary. After an error for such a request, it only asks for one with `/compact`.
+
+In four sessions with 24,576 tokens, Muse went on by itself. It had to print four files with
+1,240 random numbers each and write down the largest number of each. The server left out two of
+the four outputs. Muse noticed it each time, and all 16 numbers were right.
+
+The settings in the README leave room for about seven long outputs at once, or for two lists of
+numbers. Muse called three tools at once at most in 375 steps, and what they printed had up to
+6,057 tokens. Right after Muse had read a conversation of 107,513 tokens, a summary took 47 s.
+Behind four more lists of numbers, the server left out one of them. Muse read the others, 15,456
+tokens, in 131 s, and the summary was ready after 164 s.
 
 The server begins these summaries as a text to the user. So Muse neither reasons nor calls a
 tool, which would end the session with an error. Four such summaries named the same files,
