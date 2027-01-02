@@ -768,15 +768,22 @@ fn read_picture(data: &str, sees: bool) -> Result<Picture, &'static str> {
 }
 
 /// The messages and the pictures in them, for a model that may see pictures.
+/// Only the first `whole` messages keep the results of tools.
 fn chat_messages(
     request: &ChatRequest,
     sees: bool,
+    whole: usize,
 ) -> Result<(Vec<Message>, Vec<Picture>), ApiError> {
     let mut messages = Vec::with_capacity(request.messages.len());
     let mut pictures = Vec::new();
-    for message in &request.messages {
-        let (mut parts, mut text) = (Vec::new(), String::from(&message.content));
-        for (data, behind) in &message.pictures {
+    for (index, message) in request.messages.iter().enumerate() {
+        let (content, shown) = if index >= whole && message.role == "tool" {
+            (&left_out("output", "the context is full"), &[][..])
+        } else {
+            (&message.content, &message.pictures[..])
+        };
+        let (mut parts, mut text) = (Vec::new(), String::from(content));
+        for (data, behind) in shown {
             match read_picture(data, sees) {
                 Ok(picture) => {
                     parts.push(ContentPart::Text(mem::take(&mut text)));
@@ -817,6 +824,9 @@ fn chat_messages(
     }
     Ok((messages, pictures))
 }
+
+/// How many tokens a summary may need.
+const SUMMARY_ROOM: usize = 4096;
 
 /// How many tokens the reply may have.
 fn reply_limit(request: &ChatRequest, prompt: usize, context: usize) -> Result<usize, ApiError> {
@@ -867,7 +877,7 @@ impl ChatBackend for WorkerBackend {
         if !request.tools.is_empty() {
             return Err(invalid_request("tools require Muse").with_param("tools"));
         }
-        let (messages, _) = chat_messages(request, false)?;
+        let (messages, _) = chat_messages(request, false, request.messages.len())?;
         let encoded = encode_chat(&messages, &[])
             .map_err(|error| ApiError::new(400, "invalid_request_error", error.to_string()))?;
         let mut prompt = Vec::with_capacity(encoded.len());
@@ -1015,7 +1025,6 @@ where
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(OutputEvent) -> bool,
     ) -> Result<Completion, ApiError> {
-        let (messages, pictures) = chat_messages(request, self.sees)?;
         let requested = match &request.reasoning_effort {
             Some(name) => Some(name.parse::<ReasoningEffort>().map_err(|error| {
                 ApiError::new(400, "invalid_request_error", error).with_param("reasoning_effort")
@@ -1023,19 +1032,32 @@ where
             None => None,
         };
         let effort = requested.as_ref().unwrap_or(&self.reasoning_effort);
-        let encoded = self
-            .tokenizer
-            .encode_chat(&messages, &request.tools, true, None, effort)
-            .map_err(invalid_request)?;
-        let mut prompt: Vec<u32> = encoded.iter().map(|token| token.value()).collect();
-        if let Some(name) = &request.tool_choice {
-            let call = self.tokenizer.encode_call(name).map_err(invalid_request)?;
-            prompt.extend(call.into_iter().flatten());
-        }
-        if request.summary {
+        let mut whole = request.messages.len();
+        let (prompt, pictures) = loop {
+            let (messages, pictures) = chat_messages(request, self.sees, whole)?;
+            let encoded = self
+                .tokenizer
+                .encode_chat(&messages, &request.tools, true, None, effort)
+                .map_err(invalid_request)?;
+            let mut prompt: Vec<u32> = encoded.iter().map(|token| token.value()).collect();
+            if let Some(name) = &request.tool_choice {
+                let call = self.tokenizer.encode_call(name).map_err(invalid_request)?;
+                prompt.extend(call.into_iter().flatten());
+            }
+            if !request.summary {
+                break (prompt, pictures);
+            }
             let header = self.tokenizer.encode_header("user");
             prompt.extend(header.map_err(invalid_request)?);
-        }
+            let mut older = request.messages[..whole].iter();
+            match older.rposition(|message| message.role == "tool") {
+                // The client would ask for the same summary again after an error.
+                Some(newest) if prompt.len() + SUMMARY_ROOM > self.worker.context() => {
+                    whole = newest;
+                }
+                _ => break (prompt, pictures),
+            }
+        };
         let tools = request.callable();
         let starts = tools.map(|tool| self.tokenizer.encode_call(tool.name()));
         let starts = starts.collect::<Result<_, _>>().map_err(invalid_request)?;
@@ -1561,7 +1583,7 @@ fn agents_go_on_without_a_picture_that_cannot_be_used() {
         let parts = message(&[&text("a"), &*picture, &text("b"), &picture].join(","));
         let body = format!(r#"{{"model":"muse","input":{parts}}}"#);
         let codex = Responses::parse(body.as_bytes(), "").unwrap();
-        [claude, codex].map(|request| chat_messages(&request, sees).unwrap())
+        [claude, codex].map(|request| chat_messages(&request, sees, 1).unwrap())
     };
     for (messages, pictures) in messages(true, data) {
         assert!(messages[0].content_text().is_err());
@@ -1911,6 +1933,81 @@ fn a_summary_can_only_be_a_text() {
     assert!(matches!(&texts[..], [OutputEvent::Content(text)] if text == "a"));
     let prompt = completion.unwrap().diagnostics.unwrap().prompt_ids;
     assert!(prompt.ends_with(&[8, 200_023]));
+}
+
+#[test]
+fn a_result_that_is_left_out_takes_its_pictures_along() {
+    let data = include_str!("../../../fixtures/pictures/post.png.base64");
+    let result = |id: &str| {
+        format!(
+            r#"{{"type":"function_call","name":"now","call_id":"{id}","arguments":"{{}}"}},
+            {{"type":"function_call_output","call_id":"{id}","output":[
+                {{"type":"input_image","image_url":"data:,{data}"}}
+            ]}}"#
+        )
+    };
+    let body = format!(
+        r#"{{"model":"any","input":[{},{}]}}"#,
+        result("1"),
+        result("2")
+    );
+    let request = Responses::parse(body.as_bytes(), "").unwrap();
+    let (messages, pictures) = chat_messages(&request, true, 2).unwrap();
+    assert_eq!((messages.len(), pictures.len()), (4, 1));
+    assert!(messages[1].content_text().is_err());
+    let note = "[output left out: the context is full]";
+    assert_eq!(messages[3].content_text().unwrap(), [note]);
+}
+
+/// Codex sends the same request with each question until it gets a summary.
+#[test]
+fn the_newest_results_make_room_for_a_summary() {
+    let backend = MuseBackend::new_loaded(
+        crate::generate::ScriptedModel::new(|_: &[u32], _| vec![0]),
+        crate::muse_tokenizer::reply_tokenizer(),
+        String::from("muse"),
+    );
+    let ask = |results: &[usize], last: &str| {
+        let mut input = String::from(r#"{"role":"user","content":"a"}"#);
+        for (id, length) in results.iter().enumerate() {
+            let text = "a".repeat(*length);
+            input += &format!(
+                r#",{{"type":"function_call","name":"now","call_id":"{id}","arguments":"{{}}"}},
+                {{"type":"function_call_output","call_id":"{id}","output":"{text}"}}"#
+            );
+        }
+        let body = format!(r#"{{"model":"any","input":[{input},{last}]}}"#);
+        let request = crate::responses::parse_responses_request(body.as_bytes()).unwrap();
+        let completion = backend.generate(&request, &AtomicBool::new(false), &mut |_| true)?;
+        Ok::<_, ApiError>(completion.diagnostics.unwrap())
+    };
+    let question = r#"{"role":"user","content":"a"}"#;
+    let trigger = r#"{"type":"compaction_trigger"}"#;
+    // The note in the place of a result has no tokens in this vocabulary.
+    let sum_up = |results: &[usize]| ask(results, trigger).unwrap().prompt_ids.len();
+    let (most, rest) = (8192 - SUMMARY_ROOM, sum_up(&[0, 0]));
+    let room = most - rest;
+    assert_eq!(sum_up(&[room - 9, 9]), most);
+    assert_eq!(sum_up(&[room - 9, 10]), most - 9);
+    assert_eq!(sum_up(&[room + 1, 9]), rest);
+
+    let before = ask(&[1000], question).unwrap().prompt_ids;
+    let summary = ask(&[1000, 9000], trigger).unwrap();
+    let same = before.iter().zip(&summary.prompt_ids);
+    let same = same.take_while(|(before, now)| before == now).count();
+    assert!(same > 1000);
+    assert_eq!(summary.cached_prompt_tokens, same);
+
+    let paste = |length: usize| {
+        let text = "a".repeat(length);
+        format!(r#"{{"role":"user","content":"{text}"}},{trigger}"#)
+    };
+    let [all, rest] = [[9, 9], [0, 0]].map(|results| ask(&results, &paste(5000)).unwrap());
+    assert_eq!(all.prompt_ids, rest.prompt_ids);
+    for (results, last) in [(&[0, 9000], question), (&[0, 0], &paste(9000))] {
+        let error = ask(results, last).err().unwrap();
+        assert_eq!(error.code, "context_length_exceeded");
+    }
 }
 
 #[test]

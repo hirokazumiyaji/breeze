@@ -136,7 +136,9 @@ remote_compaction = "v2"
 
 Codex warns that it does not know the model. This does no harm. To see how Muse reasons, add `show_raw_agent_reasoning = true` at the top.
 
-When 90% of `model_context_window` are full, Codex asks for a summary to go on with. With the last setting, Muse can write it without reading everything again. At 107,000 tokens, this took [42 instead of 598 seconds](docs/results/muse_glimmer_model.md#codex). If the conversation and its summary do not fit into the context of the server, Codex cannot go on. Several commands at once can print a lot. So keep `model_context_window` about 11,000 tokens smaller than the context of the server.
+When 90% of `model_context_window` are full, Codex asks for a summary to go on with. With the last setting, Muse can write it without reading everything again. At 107,000 tokens, this took [42 instead of 598 seconds](docs/results/muse_glimmer_model.md#codex). If what the last commands printed leaves no room for the summary, the server leaves it out, and Muse may have to run them again. To make this rare, keep `model_context_window` about 11,000 tokens smaller than the context of the server.
+
+If Codex stops because it ran out of room, enter `/compact` and ask again. You can open a session of `codex exec` for this with `codex -p breeze resume --include-non-interactive`.
 
 The very first answer began after 43 seconds. Later sessions began to answer after 0.6 seconds in the same folder and after 2.5 in another one. When the server had been started again, they took 1.5 and 2.5 seconds, and `codex exec resume` with 19,000 tokens 4 instead of 51. With 120 skills, three MCP servers and long rules, the first answer began after 151 seconds and later ones after 0.5 to 2.6. A small change to a Python module with its tests took about 80 seconds.
 
