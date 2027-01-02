@@ -276,6 +276,7 @@ pub struct ChatRequest {
     /// The function that the reply must call.
     pub tool_choice: Option<String>,
     /// The reply replaces the conversation, so it has to be a text and nothing else.
+    /// The newest results of tools make room for it.
     pub summary: bool,
     pub parallel_tool_calls: bool,
     pub diagnostics: bool,
